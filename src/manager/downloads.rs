@@ -485,6 +485,7 @@ impl Manager {
             .client
             .get(url)
             .timeout(Duration::from_millis(timeout_ms))
+            .bearer_auth(&self.cfg.splash.api_key)
             .send()
             .await
         else {
@@ -509,6 +510,7 @@ impl Manager {
             .client
             .get(url)
             .timeout(Duration::from_millis(timeout_ms))
+            .bearer_auth(&self.cfg.splash.api_key)
             .send()
             .await
             .ok()?;

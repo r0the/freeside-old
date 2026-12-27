@@ -27,7 +27,6 @@ struct Options {
     wireguard_admin: Option<Value>,
     drain_wait_seconds: Option<f64>,
     shutdown_grace_seconds: Option<f64>,
-    splash_api_key: Option<String>,
     default_args: Vec<String>,
     record_headers: bool,
     bundled_splash: bool,
@@ -47,7 +46,6 @@ impl Default for Options {
             wireguard_admin: None,
             drain_wait_seconds: Some(5.0),
             shutdown_grace_seconds: None,
-            splash_api_key: None,
             default_args: Vec::new(),
             record_headers: false,
             bundled_splash: false,
@@ -84,9 +82,6 @@ impl TestServer {
             "shutdownTimeoutSeconds": 2,
             "drainWaitSeconds": opts.drain_wait_seconds.unwrap_or(5.0),
         });
-        if let Some(key) = &opts.splash_api_key {
-            splash["apiKey"] = json!(key);
-        }
         let event_log_path = opts
             .record_headers
             .then_some(dir.path().join("splash-events.jsonl"));
@@ -982,30 +977,22 @@ async fn ddns_config_api_validates_persists_and_hides_token() {
     assert!(config["ddns"].get("token").is_none());
 }
 
-#[tokio::test]
-async fn client_auth_headers_are_stripped_and_internal_key_is_used() {
-    let opts = Options {
-        splash_api_key: Some("internal-secret".into()),
-        ..Default::default()
-    };
-    let srv = TestServer::start(opts).await;
-    let res = srv
-        .client()
-        .post(format!("{}/v1/chat/completions", srv.base))
-        .header("authorization", "Bearer client-key")
-        .header("x-api-key", "client-x-key")
-        .json(&json!({"model": "a", "messages": []}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 200);
-    let body: Value = res.json().await.unwrap();
-    assert_eq!(body["receivedAuth"], "Bearer internal-secret");
-    assert!(body["receivedApiKey"].is_null());
+fn assert_generated_bearer(value: &str) {
+    let token = value
+        .strip_prefix("Bearer ")
+        .unwrap_or_else(|| panic!("expected a Bearer token, got {value:?}"));
+    assert!(
+        !token.is_empty(),
+        "generated Splash API key must not be empty"
+    );
+    assert_ne!(
+        token, "client-key",
+        "client credentials must not reach Splash"
+    );
 }
 
 #[tokio::test]
-async fn client_auth_headers_are_never_forwarded_without_internal_key() {
+async fn client_auth_headers_are_stripped_and_internal_key_is_used() {
     let srv = TestServer::start(Options::default()).await;
     let res = srv
         .client()
@@ -1018,14 +1005,13 @@ async fn client_auth_headers_are_never_forwarded_without_internal_key() {
         .unwrap();
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
-    assert!(body["receivedAuth"].is_null());
+    assert_generated_bearer(body["receivedAuth"].as_str().unwrap());
     assert!(body["receivedApiKey"].is_null());
 }
 
 #[tokio::test]
 async fn allowlisted_headers_only_reach_splash() {
     let opts = Options {
-        splash_api_key: Some("internal-secret".into()),
         record_headers: true,
         ..Default::default()
     };
@@ -1081,10 +1067,9 @@ async fn allowlisted_headers_only_reach_splash() {
         recorded_header_values(&event, "content-encoding"),
         vec!["identity"]
     );
-    assert_eq!(
-        recorded_header_values(&event, "authorization"),
-        vec!["Bearer internal-secret"]
-    );
+    let authorization = recorded_header_values(&event, "authorization");
+    assert_eq!(authorization.len(), 1);
+    assert_generated_bearer(&authorization[0]);
     assert_eq!(
         recorded_header_values(&event, "content-length"),
         vec![event["bodyLen"].as_u64().unwrap().to_string()]
@@ -1095,7 +1080,7 @@ async fn allowlisted_headers_only_reach_splash() {
 }
 
 #[tokio::test]
-async fn duplicate_content_headers_and_client_auth_are_dropped_without_internal_key() {
+async fn duplicate_content_headers_and_client_auth_are_dropped() {
     let opts = Options {
         record_headers: true,
         ..Default::default()
@@ -1122,8 +1107,11 @@ async fn duplicate_content_headers_and_client_auth_are_dropped_without_internal_
     let event = srv.recorded_request("POST", "/v1/chat/completions");
     assert_eq!(
         recorded_header_names(&event),
-        vec!["accept", "content-length", "host"]
+        vec!["accept", "authorization", "content-length", "host"]
     );
+    let authorization = recorded_header_values(&event, "authorization");
+    assert_eq!(authorization.len(), 1);
+    assert_generated_bearer(&authorization[0]);
     assert_eq!(
         recorded_header_values(&event, "content-length"),
         vec![event["bodyLen"].as_u64().unwrap().to_string()]
@@ -1162,7 +1150,13 @@ async fn spooled_rewritten_request_forwards_exact_content_length() {
     let event = srv.recorded_request("POST", "/v1/chat/completions");
     assert_eq!(
         recorded_header_names(&event),
-        vec!["accept", "content-length", "content-type", "host"]
+        vec![
+            "accept",
+            "authorization",
+            "content-length",
+            "content-type",
+            "host"
+        ]
     );
     let forwarded_len = event["bodyLen"].as_u64().unwrap();
     assert_ne!(forwarded_len as usize, body.len());
@@ -1179,7 +1173,6 @@ async fn spooled_rewritten_request_forwards_exact_content_length() {
 #[tokio::test]
 async fn forwarded_response_routes_use_same_header_allowlist() {
     let opts = Options {
-        splash_api_key: Some("internal-secret".into()),
         record_headers: true,
         ..Default::default()
     };
@@ -1206,10 +1199,9 @@ async fn forwarded_response_routes_use_same_header_allowlist() {
             recorded_header_names(&event),
             vec!["accept", "authorization", "content-length", "host"]
         );
-        assert_eq!(
-            recorded_header_values(&event, "authorization"),
-            vec!["Bearer internal-secret"]
-        );
+        let authorization = recorded_header_values(&event, "authorization");
+        assert_eq!(authorization.len(), 1);
+        assert_generated_bearer(&authorization[0]);
         assert_eq!(recorded_header_values(&event, "content-length"), vec!["0"]);
     }
 }
@@ -2566,4 +2558,9 @@ async fn wireguard_status_and_doctor_read_only_probe() {
             .contains("WireGuard helper")
     );
     assert_eq!(doctor["wireguardAdmin"]["enabled"], true);
+    assert!(
+        checks.iter().all(|c| c["name"] != "splash-api-key"),
+        "removed splash-api-key check must not appear: {checks:?}"
+    );
+    assert!(doctor["splash"].get("apiKeySet").is_none());
 }

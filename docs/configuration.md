@@ -32,8 +32,7 @@ Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 | `ddns.intervalSeconds` | `300` | Check interval in seconds. The last reported IP is stored in `ddns.json` next to the state file. |
 | `splash.logFile` | `~/Library/Logs/Freeside/freeside.log` | JSON Lines log; `null` disables file logging. |
 | `splash.stateFile` | `~/.local/state/freeside/state.json` | PID/model of the running instance; `stats.jsonl` lives alongside it. |
-| `splash.apiKey` | `$SPLASH_API_KEY` or `null` | Internal key toward Splash (never a client key). |
-| `splash.env` | `{}` | Additional environment variables for Splash. |
+| `splash.env` | `{}` | Additional environment variables for Splash. `SPLASH_API_KEY` is reserved and always overwritten by the generated internal key. |
 | `dependencies.splashDir` | `~/Library/Application Support/Freeside/runtime/splash` | Where bundled Splash payloads are installed. |
 | `dependencies.useBundled` | ignored | Legacy compatibility field; the bundled Splash payload is always required. |
 | `maxBodyBytes` | `"128M"` | Maximum request body size (number or `K`/`M`/`G`). |
@@ -44,7 +43,10 @@ Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 | `models[].created` | `0` | Unix time for `/v1/models`. |
 
 Unknown configuration keys are rejected with an error naming the field, so a
-misspelled setting is never silently ignored.
+misspelled setting is never silently ignored. The internal Splash API key is
+generated automatically for every server process and cannot be configured:
+`splash.apiKey` is rejected as an unknown field, and `SPLASH_API_KEY` from the
+environment is ignored.
 
 Model names and aliases must be unique. Names containing whitespace or URL
 characters are not passed to Splash as `--served-model-name`; instead,

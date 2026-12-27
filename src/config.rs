@@ -123,8 +123,6 @@ pub struct SplashFile {
     #[serde(default)]
     pub state_file: Option<String>,
     #[serde(default)]
-    pub api_key: Option<String>,
-    #[serde(default)]
     pub env: HashMap<String, String>,
 }
 
@@ -344,7 +342,9 @@ pub struct SplashConfig {
     pub port: u16,
     pub default_args: Vec<String>,
     pub env: HashMap<String, String>,
-    pub api_key: Option<String>,
+    /// Internal key generated for every server process and passed to the
+    /// Splash children. Never configurable or persisted.
+    pub api_key: String,
     pub start_timeout_ms: u64,
     pub shutdown_timeout_ms: u64,
     pub drain_wait_ms: u64,
@@ -431,6 +431,16 @@ pub fn resolve_config_path(arg: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Generates the per-process internal API key used between Freeside and
+/// Splash. The key is never read from the configuration or environment.
+fn generate_splash_api_key() -> Result<String> {
+    use base64::Engine as _;
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| anyhow!("failed to generate Splash API key: {err}"))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let config_path = path.to_path_buf();
@@ -488,12 +498,7 @@ impl Config {
             bail!("splash.drainWaitSeconds must be a number >= 0");
         }
 
-        let api_key = match &cfg.splash.api_key {
-            Some(k) => Some(k.clone()),
-            None => std::env::var("SPLASH_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty()),
-        };
+        let api_key = generate_splash_api_key()?;
 
         let log_file = match &cfg.splash.log_file {
             Some(Some(p)) => Some(expand_home(p)),
@@ -793,6 +798,12 @@ mod tests {
         assert_eq!(cfg.resolve("a"), Some(0));
         assert_eq!(cfg.resolve("B"), Some(1));
         assert_eq!(cfg.max_body_bytes, 128 * 1024 * 1024);
+        assert!(!cfg.splash.api_key.is_empty());
+        let other = Config::load(&path).unwrap();
+        assert_ne!(
+            cfg.splash.api_key, other.splash.api_key,
+            "every load generates a fresh internal Splash API key"
+        );
 
         let duplicate = serde_json::json!({
             "splash": {"port": 9001},
@@ -841,6 +852,11 @@ mod tests {
             ("splash", {
                 let mut v = base.clone();
                 v["splash"]["prot"] = serde_json::json!(1);
+                v
+            }),
+            ("splash apiKey", {
+                let mut v = base.clone();
+                v["splash"]["apiKey"] = serde_json::json!("internal-secret");
                 v
             }),
             ("model", {

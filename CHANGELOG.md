@@ -25,6 +25,16 @@ The versioning and release rules are described in
   the output adapter accepts Splash 1.9 and newer, while the output fixtures
   are adapter regression tests rather than a per-version runtime allowlist.
 
+### Changed
+
+- The internal Splash API key is now generated automatically for every server
+  process and always used toward Splash (proxy requests, status/model probes,
+  and all spawned Splash processes). `splash.apiKey` and the
+  `SPLASH_API_KEY` environment override are no longer configurable:
+  `splash.apiKey` in the config is rejected as an unknown field, and the
+  `splash-api-key` doctor check plus `splash.apiKeySet` in the doctor JSON
+  were removed.
+
 ## [0.5.5] - 2026-12-27
 
 ### Changed

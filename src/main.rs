@@ -1228,16 +1228,6 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
         }
     }
 
-    record(
-        "splash-api-key",
-        true,
-        if cfg.splash.api_key.is_none() {
-            "Splash API key: not set (no Authorization header toward Splash)".to_string()
-        } else {
-            "Splash API key: set (internal, never logged)".to_string()
-        },
-    );
-
     let ddns_detail = if cfg.ddns.enabled {
         format!(
             "DDNS: enabled for {} every {} s (token source: {})",
@@ -1432,7 +1422,6 @@ fn doctor_json(report: &DoctorReport) -> serde_json::Value {
         "splash": {
             "command": cfg.splash.command,
             "port": cfg.splash.port,
-            "apiKeySet": cfg.splash.api_key.is_some(),
         },
         "dependencies": runtime::report_json(&runtime::report(
             &cfg.dependencies.splash_dir,

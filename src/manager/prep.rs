@@ -52,9 +52,7 @@ fn spawn_prep_process(
     cmd.stderr(Stdio::piped());
     cmd.envs(&mgr.cfg.splash.env);
     cmd.envs(&model.env);
-    if let Some(key) = &mgr.cfg.splash.api_key {
-        cmd.env("SPLASH_API_KEY", key);
-    }
+    cmd.env("SPLASH_API_KEY", &mgr.cfg.splash.api_key);
     #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {

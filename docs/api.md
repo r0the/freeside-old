@@ -38,8 +38,9 @@
 The API is deliberately limited to OpenAI routes; Anthropic routes
 (`/v1/messages*`) do not exist. Client request headers are filtered through an
 explicit allowlist: only `Content-Type` and `Content-Encoding` are forwarded,
-while Freeside generates `Host`, the final `Content-Length` and (only when
-configured) `Authorization: Bearer <splash.apiKey>`. Client `Authorization`,
+while Freeside generates `Host`, the final `Content-Length` and an internal
+`Authorization: Bearer <key>` using the automatically generated Splash API
+key. Client `Authorization`,
 `x-api-key`, `Origin`, `Cookie`, `X-Forwarded-*` and all other headers are
 **never** forwarded to Splash. See
 [header-forwarding.md](header-forwarding.md).

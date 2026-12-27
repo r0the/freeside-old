@@ -61,8 +61,8 @@ pub(crate) const FORWARDED_CLIENT_HEADERS: &[&str] = &["content-type", "content-
 ///   at most one of each).
 /// - `Content-Length` is always generated from `body_len`, the exact final
 ///   (possibly rewritten/spooled) body length, never taken from the client.
-/// - `Authorization: Bearer <api_key>` is generated only when Freeside has an
-///   internal `splash.apiKey` configured. Client `Authorization`/`x-api-key`
+/// - `Authorization: Bearer <api_key>` is always generated from Freeside's
+///   internal per-process Splash key. Client `Authorization`/`x-api-key`
 ///   are never copied.
 /// - `Host` is intentionally not set here; reqwest derives it from the
 ///   loopback upstream URL. Reqwest also adds its built-in default
@@ -70,7 +70,7 @@ pub(crate) const FORWARDED_CLIENT_HEADERS: &[&str] = &["content-type", "content-
 pub(crate) fn build_upstream_headers(
     client_headers: &HeaderMap,
     body_len: usize,
-    api_key: Option<&str>,
+    api_key: &str,
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for name in FORWARDED_CLIENT_HEADERS {
@@ -82,9 +82,7 @@ pub(crate) fn build_upstream_headers(
     if let Ok(value) = HeaderValue::from_str(&body_len.to_string()) {
         headers.insert(CONTENT_LENGTH, value);
     }
-    if let Some(key) = api_key
-        && let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}"))
-    {
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {api_key}")) {
         headers.insert(axum::http::header::AUTHORIZATION, value);
     }
     headers
@@ -1084,7 +1082,7 @@ async fn forward(
             url,
         )
         .body(forward_body);
-    let upstream_headers = build_upstream_headers(headers, body_len, cfg.splash.api_key.as_deref());
+    let upstream_headers = build_upstream_headers(headers, body_len, &cfg.splash.api_key);
     for (name, value) in upstream_headers.iter() {
         req_builder = req_builder.header(name, value);
     }
@@ -1674,7 +1672,7 @@ mod tests {
                 HeaderValue::from_static(value),
             );
         }
-        let upstream = build_upstream_headers(&client, 42, Some("internal-secret"));
+        let upstream = build_upstream_headers(&client, 42, "internal-secret");
         assert_eq!(
             header_names(&upstream),
             vec![
@@ -1693,13 +1691,18 @@ mod tests {
     }
 
     #[test]
-    fn upstream_headers_omit_internal_auth_without_configured_key() {
+    fn upstream_headers_always_replace_client_auth_with_internal_key() {
         let mut client = HeaderMap::new();
         client.insert("authorization", HeaderValue::from_static("Bearer client"));
         client.insert("x-api-key", HeaderValue::from_static("client-key"));
-        let upstream = build_upstream_headers(&client, 0, None);
-        assert_eq!(header_names(&upstream), vec!["content-length"]);
+        let upstream = build_upstream_headers(&client, 0, "generated-key");
+        assert_eq!(
+            header_names(&upstream),
+            vec!["authorization", "content-length"]
+        );
         assert_eq!(upstream[CONTENT_LENGTH], "0");
+        assert_eq!(upstream["authorization"], "Bearer generated-key");
+        assert!(!upstream.contains_key("x-api-key"));
     }
 
     #[test]
@@ -1709,8 +1712,11 @@ mod tests {
         client.append(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         client.append("content-encoding", HeaderValue::from_static("identity"));
         client.append("content-encoding", HeaderValue::from_static("gzip"));
-        let upstream = build_upstream_headers(&client, 7, None);
-        assert_eq!(header_names(&upstream), vec!["content-length"]);
+        let upstream = build_upstream_headers(&client, 7, "generated-key");
+        assert_eq!(
+            header_names(&upstream),
+            vec!["authorization", "content-length"]
+        );
     }
 
     #[test]
@@ -1724,7 +1730,7 @@ mod tests {
             HeaderName::from_bytes(b"Content-Encoding").unwrap(),
             HeaderValue::from_static("identity"),
         );
-        let upstream = build_upstream_headers(&client, 11, Some("key"));
+        let upstream = build_upstream_headers(&client, 11, "key");
         assert_eq!(upstream[CONTENT_TYPE], "application/json; charset=utf-8");
         assert_eq!(upstream["content-encoding"], "identity");
         assert_eq!(upstream[CONTENT_LENGTH], "11");

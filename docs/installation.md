@@ -178,7 +178,8 @@ app or by `freeside service`, and it is not covered by the standard setup.
 - [ ] Models present locally, or a download started from the status page.
 - [ ] `freeside deps doctor` clean.
 - [ ] Config file mode `0600`, secrets not in the config where avoidable
-      (`splash.apiKey`, `ddns.token` accept environment overrides).
+      (`ddns.token` accepts an environment override; the internal Splash API
+      key is generated automatically and cannot be configured).
 
 ## 6. Known limitations
 

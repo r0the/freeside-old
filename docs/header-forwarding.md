@@ -16,7 +16,7 @@ lives in one place, `src/http.rs`:
 | `Content-Type` | Required on JSON body routes; must be `application/json` or `application/*+json`, otherwise `415`. |
 | `Content-Length` | Required on body routes and must describe the final body. |
 | `Content-Encoding` | Zero or one; absent or `identity` is accepted, anything else returns `415`. |
-| `Authorization` (Bearer) / `x-api-key` | Only checked when Splash runs with `--api-key`. Freeside injects its own `Authorization` only when `splash.apiKey` is configured. |
+| `Authorization` (Bearer) / `x-api-key` | Only checked when Splash runs with `--api-key`. Freeside always starts Splash with its generated internal key and injects `Authorization: Bearer <key>`. |
 | `Transfer-Encoding` | Explicitly rejected by Splash with `400`. |
 | `Origin` | Validated against Splash's `--allowed-origin`/same-origin; mismatches return `403`. |
 | `Access-Control-Request-Method` / `Access-Control-Request-Headers` | Only relevant to `OPTIONS` preflight, which Freeside has no route for. |
@@ -48,8 +48,9 @@ keeps Splash's at-most-one expectation intact.
 - `Content-Length`: always set to the exact final body length returned by
   `ReceivedRequest::into_forward_body` – correct for inline bodies, rewritten
   alias bodies, and spooled/streaming bodies. The client's value is never used.
-- `Authorization: Bearer <splash.apiKey>`: added only when `splash.apiKey` is
-  configured.
+- `Authorization: Bearer <key>`: always added using the internal key Freeside
+  generates for the current server process and passes to its Splash children.
+  The key is never configurable, persisted, or logged.
 - Note: the reqwest HTTP client library itself always attaches its built-in
   default `Accept: */*` to outgoing requests. This is generated locally, is not
   copied from the client, and is ignored by Splash; a client's own `Accept`
@@ -66,8 +67,8 @@ hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`,
 
 ## Rationale
 
-- **Auth:** Client credentials are never forwarded; only the operator's
-  configured internal `splash.apiKey` is used toward Splash.
+- **Auth:** Client credentials are never forwarded; only the automatically
+  generated internal Splash key is used toward Splash.
 - **Origin / CORS:** A browser POST to Freeside at `http://127.0.0.1:8000`
   carries `Origin: http://127.0.0.1:8000`, while the upstream `Host` is
   `127.0.0.1:8001`. Forwarding `Origin` would make Splash reject the request

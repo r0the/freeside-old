@@ -265,6 +265,7 @@ struct FakeState {
     request_no: AtomicU64,
     event_log: Option<std::path::PathBuf>,
     record_headers: bool,
+    api_key: String,
 }
 
 impl FakeState {
@@ -337,6 +338,20 @@ async fn handle(State(state): State<Arc<FakeState>>, req: Request<Body>) -> Resp
                 "headers": recorded,
             })
             .to_string(),
+        );
+    }
+
+    let expected_auth = format!("Bearer {}", state.api_key);
+    if header_string(&headers, "authorization").as_deref() != Some(expected_auth.as_str()) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "error": {
+                    "message": "missing or invalid Splash API key",
+                    "type": "authentication_error",
+                    "code": "invalid_api_key"
+                }
+            }),
         );
     }
 
@@ -673,6 +688,13 @@ async fn main() {
             process::exit(1);
         }
     };
+    let api_key = std::env::var("SPLASH_API_KEY")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            eprintln!("fake-splash: SPLASH_API_KEY is required");
+            process::exit(2);
+        });
     let state = Arc::new(FakeState {
         model: args.model.clone(),
         aliases: args.aliases.clone(),
@@ -680,6 +702,7 @@ async fn main() {
         request_no: AtomicU64::new(0),
         event_log: args.event_log.clone(),
         record_headers: args.record_headers,
+        api_key,
     });
     let app = Router::new().fallback(any(handle)).with_state(state);
     serve_record.write(json!({"phase": "ready"}));

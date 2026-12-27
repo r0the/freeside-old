@@ -159,9 +159,7 @@ impl Manager {
         cmd.stderr(Stdio::piped());
         cmd.envs(&self.cfg.splash.env);
         cmd.envs(&model.env);
-        if let Some(key) = &self.cfg.splash.api_key {
-            cmd.env("SPLASH_API_KEY", key);
-        }
+        cmd.env("SPLASH_API_KEY", &self.cfg.splash.api_key);
         #[cfg(unix)]
         unsafe {
             cmd.pre_exec(|| {

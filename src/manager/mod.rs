@@ -357,7 +357,7 @@ mod tests {
                 port: 0,
                 default_args: vec![],
                 env: HashMap::new(),
-                api_key: None,
+                api_key: "test-key".into(),
                 start_timeout_ms: 1000,
                 shutdown_timeout_ms: 500,
                 drain_wait_ms: 0,

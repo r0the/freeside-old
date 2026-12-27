@@ -469,10 +469,11 @@ impl Manager {
             return None;
         }
         let url = format!("http://127.0.0.1:{}/v1/models", self.cfg.splash.port);
-        let mut req = self.client.get(url).timeout(Duration::from_millis(1500));
-        if let Some(key) = &self.cfg.splash.api_key {
-            req = req.bearer_auth(key);
-        }
+        let req = self
+            .client
+            .get(url)
+            .timeout(Duration::from_millis(1500))
+            .bearer_auth(&self.cfg.splash.api_key);
         match req.send().await {
             Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
             _ => None,
@@ -488,10 +489,11 @@ impl Manager {
             return None;
         }
         let url = format!("http://127.0.0.1:{}/status", self.cfg.splash.port);
-        let mut req = self.client.get(url).timeout(Duration::from_millis(1500));
-        if let Some(key) = &self.cfg.splash.api_key {
-            req = req.bearer_auth(key);
-        }
+        let req = self
+            .client
+            .get(url)
+            .timeout(Duration::from_millis(1500))
+            .bearer_auth(&self.cfg.splash.api_key);
         match req.send().await {
             Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
             _ => None,
@@ -507,10 +509,11 @@ impl Manager {
             return;
         }
         let url = format!("http://127.0.0.1:{}/status", self.cfg.splash.port);
-        let mut req = self.client.get(url).timeout(Duration::from_millis(1500));
-        if let Some(key) = &self.cfg.splash.api_key {
-            req = req.bearer_auth(key);
-        }
+        let req = self
+            .client
+            .get(url)
+            .timeout(Duration::from_millis(1500))
+            .bearer_auth(&self.cfg.splash.api_key);
         let Ok(resp) = req.send().await else { return };
         if !resp.status().is_success() {
             return;
