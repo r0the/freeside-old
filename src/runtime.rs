@@ -550,7 +550,7 @@ pub fn report(
             root: None,
             supported: false,
             warning: Some(
-                "Bundled Splash payload not found; install it with `freeside deps install splash`"
+                "Bundled Splash payload not found; install it with `freeside deps install`"
                     .to_string(),
             ),
         },
@@ -1439,6 +1439,22 @@ mod tests {
     #[test]
     fn version_support_accepts_a_v_prefix() {
         assert!(version_supported("v1.9.2"));
+    }
+
+    #[test]
+    fn missing_payload_recommends_valid_deps_install_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("runtime/splash");
+        let report = report(&base, None, true, &[]);
+        let warning = report.splash.warning.expect("missing payload warning");
+        assert!(
+            warning.contains("`freeside deps install`"),
+            "unexpected warning: {warning}"
+        );
+        assert!(
+            !warning.contains("deps install splash"),
+            "invalid archive argument in warning: {warning}"
+        );
     }
 
     #[test]

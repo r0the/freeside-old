@@ -1111,7 +1111,7 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
         (None, _) => record(
             "splash-version",
             false,
-            "No Splash installation found (install the bundled payload with `freeside deps install splash`)".to_string(),
+            "No Splash installation found (install the bundled payload with `freeside deps install`)".to_string(),
         ),
     }
 

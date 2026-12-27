@@ -2606,3 +2606,51 @@ async fn doctor_does_not_create_log_directory_when_log_file_is_null() {
         "log file must not be created"
     );
 }
+
+#[tokio::test]
+async fn doctor_recommends_valid_deps_install_command_when_splash_missing() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&json!({
+            "listen": {"host": "127.0.0.1", "port": free_port()},
+            "splash": {
+                "command": "missing-splash",
+                "port": 1,
+                "logFile": null,
+                "stateFile": dir.path().join("state.json")
+            },
+            "dependencies": {
+                "splashDir": dir.path().join("missing-splash-payloads")
+            },
+            "models": [{"name": "A", "id": "owner/A"}],
+            "wireguard": {"enabled": false}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
+        .arg("--config")
+        .arg(&config_path)
+        .args(["doctor", "--format", "json"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
+    let checks = doctor["checks"].as_array().unwrap();
+    let splash_version = checks
+        .iter()
+        .find(|c| c["name"] == "splash-version")
+        .expect("splash-version check");
+    let detail = splash_version["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("`freeside deps install`"),
+        "unexpected doctor detail: {detail}"
+    );
+    assert!(
+        !detail.contains("deps install splash"),
+        "doctor must not recommend an archive named splash: {detail}"
+    );
+}
