@@ -3,21 +3,18 @@ import SwiftUI
 
 struct RemoteAccessTabView: View {
     @EnvironmentObject private var localServer: LocalServerViewModel
-    @EnvironmentObject private var viewModel: AppViewModel
 
-    @State private var enabled = false
-    @State private var endpoint = ""
-    @State private var bind = "0.0.0.0"
-    @State private var port = "8080"
-    @State private var allowedCidrs = "10.77.0.0/24"
-    @State private var interface = "utun7"
-    @State private var listenPort = "51820"
-    @State private var serverAddress = "10.77.0.1/24"
-    @State private var presharedKey = true
-    @State private var adminEnabled = true
-    @State private var formError: String?
+    @State private var toggleEnabled = false
+    @State private var showingConfig = false
 
     private var config: WireguardServerConfig? { localServer.wireguardConfig }
+
+    private var serverURL: String {
+        let address = config?.serverAddress ?? "10.77.0.1/24"
+        let port = config?.port ?? 8080
+        let host = address.split(separator: "/").first.map(String.init) ?? address
+        return "http://\(host):\(port)"
+    }
 
     var body: some View {
         ScrollView {
@@ -31,8 +28,7 @@ struct RemoteAccessTabView: View {
                         .padding(10)
                         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    statusPanel
-                    configurationPanel
+                    togglePanel
                     WireguardTabView(profile: localServer.isRunning && localServer.canManage
                         ? localServer.localServerProfile : nil)
                 }
@@ -40,14 +36,50 @@ struct RemoteAccessTabView: View {
             }
             .padding()
         }
+        .navigationTitle("Remote-Zugang")
+        .task {
+            await localServer.refresh()
+            syncToggle()
+        }
         .task(id: localServer.isRunning) {
             await localServer.reloadWireguardConfig()
-            apply(localServer.wireguardConfig)
+            syncToggle()
+        }
+        .onChange(of: localServer.wireguardConfig?.enabled) { _, newValue in
+            guard !localServer.wireguardBusy else { return }
+            toggleEnabled = newValue ?? false
+        }
+        .sheet(isPresented: $showingConfig) {
+            if let config = localServer.wireguardConfig {
+                RemoteAccessConfigDialog(config: config)
+                    .environmentObject(localServer)
+            }
         }
     }
 
-    private var statusPanel: some View {
+    private var togglePanel: some View {
         GlassPanel(title: "Remote-Zugang") {
+            HStack(spacing: 10) {
+                Toggle("Remote-Zugang aktivieren", isOn: Binding(
+                    get: { toggleEnabled },
+                    set: { setRemoteAccess($0) }
+                ))
+                .toggleStyle(.switch)
+                .font(.headline)
+                .disabled(
+                    localServer.wireguardBusy || !localServer.canManage || localServer.binary == nil
+                )
+                Spacer()
+                if localServer.wireguardBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+            Text(
+                "Aktivieren installiert bei Bedarf WireGuard, startet den lokalen Server und richtet den Tunnel mit der Standardkonfiguration ein. Deaktivieren stoppt den Tunnel."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 StatusBadge(
                     text: config?.enabled == true ? "aktiv" : "deaktiviert",
@@ -55,7 +87,7 @@ struct RemoteAccessTabView: View {
                 )
                 if let config {
                     StatusBadge(
-                        text: config.helperInstalled ? "Helfer installiert" : "Helfer fehlt",
+                        text: config.helperInstalled ? "WireGuard installiert" : "WireGuard nicht installiert",
                         tone: config.helperInstalled ? .ok : .warn
                     )
                     StatusBadge(
@@ -65,24 +97,21 @@ struct RemoteAccessTabView: View {
                 }
                 Spacer()
             }
-            if let config {
-                if let effective = config.effectiveEndpoint, !effective.isEmpty {
-                    Text("Effektiver Endpoint: \(effective)")
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
+            HStack(spacing: 12) {
+                Text("Server-URL: \(serverURL)")
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                Spacer()
+                Button {
+                    showingConfig = true
+                } label: {
+                    Label("Konfiguration bearbeiten", systemImage: "gearshape")
                 }
-                Text("Der Helfer übernimmt wireguard-go, Interface, Route und wg setconf. Die gebündelten Tools werden mitgeliefert; eine Installation über Homebrew ist nicht nötig.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if !config.helperInstalled {
-                    Text("Zum Starten des Tunnels wird einmalig ein Admin-Passwort für die Installation des Root-Helfers benötigt. Danach erfolgen Start, Stop und Konfigurationsänderungen ohne weitere Abfragen.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                Text("Starte den lokalen Server, um den Remote-Zugang zu verwalten.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                .buttonStyle(.glass)
+                .disabled(
+                    localServer.wireguardBusy || !localServer.canManage
+                        || localServer.wireguardConfig == nil
+                )
             }
             if let tunnelError = config?.helperError, !tunnelError.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
@@ -108,58 +137,52 @@ struct RemoteAccessTabView: View {
                     .foregroundStyle(.green)
                     .textSelection(.enabled)
             }
-            Divider()
-            HStack(spacing: 8) {
-                if !localServer.isRunning, localServer.canManage, localServer.isInstalled {
-                    Button("Server starten") {
-                        Task {
-                            await localServer.start()
-                            await localServer.reloadWireguardConfig()
-                            apply(localServer.wireguardConfig)
-                        }
-                    }
-                    .buttonStyle(.glassProminent)
-                    .disabled(localServer.isBusy || localServer.wireguardBusy)
-                }
-                if config?.helperInstalled == true {
-                    Button("Helfer aktualisieren") {
-                        Task { await localServer.installWireguardHelper() }
-                    }
-                    .buttonStyle(.glass)
-                    .disabled(localServer.wireguardBusy || !localServer.canManage || localServer.binary == nil)
-                    Button("Helfer entfernen", role: .destructive) {
-                        Task { await localServer.removeWireguardHelper() }
-                    }
-                    .buttonStyle(.glass)
-                    .disabled(localServer.wireguardBusy || !localServer.canManage)
-                } else {
-                    Button("Helfer installieren") {
-                        Task { await localServer.installWireguardHelper() }
-                    }
-                    .buttonStyle(.glassProminent)
-                    .disabled(localServer.wireguardBusy || !localServer.canManage || localServer.binary == nil)
-                }
-                Button("Aktualisieren") {
-                    Task {
-                        await localServer.refresh()
-                        await localServer.reloadWireguardConfig()
-                        apply(localServer.wireguardConfig)
-                    }
-                }
-                .buttonStyle(.glass)
-                .disabled(localServer.wireguardBusy)
-            }
         }
     }
 
-    private var configurationPanel: some View {
-        GlassPanel(title: "WireGuard-Konfiguration") {
-            Toggle("Remote-Zugang aktiviert", isOn: $enabled)
-                .toggleStyle(.switch)
-            field("Endpoint (optional)", text: $endpoint, prompt: "freeside.example.com:51820")
-            Text("Leer lassen, um die DynDNS-Domain mit dem UDP-Port zu verwenden.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    private func setRemoteAccess(_ enabled: Bool) {
+        guard !localServer.wireguardBusy else { return }
+        toggleEnabled = enabled
+        Task {
+            _ = await localServer.setRemoteAccess(enabled)
+            syncToggle()
+        }
+    }
+
+    private func syncToggle() {
+        toggleEnabled = localServer.wireguardConfig?.enabled ?? false
+    }
+}
+
+struct RemoteAccessConfigDialog: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var localServer: LocalServerViewModel
+
+    private let originalEndpoint: String?
+
+    @State private var bind: String
+    @State private var port: String
+    @State private var allowedCidrs: String
+    @State private var interface: String
+    @State private var listenPort: String
+    @State private var serverAddress: String
+    @State private var formError: String?
+    @State private var isSaving = false
+
+    init(config: WireguardServerConfig) {
+        originalEndpoint = config.endpoint
+        _bind = State(initialValue: config.bind)
+        _port = State(initialValue: String(config.port))
+        _allowedCidrs = State(initialValue: config.allowedCidrs.joined(separator: ", "))
+        _interface = State(initialValue: config.interface)
+        _listenPort = State(initialValue: String(config.listenPort))
+        _serverAddress = State(initialValue: config.serverAddress)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("WireGuard-Konfiguration")
+                .font(.headline)
             HStack(spacing: 12) {
                 field("UDP-Port", text: $listenPort, prompt: "51820")
                 field("Listener-Port im Tunnel", text: $port, prompt: "8080")
@@ -170,10 +193,6 @@ struct RemoteAccessTabView: View {
             }
             field("Listener-Bind", text: $bind, prompt: "0.0.0.0")
             field("Erlaubte Quellnetze (kommagetrennt)", text: $allowedCidrs, prompt: "10.77.0.0/24")
-            Toggle("Preshared Key für neue Peers", isOn: $presharedKey)
-                .toggleStyle(.switch)
-            Toggle("wg-Status und Diagnose aktiv", isOn: $adminEnabled)
-                .toggleStyle(.switch)
             if let formError {
                 Label(formError, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
@@ -189,19 +208,31 @@ struct RemoteAccessTabView: View {
             }
             Divider()
             HStack(spacing: 8) {
-                Button("Speichern & Neustart") {
+                Button("Zurücksetzen") {
+                    reset()
+                }
+                .buttonStyle(.glass)
+                .disabled(isSaving || localServer.wireguardBusy)
+                Spacer()
+                Button("Abbrechen") {
+                    dismiss()
+                }
+                .buttonStyle(.glass)
+                .keyboardShortcut(.cancelAction)
+                .disabled(isSaving)
+                Button("Speichern") {
                     Task { await save() }
                 }
                 .buttonStyle(.glassProminent)
-                .disabled(localServer.wireguardBusy || !localServer.canManage || !localServer.isRunning)
-                Button("Zurücksetzen") {
-                    apply(localServer.wireguardConfig)
-                    formError = nil
-                }
-                .buttonStyle(.glass)
-                .disabled(localServer.wireguardBusy)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    isSaving || localServer.wireguardBusy || !localServer.canManage
+                        || !localServer.isRunning
+                )
             }
         }
+        .padding(20)
+        .frame(width: 560)
     }
 
     private func field(_ label: String, text: Binding<String>, prompt: String) -> some View {
@@ -215,18 +246,14 @@ struct RemoteAccessTabView: View {
         }
     }
 
-    private func apply(_ config: WireguardServerConfig?) {
-        guard let config else { return }
-        enabled = config.enabled
-        endpoint = config.endpoint ?? ""
+    private func reset() {
+        guard let config = localServer.wireguardConfig else { return }
         bind = config.bind
         port = String(config.port)
         allowedCidrs = config.allowedCidrs.joined(separator: ", ")
         interface = config.interface
         listenPort = String(config.listenPort)
         serverAddress = config.serverAddress
-        presharedKey = config.presharedKey
-        adminEnabled = config.wireguardAdminEnabled
         formError = nil
     }
 
@@ -240,21 +267,24 @@ struct RemoteAccessTabView: View {
             .split(whereSeparator: { $0 == "," || $0 == "\n" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let update = WireguardConfigUpdate(
-            enabled: enabled,
+            enabled: localServer.wireguardConfig?.enabled ?? false,
             bind: bind.trimmingCharacters(in: .whitespacesAndNewlines),
             port: numericPort,
             allowedCidrs: cidrs,
             interface: interface.trimmingCharacters(in: .whitespacesAndNewlines),
             listenPort: numericListen,
             serverAddress: serverAddress.trimmingCharacters(in: .whitespacesAndNewlines),
-            endpoint: trimmedEndpoint.isEmpty ? nil : trimmedEndpoint,
-            presharedKey: presharedKey,
-            wireguardAdminEnabled: adminEnabled
+            endpoint: originalEndpoint,
+            presharedKey: true,
+            wireguardAdminEnabled: true
         )
+        isSaving = true
+        defer { isSaving = false }
         if await localServer.saveWireguardConfig(update) {
-            apply(localServer.wireguardConfig)
+            dismiss()
+        } else if let error = localServer.wireguardError {
+            formError = error
         }
     }
 }

@@ -2,14 +2,15 @@ import FreesideCore
 import SwiftUI
 
 enum SidebarSelection: Hashable {
-    case server
+    case splash
+    case remoteAccess
     case profile(UUID)
 }
 
 struct ContentView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @EnvironmentObject private var localServer: LocalServerViewModel
-    @State private var selection: SidebarSelection? = .server
+    @State private var selection: SidebarSelection? = .splash
     @State private var showingAddProfile = false
     @State private var deletingProfile: ServerProfile?
 
@@ -19,8 +20,10 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
         } detail: {
             switch selection {
-            case .server:
+            case .splash:
                 LocalServerView()
+            case .remoteAccess:
+                RemoteAccessTabView()
             case .profile(let id):
                 if viewModel.profiles.contains(where: { $0.id == id }) {
                     DashboardView()
@@ -73,7 +76,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    sidebarHeader("Lokale Server", count: nil)
+                    sidebarHeader("Lokal", count: nil)
                     SidebarServerRow(
                         isInstalled: localServer.isInstalled,
                         isRunning: localServer.isRunning,
@@ -83,11 +86,25 @@ struct ContentView: View {
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
-                        selection == .server ? Color.accentColor.opacity(0.16) : Color.clear,
+                        selection == .splash ? Color.accentColor.opacity(0.16) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .onTapGesture { selection = .server }
+                    .onTapGesture { selection = .splash }
+
+                    SidebarRemoteAccessRow(
+                        isRunning: localServer.isRunning,
+                        config: localServer.wireguardConfig
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        selection == .remoteAccess ? Color.accentColor.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onTapGesture { selection = .remoteAccess }
 
                     sidebarHeader("Anbieter", count: viewModel.profiles.count)
                         .padding(.top, 6)
@@ -189,7 +206,45 @@ private struct SidebarServerRow: View {
         HStack(spacing: 10) {
             SidebarIcon(systemImage: "server.rack", tint: .indigo)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Lokaler Server")
+                Text("Splash")
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Circle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+                .accessibilityLabel(subtitle)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct SidebarRemoteAccessRow: View {
+    let isRunning: Bool
+    let config: WireguardServerConfig?
+
+    private var subtitle: String {
+        guard isRunning else { return "Server nicht gestartet" }
+        guard config?.enabled == true else { return "Deaktiviert" }
+        return config?.tunnelRunning == true ? "Aktiv" : "Tunnel gestoppt"
+    }
+
+    private var statusColor: Color {
+        guard isRunning, config?.enabled == true else { return .secondary }
+        return config?.tunnelRunning == true ? .green : .orange
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            SidebarIcon(systemImage: "lock.shield", tint: .teal)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Remote-Zugang")
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                 Text(subtitle)

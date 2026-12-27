@@ -16,9 +16,11 @@ bundled with Freeside under `Resources/tools` (versions and licenses in
 `Resources/Tools/VERSIONS`). There is **no Homebrew, PATH or system-package
 fallback**; only these bundled copies are used.
 
-In the macOS app open **Lokaler Server → Remote-Zugang** and click
-**Helfer installieren**. macOS asks once for administrator authorization.
-The helper is installed as a root LaunchDaemon:
+In the macOS app open the **Remote-Zugang** sidebar entry and turn on
+**Remote-Zugang aktivieren**. If the helper or bundled tools are missing or
+outdated, macOS asks once for administrator authorization and installs them
+before starting the server and tunnel. The helper is installed as a root
+LaunchDaemon:
 
 - `/Library/PrivilegedHelperTools/dev.freeside.wireguard-helper`
 - `/Library/PrivilegedHelperTools/freeside-tools/{wireguard-go,wg}`
@@ -89,9 +91,9 @@ subnet; `PersistentKeepalive` is set in the generated client profiles.
 
 ## 4. Tunnel lifecycle and peer changes
 
-With the helper installed, enabling **Remote-Zugang** (or saving a
-configuration while the server runs) starts and applies the tunnel
-automatically. Peer creation, rotation and deletion are pushed to the running
+With the helper installed, enabling **Remote-Zugang aktivieren** (or saving
+a configuration while the server runs) starts and applies the tunnel
+automatically; turning the toggle off stops the tunnel. Peer creation, rotation and deletion are pushed to the running
 tunnel immediately; no manual `wg setconf` is needed.
 
 Without the helper, the documented manual sequence is:
@@ -112,8 +114,8 @@ Routing to the Mac's own `10.77.0.1` address does not need IP forwarding.
 
 ## 5. Manage peers
 
-Create a peer and show its QR code in the macOS app under **Lokaler Server →
-Remote-Zugang**, or on the CLI:
+Create a peer and show its QR code in the macOS app under **Remote-Zugang**,
+or on the CLI:
 
 ```sh
 freeside wireguard peer add iphone --note "Beispielgerät"

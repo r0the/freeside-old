@@ -146,6 +146,57 @@ fn elevate(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn launchctl_helper_loaded() -> bool {
+    Command::new("/bin/launchctl")
+        .args(["print", &format!("system/{HELPER_LABEL}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn bootout_helper_and_wait() {
+    for _ in 0..3 {
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &format!("system/{HELPER_LABEL}")])
+            .output();
+        for _ in 0..30 {
+            if !launchctl_helper_loaded() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn bootstrap_helper() -> Result<()> {
+    let mut last_error = String::new();
+    for attempt in 0..8 {
+        let out = Command::new("/bin/launchctl")
+            .args(["bootstrap", "system", PLIST_PATH])
+            .output()
+            .context("bootstrap WireGuard helper")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        // launchd occasionally reports EIO during bootstrapping even though
+        // the job was loaded (usually after replacing an already loaded job).
+        // The socket wait in install_helper verifies that the new helper runs.
+        if launchctl_helper_loaded() {
+            return Ok(());
+        }
+        last_error = if stderr.is_empty() {
+            format!("exit status {}", out.status)
+        } else {
+            stderr
+        };
+        std::thread::sleep(Duration::from_millis(200 * (attempt + 1) as u64));
+    }
+    bail!("launchctl bootstrap failed: {last_error}");
+}
+
 pub fn install_helper(client_uid: Option<u32>, elevated: bool) -> Result<()> {
     let is_root = unsafe { libc::geteuid() == 0 };
     let uid = client_uid.unwrap_or_else(|| unsafe { libc::getuid() });
@@ -168,9 +219,10 @@ pub fn install_helper(client_uid: Option<u32>, elevated: bool) -> Result<()> {
         }
     }
     let exe = std::env::current_exe().context("determine own binary path")?;
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &format!("system/{HELPER_LABEL}")])
-        .output();
+    // Wait for launchd to finish unloading the old job before replacing the
+    // binary and bootstrapping the new one; bootstrapping too early returns
+    // EIO (5: Input/output error) on macOS.
+    bootout_helper_and_wait();
     // Stop a tunnel process left behind by an older helper/daemon before
     // replacing the helper; the restarted Freeside server applies it again.
     let _ = Command::new("/usr/bin/pkill")
@@ -180,6 +232,7 @@ pub fn install_helper(client_uid: Option<u32>, elevated: bool) -> Result<()> {
         ])
         .output();
     std::thread::sleep(Duration::from_millis(300));
+    let _ = fs::remove_file(HELPER_SOCKET);
     fs::create_dir_all("/Library/PrivilegedHelperTools")?;
     let helper_dir = Path::new(ROOT_TOOLS_DIR);
     if helper_dir.exists() {
@@ -233,21 +286,17 @@ pub fn install_helper(client_uid: Option<u32>, elevated: bool) -> Result<()> {
     );
     fs::write(PLIST_PATH, plist).context("write helper LaunchDaemon")?;
     fs::set_permissions(PLIST_PATH, fs::Permissions::from_mode(0o644))?;
-    let out = Command::new("/bin/launchctl")
-        .args(["bootstrap", "system", PLIST_PATH])
-        .output()
-        .context("bootstrap WireGuard helper")?;
-    if !out.status.success() {
-        bail!(
-            "launchctl bootstrap failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    for _ in 0..50 {
+    bootstrap_helper()?;
+    let mut socket_ready = false;
+    for _ in 0..100 {
         if Path::new(HELPER_SOCKET).exists() {
+            socket_ready = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    if !socket_ready {
+        bail!("WireGuard helper did not create {HELPER_SOCKET}");
     }
     println!("WireGuard helper installed and started.");
     println!("Helper binary: {HELPER_BIN}");
@@ -264,9 +313,7 @@ pub fn uninstall_helper(elevated: bool) -> Result<()> {
             "--elevated".to_string(),
         ]);
     }
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &format!("system/{HELPER_LABEL}")])
-        .output();
+    bootout_helper_and_wait();
     let _ = Command::new("/usr/bin/pkill")
         .args([
             "-f",

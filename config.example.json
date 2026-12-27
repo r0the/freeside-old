@@ -13,7 +13,7 @@
     "peers": []
   },
   "wireguardAdmin": {
-    "enabled": false
+    "enabled": true
   },
   "splash": {
     "port": 8001,
@@ -41,7 +41,7 @@
     {
       "name": "Qwen4-35B-A3B",
       "id": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL",
-      "args": ["--lora", "~/.local/share/splash-proxy/loras/german"]
+      "args": ["--lora", "~/.local/share/freeside/loras/german"]
     },
     {
       "name": "Qwen3.8-27B",

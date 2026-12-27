@@ -9,6 +9,44 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-27
+
+### Changed
+
+- macOS app Remote-Zugang: shows the tunnel server URL
+  (`http://<server-address>:<port>`) instead of the effective endpoint,
+  renames the helper badge to "WireGuard installiert", and moves the
+  WireGuard configuration into a dialog with Zurücksetzen / Speichern /
+  Abbrechen (saving restarts the server, endpoint is no longer edited in the
+  dialog).
+- Preshared keys for new WireGuard peers and `wg` status/diagnostics are
+  always enabled; their toggles were removed from the configuration dialog.
+- `config.example.json` now references the LoRA under
+  `~/.local/share/freeside/loras/german` and enables `wireguardAdmin` by
+  default.
+
+## [0.5.4] - 2026-12-27
+
+### Fixed
+
+- Installing/updating the WireGuard helper no longer fails with
+  `launchctl bootstrap failed: 5: Input/output error`: the old LaunchDaemon
+  job is now fully unloaded before replacing the helper, the socket is
+  recreated, bootstrap is retried, and a job loaded despite an EIO response is
+  verified via the helper socket before reporting success.
+
+## [0.5.3] - 2026-12-27
+
+### Changed
+
+- macOS app: the local server entry is now labeled **Splash** with a Splash
+  check section (version/source and required checks) at the top of the view;
+  **Remote-Zugang** is its own sidebar entry below it.
+- macOS app: **Remote-Zugang** now has a top **Remote-Zugang aktivieren**
+  toggle. Enabling it checks/installs the privileged helper and bundled tools
+  when needed, starts the local server, and applies the default remote-access
+  configuration; disabling it stops the tunnel.
+
 ## [0.5.2] - 2026-12-27
 
 ### Fixed
@@ -265,7 +303,10 @@ First feature-complete development release.
   `service install`.
 - Structured JSON Lines logging and persistent request statistics.
 
-[Unreleased]: https://github.com/r0the/freeside/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/r0the/freeside/compare/v0.5.4...v0.5.5
+[0.5.4]: https://github.com/r0the/freeside/compare/v0.5.3...v0.5.4
+[0.5.3]: https://github.com/r0the/freeside/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/r0the/freeside/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/r0the/freeside/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/r0the/freeside/compare/v0.4.0...v0.5.0

@@ -100,6 +100,7 @@ public struct DoctorReport: Decodable, Sendable {
     public var listen: ListenInfo?
     public var checks: [DoctorCheck]
     public var problems: [String]
+    public var dependencies: DependencyStatus?
 
     public var hasProblems: Bool { !problems.isEmpty }
 
@@ -111,10 +112,11 @@ public struct DoctorReport: Decodable, Sendable {
         listen = try c.decodeIfPresent(ListenInfo.self, forKey: .listen)
         checks = try c.decodeIfPresent([DoctorCheck].self, forKey: .checks) ?? []
         problems = try c.decodeIfPresent([String].self, forKey: .problems) ?? []
+        dependencies = try? c.decodeIfPresent(DependencyStatus.self, forKey: .dependencies)
     }
 
     enum CodingKeys: String, CodingKey {
-        case status, version, configPath, listen, checks, problems
+        case status, version, configPath, listen, checks, problems, dependencies
     }
 }
 
@@ -184,6 +186,49 @@ public enum BundledTools {
                 && FileManager.default.isExecutableFile(
                     atPath: $0.appendingPathComponent("wireguard-go").path)
         }
+    }
+}
+
+/// Root-level WireGuard tunnel helper and tools installed outside the app
+/// bundle. The app checks whether they are present and match the bundled
+/// versions before enabling remote access.
+public enum WireguardHelperInstallation {
+    public static let helperBinaryPath = "/Library/PrivilegedHelperTools/dev.freeside.wireguard-helper"
+    public static let helperPlistPath = "/Library/LaunchDaemons/dev.freeside.wireguard-helper.plist"
+    public static let toolsDirectoryPath = "/Library/PrivilegedHelperTools/freeside-tools"
+    static let toolNames = ["wireguard-go", "wg"]
+
+    public static func needsInstall(binary: FreesideBinary, bundledTools: URL? = nil) -> Bool {
+        needsInstall(
+            binaryPath: binary.url,
+            bundledTools: bundledTools ?? BundledTools.resolve(binary: binary),
+            helperBinary: URL(fileURLWithPath: helperBinaryPath),
+            helperPlist: URL(fileURLWithPath: helperPlistPath),
+            toolsDirectory: URL(fileURLWithPath: toolsDirectoryPath)
+        )
+    }
+
+    static func needsInstall(
+        binaryPath: URL,
+        bundledTools: URL?,
+        helperBinary: URL,
+        helperPlist: URL,
+        toolsDirectory: URL
+    ) -> Bool {
+        let fileManager = FileManager.default
+        guard fileManager.isExecutableFile(atPath: helperBinary.path),
+              fileManager.fileExists(atPath: helperPlist.path),
+              fileManager.contentsEqual(atPath: binaryPath.path, andPath: helperBinary.path),
+              let bundledTools
+        else { return true }
+        for name in toolNames {
+            let installed = toolsDirectory.appendingPathComponent(name)
+            let source = bundledTools.appendingPathComponent(name)
+            guard fileManager.isExecutableFile(atPath: installed.path),
+                  fileManager.contentsEqual(atPath: source.path, andPath: installed.path)
+            else { return true }
+        }
+        return false
     }
 }
 

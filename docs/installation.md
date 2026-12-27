@@ -48,7 +48,8 @@ macOS installer wizard (Welcome → Install → Summary). It installs
 `Freeside.app` to `/Applications` and asks for an administrator password
 for that copy.
 
-After launching Freeside, open the **Lokale Server** view in the sidebar.
+After launching Freeside, open the **Splash** view in the sidebar. The Splash
+check section at the top shows the payload version and required checks.
 Installing and starting the local server are separate steps:
 
 **Installieren** (or **Aktualisieren** when a newer server version is

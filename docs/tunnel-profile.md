@@ -191,7 +191,7 @@ freeside wireguard server-config [--output FILE]
 
 `peer add`, `rotate` and `conf` print `.conf` text (it contains the private
 key); treat stdout and any written file as secret. The macOS app's
-**Lokaler Server → Remote-Zugang** tab creates peers, shows the QR code, rotates and deletes them.
+**Remote-Zugang** sidebar entry creates peers, shows the QR code, rotates and deletes them.
 
 ## 6. Bootstrap
 

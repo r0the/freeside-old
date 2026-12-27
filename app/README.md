@@ -13,15 +13,22 @@ server installation, service control, model control and a menu-bar extra.
   (`Ddns.swift`, `Dependencies.swift`, `Wireguard.swift`), profile
   persistence (`ProfileStore`). Tested without Xcode.
 - `Sources/Freeside/` – SwiftUI app shell: `AppViewModel` (2 s polling),
-  `ContentView` with a sidebar for **Lokale Server** and the configured
-  provider profiles. Selecting **Lokale Server** opens the local server view
-  with **Server** (installation, service control, diagnostics) and
-  **Remote-Zugang** (`RemoteAccessTabView`): WireGuard configuration, helper
-  installation, tunnel status and peer management (`WireguardTabView`:
-  create a peer, show its QR code, rotate/delete). Selecting a provider
-  profile opens `DashboardView` with **Status**, **Abhängigkeiten**
-  (`DependenciesTabView`: Splash version/source and the model inventory) and
-  **DynDNS** tabs, plus a `MenuBarExtra`.
+  `ContentView` with a sidebar for the local section (**Splash** and
+  **Remote-Zugang**) and the configured provider profiles. Selecting
+  **Splash** opens the local server view with the Splash check section at the
+  top (version and required Splash checks), installation and service control.
+  Selecting **Remote-Zugang** (`RemoteAccessTabView`) shows a top
+  **Remote-Zugang aktivieren** toggle. Enabling it installs or updates the
+  privileged helper and bundled tools when needed (one admin prompt), starts
+  the local server and applies the remote-access configuration; disabling it
+  stops the tunnel. The view shows the tunnel server URL
+  (`http://<server-address>:<port>`), opens the WireGuard configuration in a
+  dialog (Zurücksetzen / Speichern / Abbrechen, saving restarts the server)
+  and offers peer management (`WireguardTabView`: create a peer, show its QR
+  code, rotate/delete).
+  Selecting a provider profile opens `DashboardView` with **Status**,
+  **Abhängigkeiten** (`DependenciesTabView`: Splash version/source and the
+  model inventory) and **DynDNS** tabs, plus a `MenuBarExtra`.
 - `scripts/make-bundle.sh` – assembles an unsigned `Freeside.app` from a
   release build, including the Splash payload (`splash-payload.tar.gz`, fetched
   from the pinned `../splash-payload.version` if no archive is supplied),
@@ -66,8 +73,8 @@ swift test
   See [docs/api.md](../docs/api.md) and
   [docs/tunnel-profile.md](../docs/tunnel-profile.md).
 - WireGuard tools are bundled in `Resources/Tools`; there is no Homebrew or
-  PATH fallback. The root tunnel helper is installed once from the
-  Remote-Zugang tab after an admin prompt.
+  PATH fallback. Enabling Remote-Zugang installs the root tunnel helper and
+  tools once after an admin prompt and keeps them in sync with the app.
 - Minimum deployment target: macOS 26 (Liquid Glass).
 - Signing, notarization and Sparkle auto-update are not implemented; they
   require a Developer ID certificate.

@@ -117,13 +117,27 @@ import Testing
      "listen":{"host":"127.0.0.1","port":8000},
      "checks":[{"name":"splash-binary","ok":false,"detail":"not found"},
                {"name":"local-port","ok":true,"detail":"Port 8000: free"}],
-     "problems":["not found"]}
+     "problems":["not found"],
+     "dependencies":{"splash":{"version":"1.9.2","source":"bundled","supported":true},
+                     "models":[]}}
     """.data(using: .utf8)!
     let report = try JSONDecoder().decode(DoctorReport.self, from: json)
     #expect(report.hasProblems == true)
     #expect(report.listen?.port == 8000)
     #expect(report.checks.count == 2)
     #expect(report.checks[1].ok == true)
+    #expect(report.dependencies?.splash?.version == "1.9.2")
+    #expect(report.dependencies?.splash?.supported == true)
+}
+
+@Test func decodesDoctorReportWithoutDependencies() throws {
+    let json = """
+    {"status":"ok","version":"0.2.0","configPath":"/tmp/config.json",
+     "checks":[],"problems":[]}
+    """.data(using: .utf8)!
+    let report = try JSONDecoder().decode(DoctorReport.self, from: json)
+    #expect(report.dependencies == nil)
+    #expect(report.checks.isEmpty)
 }
 
 @Test func detectsWhenInstalledServerVersionDiffersFromApp() {
@@ -158,6 +172,56 @@ import Testing
         configURL: dir.appendingPathComponent("config.json")
     )
     #expect(try await missing.installedVersion() == nil)
+}
+
+@Test func detectsWhenWireguardHelperNeedsInstall() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("freeside-helper-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    func writeExecutable(_ url: URL, _ content: String) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(content.utf8).write(to: url)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    let binary = dir.appendingPathComponent("bundle/freeside")
+    let bundledTools = dir.appendingPathComponent("bundle/tools")
+    let helper = dir.appendingPathComponent("system/helper")
+    let plist = dir.appendingPathComponent("system/helper.plist")
+    let installedTools = dir.appendingPathComponent("system/tools")
+    try writeExecutable(binary, "server-v2")
+    try writeExecutable(bundledTools.appendingPathComponent("wireguard-go"), "wg-go-v2")
+    try writeExecutable(bundledTools.appendingPathComponent("wg"), "wg-v2")
+
+    func needsInstall() -> Bool {
+        WireguardHelperInstallation.needsInstall(
+            binaryPath: binary,
+            bundledTools: bundledTools,
+            helperBinary: helper,
+            helperPlist: plist,
+            toolsDirectory: installedTools
+        )
+    }
+
+    #expect(needsInstall())
+    try writeExecutable(helper, "server-v2")
+    try Data().write(to: plist)
+    try writeExecutable(installedTools.appendingPathComponent("wireguard-go"), "wg-go-v2")
+    try writeExecutable(installedTools.appendingPathComponent("wg"), "wg-v2")
+    #expect(!needsInstall())
+
+    try writeExecutable(helper, "server-v1")
+    #expect(needsInstall())
+    try writeExecutable(helper, "server-v2")
+    try writeExecutable(installedTools.appendingPathComponent("wg"), "wg-v1")
+    #expect(needsInstall())
+    try writeExecutable(installedTools.appendingPathComponent("wg"), "wg-v2")
+    try FileManager.default.removeItem(at: plist)
+    #expect(needsInstall())
 }
 
 @Test func resolvesBundledSplashPayloadNextToBinary() throws {

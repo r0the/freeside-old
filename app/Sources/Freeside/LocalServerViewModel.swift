@@ -48,7 +48,7 @@ final class LocalServerViewModel: ObservableObject {
         let host = (rawHost.isEmpty || rawHost == "0.0.0.0" || rawHost == "::")
             ? "127.0.0.1" : rawHost
         let port = listen?.port ?? 8000
-        return ServerProfile(name: "Lokaler Server", baseURL: "http://\(host):\(port)", kind: .local)
+        return ServerProfile(name: "Splash", baseURL: "http://\(host):\(port)", kind: .local)
     }
 
     var isForeignServer: Bool { foreignServer != nil }
@@ -239,6 +239,143 @@ final class LocalServerViewModel: ObservableObject {
             wireguardMessage = nil
             return false
         }
+    }
+
+    /// Toggles remote access as one user action: enabling installs or updates
+    /// the helper and tools when needed, starts the server and applies the
+    /// remote-access configuration; disabling stops the tunnel and listener.
+    @discardableResult
+    func setRemoteAccess(_ enabled: Bool) async -> Bool {
+        guard canManage else {
+            wireguardError = "Der lokale Server läuft unter einem anderen Benutzer und kann hier nicht verwaltet werden."
+            return false
+        }
+        guard let service else {
+            wireguardError = "Kein lokales Binary gefunden."
+            return false
+        }
+        wireguardBusy = true
+        isBusy = true
+        wireguardError = nil
+        wireguardMessage = nil
+        defer {
+            wireguardBusy = false
+            isBusy = false
+        }
+        do {
+            if enabled {
+                return try await enableRemoteAccess(service)
+            }
+            return try await disableRemoteAccess(service)
+        } catch {
+            wireguardError = error.localizedDescription
+            wireguardMessage = nil
+            await loadState()
+            return false
+        }
+    }
+
+    private func enableRemoteAccess(_ service: LocalService) async throws -> Bool {
+        guard let binary else {
+            throw FreesideError.unreachable("Kein freeside-Binary gefunden.")
+        }
+        // 1./2. Install or update the root helper and bundled tools when missing
+        // or outdated. The helper requests administrator privileges once.
+        if WireguardHelperInstallation.needsInstall(binary: binary) {
+            wireguardMessage = "WireGuard wird installiert …"
+            _ = try await service.installWireguardHelper()
+            await loadState()
+        }
+        // 3. Start the local server when needed.
+        guard isInstalled else {
+            throw FreesideError.unreachable("Der lokale Server ist nicht installiert.")
+        }
+        if !isRunning {
+            wireguardMessage = "Lokaler Server wird gestartet …"
+            _ = try await service.start()
+            await loadState()
+        }
+        guard isRunning else {
+            throw FreesideError.unreachable("Der lokale Server konnte nicht gestartet werden.")
+        }
+        // 4. Apply the remote-access configuration and restart the server so
+        // the WireGuard listener and tunnel helper pick it up.
+        await reloadWireguardConfig()
+        if wireguardConfig == nil {
+            throw FreesideError.unreachable(wireguardError ?? "WireGuard-Konfiguration nicht verfügbar.")
+        }
+        wireguardMessage = "Remote-Zugang wird aktiviert …"
+        let saved = try await client.updateWireguardConfig(
+            for: localServerProfile, update: wireguardUpdate(enabled: true))
+        wireguardConfig = saved
+        _ = try await service.restart()
+        await loadState()
+        if let error = wireguardConfig?.helperError, !error.isEmpty {
+            wireguardError = error
+            wireguardMessage = nil
+            return true
+        }
+        wireguardError = nil
+        wireguardMessage = "Remote-Zugang ist aktiviert."
+        return true
+    }
+
+    private func disableRemoteAccess(_ service: LocalService) async throws -> Bool {
+        guard isInstalled else {
+            throw FreesideError.unreachable("Der lokale Server ist nicht installiert.")
+        }
+        let wasRunning = isRunning
+        if !isRunning {
+            wireguardMessage = "Lokaler Server wird gestartet …"
+            _ = try await service.start()
+            await loadState()
+        }
+        guard isRunning else {
+            throw FreesideError.unreachable("Der lokale Server konnte nicht gestartet werden.")
+        }
+        await reloadWireguardConfig()
+        wireguardMessage = "Remote-Zugang wird deaktiviert …"
+        let saved = try await client.updateWireguardConfig(
+            for: localServerProfile, update: wireguardUpdate(enabled: false))
+        wireguardConfig = saved
+        _ = try await service.restart()
+        await loadState()
+        if !wasRunning {
+            _ = try? await service.stop()
+            await loadState()
+        }
+        wireguardError = nil
+        wireguardMessage = "Remote-Zugang ist deaktiviert."
+        return true
+    }
+
+    private func wireguardUpdate(enabled: Bool) -> WireguardConfigUpdate {
+        if let config = wireguardConfig {
+            return WireguardConfigUpdate(
+                enabled: enabled,
+                bind: config.bind,
+                port: config.port,
+                allowedCidrs: config.allowedCidrs,
+                interface: config.interface,
+                listenPort: config.listenPort,
+                serverAddress: config.serverAddress,
+                endpoint: config.endpoint,
+                presharedKey: true,
+                wireguardAdminEnabled: true
+            )
+        }
+        return WireguardConfigUpdate(
+            enabled: enabled,
+            bind: "0.0.0.0",
+            port: 8080,
+            allowedCidrs: ["10.77.0.0/24"],
+            interface: "utun7",
+            listenPort: 51820,
+            serverAddress: "10.77.0.1/24",
+            endpoint: nil,
+            presharedKey: true,
+            wireguardAdminEnabled: true
+        )
     }
 
     func installWireguardHelper() async {
