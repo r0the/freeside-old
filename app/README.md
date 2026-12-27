@@ -12,11 +12,15 @@ server installation, service control, model control and a menu-bar extra.
   client (`FreesideClient`), DynDNS, dependency and WireGuard peer models
   (`Ddns.swift`, `Dependencies.swift`, `Wireguard.swift`), profile
   persistence (`ProfileStore`). Tested without Xcode.
-- `Sources/Freeside/` – SwiftUI app shell: `AppViewModel` (3 s polling),
-  `ContentView`/`DashboardView` with **Status**, **Abhängigkeiten**
-  (`DependenciesTabView`: Splash version/source and the model inventory),
-  **DynDNS** and **WireGuard** (`WireguardTabView`: create a peer, show its
-  QR code, rotate/delete) tabs per Anbieter, `MenuBarExtra`.
+- `Sources/Freeside/` – SwiftUI app shell: `AppViewModel` (2 s polling),
+  `ContentView` with a sidebar for **Lokale Server** and the configured
+  provider profiles. Selecting **Lokale Server** opens the separate local
+  server management view (installation and service control, without the
+  provider tabs). Selecting a provider profile opens `DashboardView` with
+  **Status**, **Abhängigkeiten** (`DependenciesTabView`: Splash version/source
+  and the model inventory), **DynDNS** and **WireGuard**
+  (`WireguardTabView`: create a peer, show its QR code, rotate/delete) tabs,
+  plus a `MenuBarExtra`.
 - `scripts/make-bundle.sh` – assembles an unsigned `Freeside.app` from a
   release build, including the Splash payload (`splash-payload.tar.gz`, fetched
   from the pinned `../splash-payload.version` if no archive is supplied) and
@@ -55,7 +59,11 @@ swift test
 - Profiles live in `~/Library/Application Support/Freeside/profiles.json`
   (atomic writes). Default profile: `http://127.0.0.1:8000` (local).
 - Remote profiles use plain HTTP (HTTPS is not yet implemented); they belong
-  on the WireGuard network. Remote writes are not part of the current scope.
+  on the WireGuard network. Remote writes allowed by the listener work: DynDNS
+  configuration and WireGuard peer deletion. Enrolment actions (create peer,
+  show QR code, rotate) only work on the local listener; remote profiles get
+  `403` there. See [docs/api.md](../docs/api.md) and
+  [docs/tunnel-profile.md](../docs/tunnel-profile.md).
 - Minimum deployment target: macOS 26 (Liquid Glass).
 - Signing, notarization and Sparkle auto-update are not implemented; they
   require a Developer ID certificate.

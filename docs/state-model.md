@@ -27,10 +27,14 @@ enum Serving {
     Idle,
     Starting { model, instance, pid: Option<u32>, started_at },
     Ready    { model, instance, pid: u32, started_at, ready_at },
-    Stopping { model, instance, pid: Option<u32>, started_at, ready_at },
+    Stopping { model, instance, pid: Option<u32>, started_at, ready_at: Option<String> },
     Failed   { failure: Start | Crash, started_at },
 }
 ```
+
+`ready_at` in `Stopping` is `None` when a `Starting` instance is stopped before
+it ever became `Ready`; it carries the previous `ready_at` when a `Ready`
+instance is stopped.
 
 Transitions (implemented as methods on `RouterState`):
 

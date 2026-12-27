@@ -8,7 +8,7 @@ lives in one place, `src/http.rs`:
   forwarded request (`POST /v1/chat/completions`, `/v1/completions`,
   `/v1/responses`, and forwarded `GET`/`DELETE /v1/responses/{id}`).
 
-## What Splash actually reads (Splash 1.9.1)
+## What Splash actually reads (Splash 1.9.2)
 
 | Request header | Splash behavior |
 | --- | --- |
@@ -79,6 +79,7 @@ hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`,
 - **Hop-by-hop / framing:** Connection management, chunking and length framing
   belong to Freeside/reqwest; client framing headers are never forwarded.
 
-Response headers from Splash are handled separately and unchanged: hop-by-hop
-headers and `Content-Length` are filtered/regenerated as needed by the
-streaming response path.
+Response headers from Splash are handled separately: hop-by-hop headers and
+the upstream `Content-Length` are never copied to the client, and every
+forwarded response is streamed chunked (see
+[streaming-io.md](streaming-io.md)).

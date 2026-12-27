@@ -68,10 +68,10 @@ Rationale, in order of weight:
   user-supplied paths, or is exposed to a wider network or more than one
   trusted operator, account separation becomes necessary again.
 
-### D3 — A dedicated account is a documented escape hatch
+### D3 — A dedicated account is a documented, non-implemented escape hatch
 
 If the server must run without a logged-in user, or must be isolated from
-the operator's home directory, the supported manual configuration is:
+the operator's home directory, the documented manual escape hatch is:
 
 - a dedicated, non-login system account (e.g. `freeside`),
 - a **LaunchDaemon** in `/Library/LaunchDaemons` with `UserName` set to
@@ -81,9 +81,10 @@ the operator's home directory, the supported manual configuration is:
 - `SPLASH_DATA_DIR` in the daemon's `EnvironmentVariables`,
 - root to install the daemon plist.
 
-This path is documented but not the default, because of the duplicate
-download consequence in D1. It is also not automated by `freeside service`
-or the macOS app; it requires manual setup.
+This path is documented but not implemented as an automated or supported
+mode (and not the default), because of the duplicate download consequence in
+D1. It is not automated by `freeside service` or the macOS app; it requires
+manual setup and is not covered by the standard tests.
 
 ## Consequences
 

@@ -52,8 +52,10 @@ full-response buffering path.
 - **Non-SSE JSON model renaming:** `transform::JsonModelRewriter::replace_if_equals`
   rewrites top-level `"model"` string values incrementally (only when the
   decoded value equals the upstream model ID). All other bytes pass through
-  unchanged. When a response is transformed its `Content-Length` is dropped
-  and the response is chunked, as before.
+  unchanged. For every forwarded response — rewritten or not — the upstream
+  `Content-Length` is not copied to the client and the response is delivered
+  chunked; when a response is transformed, the streaming rewrite applies on
+  top of that.
 - **SSE:** framing stays line based (`SseLineRewriter` and `ResponseObserver`).
   Rewriting and usage/TTFT observation are bounded by `MAX_SSE_LINE_BYTES`
   (1 MiB): a line that exceeds the cap is passed through/ignored instead of
@@ -66,8 +68,8 @@ full-response buffering path.
   `input_tokens_details.cached_tokens` / `cache_read_input_tokens` /
   `cached_tokens`) with the same precedence as the previous serde_json path.
   Invalid JSON yields no usage metrics, as before.
-- Response headers are copied with the existing hop-by-hop/content-length
-  filtering and status codes are preserved.
+- Response headers are copied with hop-by-hop and `Content-Length` filtering
+  (`copy_response_headers(..., None)`); status codes are preserved.
 
 ## Bounded limits
 
@@ -148,8 +150,9 @@ Cancellation points:
 - **Stage 2 / live-tail streaming is not implemented:** the full request body
   is received and validated before any bytes are sent to Splash.
 - A top-level `model` string longer than the 4 KiB capture cap is treated as
-  absent, falling back to the default model without alias rewriting (real
-  model names/aliases are far shorter).
+  absent, falling back to the current model if one is running, otherwise the
+  default model, without alias rewriting (real model names/aliases are far
+  shorter).
 - SSE lines above 1 MiB are forwarded unmodified and skipped for usage/TTFT
   observation.
 - The JSON model rewriter handles top-level `"model"` fields only and passes

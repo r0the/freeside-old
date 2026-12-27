@@ -116,10 +116,12 @@ Fixtures live in `tests/fixtures/splash_output/`:
 - `serve_record/v1-shapes.json` — Splash 1.9 `serve-<port>.json` phases,
   warmup, failure kinds, and stale-PID rejection.
 
-Every line fixture declares `fixtureVersion`, `name`, and a list of cases with
-`kind` (`event`, `ignored`, `unrecognized`) and expected event fields.
-`tests` iterate all JSON files in the directory; missing expected events or a
-classification mismatch fail the adapter fixture test.
+Every line fixture declares `fixtureVersion`, `name`, and a list of cases in
+`lines` with `kind` (`event`, `ignored`, `unrecognized`) and expected event
+fields. Serve-record fixtures in `serve_record/` use a list in `cases` with
+`input`/`expected` objects instead. `tests` iterate all JSON files in the
+directory; missing expected events or a classification mismatch fail the
+adapter fixture test.
 
 When Splash changes output wording or record shapes:
 

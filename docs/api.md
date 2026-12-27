@@ -5,16 +5,16 @@
 | `POST /v1/chat/completions` | Resolve the model from `model`, start/switch Splash, forward the request (including SSE streaming). Without `model`: running model or `defaultModel`. |
 | `POST /v1/completions` | Same as `/v1/chat/completions` for legacy completions. |
 | `POST /v1/responses` | Same as `/v1/chat/completions` for the Responses API. |
-| `GET /v1/models` | Configured models/aliases plus live metadata of the loaded model. |
+| `GET /v1/models` | Configured models/aliases plus live metadata of the loaded model; unconfigured entries reported by Splash are appended as live entries (`configured: false`). |
 | `GET /v1/models/{id}` | Single model entry (ID or alias, URL-encoded). |
-| `POST /v1/proxy/switch` | Requires header `X-Freeside-Action: switch`; body `{"model":"…"}` or empty for `defaultModel`: preload/switch the model. |
-| `POST /v1/proxy/download` | Requires header `X-Freeside-Action: download`; body `{"model":"…"}`: start a model download/preparation in a separate process. |
-| `POST /v1/proxy/download/cancel` | Requires header `X-Freeside-Action: cancel`; body `{"model":"…"}`: cancel a running download; partial cache data is kept. |
+| `POST /v1/proxy/switch` | Requires header `X-Freeside-Action: switch`; body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): preload/switch the model. |
+| `POST /v1/proxy/download` | Requires header `X-Freeside-Action: download`; body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): start a model download/preparation in a separate process. |
+| `POST /v1/proxy/download/cancel` | Requires header `X-Freeside-Action: cancel`; body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): cancel a running download; partial cache data is kept. |
 | `GET /v1/responses/{id}` | Forwarded to the running Splash instance. |
 | `DELETE /v1/responses/{id}` | Forwarded to the running Splash instance. |
 | `GET /health` | `200` while Freeside is running (includes the Freeside version). |
 | `GET /ready` | `200` only with a ready Splash instance, otherwise `503` with phase. |
-| `GET /status` | HTML status page in browsers, including the Freeside version, or JSON otherwise (`?format=json`, `?range=day\|week\|month\|all`). Includes the `ddns` status section. |
+| `GET /`, `GET /status`, `GET /status/` | HTML status page in browsers or with `?format=html`; JSON otherwise (`?format=json`, `?range=day\|week\|month\|all`). Includes the Freeside version and the `ddns` status section. |
 | `GET /wireguard/status` | Read-only `wg show all dump` status merged with configured peers (interface, handshakes, traffic; never private/preshared keys; degrades to `"status":"unavailable"`). |
 | `GET /v1/proxy/wireguard/peers` | Configured peers and tunnel endpoint without private or preshared keys. |
 | `POST /v1/proxy/wireguard/peers` | Requires `X-Freeside-Action: wireguard-peer-create` (local listener only); body `{"name":"…","note":"…","presharedKey":true}`; creates keys/address and returns `{peer, profile, conf}`. |
@@ -31,7 +31,7 @@
 | `GET /favicon.svg` | Project icon as favicon. |
 | `GET /apple-touch-icon.svg` | Project icon as Apple touch icon. |
 | `GET /app-icon.svg` | Project icon. |
-| Everything else | `404` (OpenAI error format). |
+| All other routes | `404` (OpenAI error format). |
 
 The API is deliberately limited to OpenAI routes; Anthropic routes
 (`/v1/messages*`) do not exist. Client request headers are filtered through an

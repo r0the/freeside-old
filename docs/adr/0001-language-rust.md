@@ -25,7 +25,12 @@ type safety and ecosystem for HTTP streaming and TLS are preferred.
 
 ## Consequences
 
-- A single binary with no runtime dependencies.
+- A single binary with no language/link-time runtime dependencies (no Node.js
+  and no Python runtime of its own). External process dependencies remain:
+  Splash is required at runtime, and WireGuard tools (`wg`, `wireguard-go`)
+  are optional for status and peer management. See
+  [dependencies.md](../dependencies.md) and
+  [ADR 0003](0003-installation-and-service-account.md).
 - `Cargo.lock` is committed; CI checks `fmt`, `clippy -D warnings`, and
   tests.
 - The test double `fake-splash` is written in Rust (`src/bin/fake_splash.rs`);

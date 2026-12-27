@@ -48,16 +48,25 @@ macOS installer wizard (Welcome → Install → Summary). It installs
 `Freeside.app` to `/Applications` and asks for an administrator password
 for that copy.
 
-After launching Freeside, the app sets up the local server for the
-logged-in user from its **Lokaler Server** panel:
+After launching Freeside, open the **Lokale Server** view in the sidebar.
+Installing and starting the local server are separate steps:
+
+**Installieren** (or **Aktualisieren** when a newer server version is
+available) prepares the local server for the logged-in user:
 
 1. Copy the core to `~/Library/Application Support/Freeside/freeside`.
 2. Install or update the bundled Splash payload to
    `~/Library/Application Support/Freeside/runtime/splash/<version>/`.
 3. Write `~/Library/Application Support/Freeside/config.json` from the
    bundled template, mode `0600`.
-4. Generate the LaunchAgent plist and register it.
-5. Start the server.
+4. Generate the LaunchAgent plist (`freeside service install`). This step
+   only writes the plist and does not load or start the agent.
+
+**Starten** loads the LaunchAgent if needed (`launchctl bootstrap`) and starts
+the server (`freeside service start`). **Stoppen** and **Neustart** control the
+running agent. If the server is already running during an installation or
+update, the app restarts it so the new version is used; if it is stopped,
+installation leaves it stopped until **Starten** is clicked.
 
 The server also holds a single-instance lock in the state directory
 (`freeside.lock`), so a second instance started with the same configuration
@@ -150,8 +159,9 @@ Stop/remove: `launchctl bootout gui/$(id -u)/dev.freeside` (the plist can be
 deleted afterwards). `service install` only writes the plist and does not
 start anything automatically.
 
-Running the server under a dedicated system account is not part of the
-standard setup and is not automated by the app or by `freeside service`.
+Running the server under a dedicated system account is a documented manual
+escape hatch, not an implemented or supported mode. It is not automated by the
+app or by `freeside service`, and it is not covered by the standard setup.
 
 ## 5. Operator checklist
 
@@ -168,6 +178,7 @@ standard setup and is not automated by the app or by `freeside service`.
 ## 6. Known limitations
 
 - The server does not start before a user logs in on the Mac.
-- A dedicated-account setup with a LaunchDaemon is not automated by the
-  app or by `freeside service`.
+- A dedicated-account setup with a LaunchDaemon is a documented manual escape
+  hatch only, not an implemented or automated mode; it is not automated by the
+  app or by `freeside service` and not covered by the standard tests.
 - The `wg` helper is not bundled.

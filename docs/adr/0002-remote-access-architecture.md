@@ -53,8 +53,10 @@ The Freeside core owns peer management and is the single source of truth:
 - Config section `wireguard.peers[]`, endpoints under `/v1/proxy/wireguard/*`,
   CLI `freeside wireguard …`.
 - Crypto via `x25519-dalek` (RustCrypto, audited); QR via the `qrcode` crate.
-- WireGuard keys are **never** forwarded to clients; clients receive their own
-  private key only, generated at enrolment.
+- WireGuard keys: the server private key and other peers' secrets are **never**
+  forwarded to clients. A peer receives only its own profile — its own private
+  key (generated at enrolment/rotation) and its own optional preshared key —
+  as documented in [docs/tunnel-profile.md](../tunnel-profile.md).
 
 Clients import a generated profile. A client never hand-writes `AllowedIPs`
 or `PersistentKeepalive`, which removes the two most common configuration
