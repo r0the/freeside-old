@@ -64,6 +64,36 @@ fn send_command(command: Value) -> Result<Value> {
     Ok(value)
 }
 
+/// Chooses a free `utunN` interface. The configured name is tried first.
+/// Old helpers require an explicit free name; new helpers still allocate
+/// automatically, but an explicit valid free name is harmless.
+pub fn choose_free_interface(preferred: &str) -> String {
+    fn exists(name: &str) -> bool {
+        let Ok(c) = std::ffi::CString::new(name) else {
+            return true;
+        };
+        unsafe { libc::if_nametoindex(c.as_ptr()) != 0 }
+    }
+    fn valid(name: &str) -> bool {
+        name.strip_prefix("utun")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    }
+    if valid(preferred) && !exists(preferred) {
+        return preferred.to_string();
+    }
+    let start = preferred
+        .strip_prefix("utun")
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(0);
+    for n in start..512 {
+        let candidate = format!("utun{n}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    preferred.to_string()
+}
+
 pub fn apply_tunnel(
     interface: &str,
     address: &str,
@@ -141,6 +171,15 @@ pub fn install_helper(client_uid: Option<u32>, elevated: bool) -> Result<()> {
     let _ = Command::new("/bin/launchctl")
         .args(["bootout", &format!("system/{HELPER_LABEL}")])
         .output();
+    // Stop a tunnel process left behind by an older helper/daemon before
+    // replacing the helper; the restarted Freeside server applies it again.
+    let _ = Command::new("/usr/bin/pkill")
+        .args([
+            "-f",
+            "^/Library/PrivilegedHelperTools/freeside-tools/wireguard-go ",
+        ])
+        .output();
+    std::thread::sleep(Duration::from_millis(300));
     fs::create_dir_all("/Library/PrivilegedHelperTools")?;
     let helper_dir = Path::new(ROOT_TOOLS_DIR);
     if helper_dir.exists() {
@@ -227,6 +266,12 @@ pub fn uninstall_helper(elevated: bool) -> Result<()> {
     }
     let _ = Command::new("/bin/launchctl")
         .args(["bootout", &format!("system/{HELPER_LABEL}")])
+        .output();
+    let _ = Command::new("/usr/bin/pkill")
+        .args([
+            "-f",
+            "^/Library/PrivilegedHelperTools/freeside-tools/wireguard-go ",
+        ])
         .output();
     let _ = fs::remove_file(PLIST_PATH);
     let _ = fs::remove_file(HELPER_BIN);
@@ -386,30 +431,33 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
             Ok(json!({"ok": true, "running": false}))
         }
         "status" => {
-            let interface = value
+            let requested = value
                 .get("interface")
                 .and_then(Value::as_str)
                 .unwrap_or("utun7");
-            let tools_dir = {
-                let guard = state.lock().unwrap();
-                guard.tools_dir.clone()
-            };
-            let running = {
+            let (tools_dir, running, active_interface) = {
                 let mut guard = state.lock().unwrap();
-                match guard.active.as_mut() {
+                let tools_dir = guard.tools_dir.clone();
+                let running = match guard.active.as_mut() {
                     Some(active) => active.child.try_wait().ok().flatten().is_none(),
                     None => false,
-                }
+                };
+                let active_interface = guard
+                    .active
+                    .as_ref()
+                    .map(|active| active.interface.clone())
+                    .unwrap_or_else(|| requested.to_string());
+                (tools_dir, running, active_interface)
             };
             let dump = if running {
-                run_wg_dump(&tools_dir, interface).ok()
+                run_wg_dump(&tools_dir).ok()
             } else {
                 None
             };
             Ok(json!({
                 "ok": true,
                 "running": running && dump.is_some(),
-                "interface": interface,
+                "interface": active_interface,
                 "dump": dump,
                 "status": if running && dump.is_none() { "unavailable" } else if running { "ok" } else { "stopped" },
             }))
@@ -512,26 +560,27 @@ fn route_network(address: &str) -> String {
 impl HelperState {
     fn apply(
         &mut self,
-        interface: &str,
+        _preferred_interface: &str,
         address: &str,
-        listen_port: u16,
+        _listen_port: u16,
         config: &str,
     ) -> Result<()> {
-        let same_interface = self
-            .active
-            .as_ref()
-            .map(|active| active.interface == interface && active.address == address)
-            .unwrap_or(false);
         let alive = self
             .active
             .as_mut()
             .map(|active| active.child.try_wait().ok().flatten().is_none())
             .unwrap_or(false);
-        if same_interface && alive {
-            let config = config.to_string();
-            let interface = interface.to_string();
-            let tools = self.tools_dir.clone();
-            return setconf(&tools, &interface, &config, listen_port);
+        let same_subnet = self
+            .active
+            .as_ref()
+            .map(|active| active.address == address)
+            .unwrap_or(false);
+        if alive && same_subnet {
+            let (iface, tools) = {
+                let active = self.active.as_ref().unwrap();
+                (active.interface.clone(), self.tools_dir.clone())
+            };
+            return setconf(&tools, &iface, config);
         }
         self.stop_active();
         let wireguard_go = self.tools_dir.join("wireguard-go");
@@ -539,21 +588,45 @@ impl HelperState {
         if !wireguard_go.is_file() || !wg.is_file() {
             bail!("bundled WireGuard tools are missing");
         }
+        // macOS allocates a free utunN when wireguard-go is asked for "utun".
+        // A fixed name such as utun7 frequently collides with VPN/Apple
+        // interfaces already present on the machine.
+        let name_file = Path::new(WIREGUARD_RUN_DIR).join("freeside-wg.name");
+        let _ = fs::remove_file(&name_file);
         let child = Command::new(&wireguard_go)
-            .arg(interface)
+            .arg("utun")
+            .env("WG_TUN_NAME_FILE", &name_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
-            .with_context(|| format!("start bundled wireguard-go for {interface}"))?;
+            .context("start bundled wireguard-go")?;
         let mut active = ActiveTunnel {
-            interface: interface.to_string(),
+            interface: String::new(),
             address: address.to_string(),
             child,
         };
         let setup = (|| -> Result<()> {
-            let sock = Path::new(WIREGUARD_RUN_DIR).join(format!("{interface}.sock"));
             for _ in 0..60 {
+                if let Ok(name) = fs::read_to_string(&name_file) {
+                    let name = name.trim().to_string();
+                    if !name.is_empty() {
+                        active.interface = name;
+                        break;
+                    }
+                }
+                if active.child.try_wait()?.is_some() {
+                    bail!("wireguard-go exited before creating a tunnel interface");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if active.interface.is_empty() {
+                bail!("wireguard-go did not report a tunnel interface name");
+            }
+            let _ = fs::remove_file(&name_file);
+            let interface = active.interface.as_str();
+            let sock = Path::new(WIREGUARD_RUN_DIR).join(format!("{interface}.sock"));
+            for _ in 0..40 {
                 if sock.exists() {
                     break;
                 }
@@ -590,12 +663,13 @@ impl HelperState {
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
-            setconf(&self.tools_dir, interface, config, listen_port)?;
+            setconf(&self.tools_dir, interface, config)?;
             Ok(())
         })();
         if let Err(err) = setup {
             let _ = active.child.kill();
             let _ = active.child.wait();
+            let _ = fs::remove_file(&name_file);
             return Err(err);
         }
         self.active = Some(active);
@@ -603,7 +677,7 @@ impl HelperState {
     }
 }
 
-fn setconf(tools_dir: &Path, interface: &str, config: &str, _listen_port: u16) -> Result<()> {
+fn setconf(tools_dir: &Path, interface: &str, config: &str) -> Result<()> {
     let wg = tools_dir.join("wg");
     let mut child = Command::new(&wg)
         .args(["setconf", interface, "/dev/stdin"])
@@ -625,7 +699,7 @@ fn setconf(tools_dir: &Path, interface: &str, config: &str, _listen_port: u16) -
     Ok(())
 }
 
-fn run_wg_dump(tools_dir: &Path, _interface: &str) -> Result<WgDump> {
+fn run_wg_dump(tools_dir: &Path) -> Result<WgDump> {
     let wg = tools_dir.join("wg");
     let output = Command::new(&wg)
         .args(["show", "all", "dump"])

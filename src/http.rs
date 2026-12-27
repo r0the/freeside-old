@@ -550,7 +550,7 @@ async fn handle_inner(
                 "WireGuard configuration is only available on the local listener",
             ));
         }
-        let value = wireguard_config_response(&cfg)
+        let value = wireguard_config_response(&cfg, wireguard.helper_error())
             .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
         return Ok(json_response(StatusCode::OK, value));
     }
@@ -581,7 +581,7 @@ async fn handle_inner(
         let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
         update_wireguard_config(&cfg, payload)
             .map_err(|err| ApiError::new(400, "invalid_request_error", format!("{err:#}")))?;
-        let value = wireguard_config_response(&cfg)
+        let value = wireguard_config_response(&cfg, wireguard.helper_error())
             .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
         return Ok(json_response(StatusCode::OK, value));
     }
@@ -1577,7 +1577,10 @@ fn update_wireguard_config(cfg: &crate::config::Config, payload: Value) -> anyho
     Ok(())
 }
 
-fn wireguard_config_response(cfg: &crate::config::Config) -> anyhow::Result<Value> {
+fn wireguard_config_response(
+    cfg: &crate::config::Config,
+    helper_error: Option<String>,
+) -> anyhow::Result<Value> {
     let loaded = crate::config::Config::load(&cfg.config_path)?;
     let raw = read_raw_config(&cfg.config_path)?;
     let raw_endpoint = raw
@@ -1614,6 +1617,7 @@ fn wireguard_config_response(cfg: &crate::config::Config) -> anyhow::Result<Valu
         "presharedKey": loaded.wireguard.preshared_key,
         "wireguardAdminEnabled": loaded.wireguard_admin.enabled,
         "helperInstalled": helper_installed,
+        "helperError": helper_error,
         "tunnelRunning": tunnel_running,
         "tunnelStatus": tunnel.as_ref().and_then(|v| v.get("status")).and_then(Value::as_str).unwrap_or(if helper_installed { "unavailable" } else { "helper_missing" }),
         "configPath": loaded.config_path,

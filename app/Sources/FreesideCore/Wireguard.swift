@@ -144,6 +144,7 @@ public struct WireguardServerConfig: Decodable, Sendable, Equatable {
     public var presharedKey: Bool
     public var wireguardAdminEnabled: Bool
     public var helperInstalled: Bool
+    public var helperError: String?
     public var tunnelRunning: Bool
     public var tunnelStatus: String?
     public var configPath: String?
@@ -163,6 +164,7 @@ public struct WireguardServerConfig: Decodable, Sendable, Equatable {
         presharedKey = try c.decodeIfPresent(Bool.self, forKey: .presharedKey) ?? true
         wireguardAdminEnabled = try c.decodeIfPresent(Bool.self, forKey: .wireguardAdminEnabled) ?? false
         helperInstalled = try c.decodeIfPresent(Bool.self, forKey: .helperInstalled) ?? false
+        helperError = try c.decodeIfPresent(String.self, forKey: .helperError)
         tunnelRunning = try c.decodeIfPresent(Bool.self, forKey: .tunnelRunning) ?? false
         tunnelStatus = try c.decodeIfPresent(String.self, forKey: .tunnelStatus)
         configPath = try c.decodeIfPresent(String.self, forKey: .configPath)
@@ -171,7 +173,7 @@ public struct WireguardServerConfig: Decodable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case enabled, bind, port, allowedCidrs, interface, listenPort, serverAddress
         case endpoint, effectiveEndpoint, ddnsDomain, presharedKey, wireguardAdminEnabled
-        case helperInstalled, tunnelRunning, tunnelStatus, configPath
+        case helperInstalled, helperError, tunnelRunning, tunnelStatus, configPath
     }
 }
 

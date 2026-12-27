@@ -39,6 +39,27 @@ struct LocalServerView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
+                    if let tunnelError = localServer.wireguardConfig?.helperError,
+                       !tunnelError.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Label(
+                                "Der Server läuft, aber der WireGuard-Tunnel konnte nicht gestartet werden.",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .foregroundStyle(.orange)
+                            .font(.callout.weight(.semibold))
+                            Text(tunnelError)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            .orange.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                    }
                     serviceCard
                 }
             }

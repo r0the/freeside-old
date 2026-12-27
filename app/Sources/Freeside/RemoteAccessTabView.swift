@@ -84,6 +84,20 @@ struct RemoteAccessTabView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            if let tunnelError = config?.helperError, !tunnelError.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("Tunnel konnte nicht gestartet werden", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.callout.weight(.semibold))
+                    Text(tunnelError)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
             if let error = localServer.wireguardError {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
@@ -97,6 +111,11 @@ struct RemoteAccessTabView: View {
             Divider()
             HStack(spacing: 8) {
                 if config?.helperInstalled == true {
+                    Button("Helfer aktualisieren") {
+                        Task { await localServer.installWireguardHelper() }
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(localServer.wireguardBusy || !localServer.canManage || localServer.binary == nil)
                     Button("Helfer entfernen", role: .destructive) {
                         Task { await localServer.removeWireguardHelper() }
                     }

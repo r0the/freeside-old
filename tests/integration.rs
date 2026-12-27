@@ -2388,6 +2388,7 @@ async fn wireguard_config_api_updates_local_config_without_losing_other_sections
     assert_eq!(saved["allowedCidrs"][0], "10.77.0.0/24");
     assert_eq!(saved["effectiveEndpoint"], "new.example.com:51999");
     assert_eq!(saved["presharedKey"], false);
+    assert!(saved.get("helperError").is_some());
 
     let config: Value =
         serde_json::from_str(&std::fs::read_to_string(srv.config_path()).unwrap()).unwrap();

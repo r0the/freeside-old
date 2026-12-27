@@ -9,6 +9,23 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-27
+
+### Added
+
+- Remote-Zugang now surfaces the last tunnel helper error (for example a UDP
+  port conflict) in the local server and Remote-Zugang views instead of only
+  showing "Tunnel gestoppt".
+
+### Fixed
+
+- The WireGuard helper no longer requires the configured `utun7` name to be
+  free: it asks `wireguard-go` for the next free `utunN`, avoiding collisions
+  with existing VPN/Apple interfaces. The server also selects a free interface
+  before handing the request to older helpers.
+- The desired tunnel configuration is persisted by the helper and restored
+  after a helper restart.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added
@@ -235,7 +252,8 @@ First feature-complete development release.
   `service install`.
 - Structured JSON Lines logging and persistent request statistics.
 
-[Unreleased]: https://github.com/r0the/freeside/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/r0the/freeside/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/r0the/freeside/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/r0the/freeside/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/r0the/freeside/releases/tag/v0.3.3

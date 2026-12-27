@@ -342,6 +342,20 @@ pub async fn status_json(
             .await
             .ok()
             .and_then(Result::ok);
+    let helper_interface = helper
+        .as_ref()
+        .and_then(|v| v.get("interface"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let helper_running = helper
+        .as_ref()
+        .and_then(|v| v.get("running"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let display_interface = helper_interface
+        .clone()
+        .unwrap_or_else(|| wireguard.interface.clone());
     let dump_result = if let Some(value) = helper {
         match value.get("dump").cloned().filter(|v| !v.is_null()) {
             Some(dump) => serde_json::from_value::<WgDump>(dump)
@@ -353,10 +367,13 @@ pub async fn status_json(
     };
     match dump_result {
         Ok(dump) => {
-            let running = dump
-                .interfaces
-                .iter()
-                .any(|iface| iface.name == wireguard.interface);
+            let running = if helper_interface.is_some() {
+                helper_running
+            } else {
+                dump.interfaces
+                    .iter()
+                    .any(|iface| iface.name == wireguard.interface)
+            };
             let peers: Vec<Value> = configured_array
                 .into_iter()
                 .map(|mut peer| {
@@ -392,7 +409,7 @@ pub async fn status_json(
                 "enabled": true,
                 "available": true,
                 "command": command,
-                "interface": wireguard.interface,
+                "interface": display_interface,
                 "listenPort": wireguard.listen_port,
                 "serverAddress": wireguard.server_address,
                 "endpoint": wireguard.endpoint,

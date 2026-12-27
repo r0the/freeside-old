@@ -532,6 +532,8 @@ pub struct WireguardService {
     state_path: PathBuf,
     logger: Logger,
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    helper_interface: Arc<std::sync::Mutex<Option<String>>>,
+    helper_error: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl WireguardService {
@@ -547,6 +549,8 @@ impl WireguardService {
             state_path,
             logger,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            helper_interface: Arc::new(std::sync::Mutex::new(None)),
+            helper_error: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -903,10 +907,19 @@ impl WireguardService {
         Ok(out)
     }
 
+    /// Last error reported while applying the tunnel through the helper.
+    pub fn helper_error(&self) -> Option<String> {
+        self.helper_error.lock().unwrap().clone()
+    }
+
+    fn set_helper_error(&self, error: Option<String>) {
+        *self.helper_error.lock().unwrap() = error;
+    }
+
     /// Applies the current server configuration to the privileged tunnel
     /// helper. When remote access is disabled the helper is asked to stop
-    /// the tunnel. A missing helper is reported to the caller but never
-    /// changes peer/state behaviour.
+    /// the tunnel. A missing helper is reported to the caller and stored for
+    /// the Remote-Zugang status, but never changes peer/state behaviour.
     pub async fn sync_helper(&self) -> Result<(), String> {
         let (enabled, interface, address) = {
             let inner = self.inner.read().unwrap();
@@ -917,18 +930,37 @@ impl WireguardService {
             )
         };
         if !enabled {
-            return crate::wireguard_helper::stop_tunnel()
+            *self.helper_interface.lock().unwrap() = None;
+            let result = crate::wireguard_helper::stop_tunnel()
                 .map(|_| ())
                 .or_else(|_| Ok(()));
+            self.set_helper_error(None);
+            return result;
         }
-        let conf = self
-            .server_config()
-            .await
-            .map_err(|err| format!("could not generate WireGuard server config: {err}"))?;
-        let listen_port = self.inner.read().unwrap().config.listen_port;
-        crate::wireguard_helper::apply_tunnel(&interface, &address, listen_port, &conf)
-            .map(|_| ())
-            .map_err(|err| format!("WireGuard helper: {err}"))
+        let result = async {
+            let conf = self
+                .server_config()
+                .await
+                .map_err(|err| format!("could not generate WireGuard server config: {err}"))?;
+            let listen_port = self.inner.read().unwrap().config.listen_port;
+            let active_interface = {
+                let guard = self.helper_interface.lock().unwrap();
+                guard
+                    .clone()
+                    .unwrap_or_else(|| crate::wireguard_helper::choose_free_interface(&interface))
+            };
+            crate::wireguard_helper::apply_tunnel(&active_interface, &address, listen_port, &conf)
+                .map(|_| {
+                    *self.helper_interface.lock().unwrap() = Some(active_interface);
+                })
+                .map_err(|err| format!("{err}"))
+        }
+        .await;
+        match &result {
+            Ok(()) => self.set_helper_error(None),
+            Err(err) => self.set_helper_error(Some(err.clone())),
+        }
+        result
     }
 }
 

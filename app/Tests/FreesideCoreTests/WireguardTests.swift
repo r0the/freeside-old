@@ -129,6 +129,7 @@ import Testing
       "presharedKey": true,
       "wireguardAdminEnabled": true,
       "helperInstalled": true,
+      "helperError": "wg setconf failed: Address already in use",
       "tunnelRunning": true,
       "tunnelStatus": "ok"
     }
@@ -138,6 +139,7 @@ import Testing
     #expect(config.allowedCidrs == ["10.77.0.0/24"])
     #expect(config.effectiveEndpoint == "example.com:51820")
     #expect(config.helperInstalled)
+    #expect(config.helperError?.contains("Address already in use") == true)
     #expect(config.tunnelRunning)
 
     let update = WireguardConfigUpdate(
