@@ -112,3 +112,40 @@ import Testing
     #expect(runtime.transferTx == 8192)
     #expect(runtime.persistentKeepalive == 25)
 }
+
+@Test func decodesWireguardServerConfigAndEncodesUpdate() throws {
+    let json = """
+    {
+      "enabled": true,
+      "bind": "0.0.0.0",
+      "port": 8080,
+      "allowedCidrs": ["10.77.0.0/24"],
+      "interface": "utun7",
+      "listenPort": 51820,
+      "serverAddress": "10.77.0.1/24",
+      "endpoint": null,
+      "effectiveEndpoint": "example.com:51820",
+      "ddnsDomain": "example.com",
+      "presharedKey": true,
+      "wireguardAdminEnabled": true,
+      "helperInstalled": true,
+      "tunnelRunning": true,
+      "tunnelStatus": "ok"
+    }
+    """.data(using: .utf8)!
+    let config = try JSONDecoder().decode(WireguardServerConfig.self, from: json)
+    #expect(config.enabled)
+    #expect(config.allowedCidrs == ["10.77.0.0/24"])
+    #expect(config.effectiveEndpoint == "example.com:51820")
+    #expect(config.helperInstalled)
+    #expect(config.tunnelRunning)
+
+    let update = WireguardConfigUpdate(
+        enabled: true, bind: "0.0.0.0", port: 8080, allowedCidrs: ["10.77.0.0/24"],
+        interface: "utun7", listenPort: 51820, serverAddress: "10.77.0.1/24",
+        endpoint: nil, presharedKey: true, wireguardAdminEnabled: true)
+    let encoded = try JSONEncoder().encode(update)
+    let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    #expect(object["listenPort"] as? Int == 51820)
+    #expect(object["endpoint"] == nil || object["endpoint"] is NSNull)
+}

@@ -174,7 +174,7 @@ listener.
 | `POST /v1/proxy/wireguard/peers` | `wireguard-peer-create` | Body `{"name":"…","note":"…","presharedKey":true}`; creates keys/address, persists config/state, returns `201` with `{peer, profile, conf}`. |
 | `POST /v1/proxy/wireguard/peers/{name}/qr` | `wireguard-peer-qr` | Returns the peer profile as `image/png` QR code. |
 | `POST /v1/proxy/wireguard/peers/{name}/rotate` | `wireguard-peer-rotate` | Generates new private/public key (and new PSK when enabled), updates config/state, returns `{peer, profile, conf}`. Old profile stops working. |
-| `DELETE /v1/proxy/wireguard/peers/{name}` | `wireguard-peer-delete` | Removes peer from config and state. |
+| `DELETE /v1/proxy/wireguard/peers/{name}` | `wireguard-peer-delete` | Removes peer from config and state (local listener only). |
 
 CLI:
 
@@ -191,7 +191,7 @@ freeside wireguard server-config [--output FILE]
 
 `peer add`, `rotate` and `conf` print `.conf` text (it contains the private
 key); treat stdout and any written file as secret. The macOS app's
-**WireGuard** tab creates peers, shows the QR code, rotates and deletes them.
+**Lokaler Server → Remote-Zugang** tab creates peers, shows the QR code, rotates and deletes them.
 
 ## 6. Bootstrap
 

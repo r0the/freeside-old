@@ -902,6 +902,34 @@ impl WireguardService {
         }
         Ok(out)
     }
+
+    /// Applies the current server configuration to the privileged tunnel
+    /// helper. When remote access is disabled the helper is asked to stop
+    /// the tunnel. A missing helper is reported to the caller but never
+    /// changes peer/state behaviour.
+    pub async fn sync_helper(&self) -> Result<(), String> {
+        let (enabled, interface, address) = {
+            let inner = self.inner.read().unwrap();
+            (
+                inner.config.enabled,
+                inner.config.interface.clone(),
+                inner.config.server_address.clone(),
+            )
+        };
+        if !enabled {
+            return crate::wireguard_helper::stop_tunnel()
+                .map(|_| ())
+                .or_else(|_| Ok(()));
+        }
+        let conf = self
+            .server_config()
+            .await
+            .map_err(|err| format!("could not generate WireGuard server config: {err}"))?;
+        let listen_port = self.inner.read().unwrap().config.listen_port;
+        crate::wireguard_helper::apply_tunnel(&interface, &address, listen_port, &conf)
+            .map(|_| ())
+            .map_err(|err| format!("WireGuard helper: {err}"))
+    }
 }
 
 fn load_state(path: &Path, logger: &Logger) -> TunnelState {

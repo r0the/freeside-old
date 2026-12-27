@@ -273,112 +273,22 @@ pub fn installed_version(base: &Path) -> Option<String> {
     versions.first().cloned()
 }
 
-/// Finds a Splash installation.
+/// Finds the bundled Splash payload.
 ///
-/// Order: the newest bundled payload (unless `use_bundled` is false), then
-/// an explicitly configured path, then a system-wide installation on
-/// `PATH` or in a well-known location. A system installation is only
-/// reported, never managed.
+/// Only the bundled payload is supported: there is no configured/system/PATH
+/// fallback. `configured`, `use_bundled` and `search_paths` remain in the
+/// signature for compatibility with older callers/tests but are ignored.
 pub fn locate(
     base: &Path,
-    configured: Option<&str>,
-    use_bundled: bool,
-    search_paths: &[PathBuf],
+    _configured: Option<&str>,
+    _use_bundled: bool,
+    _search_paths: &[PathBuf],
 ) -> Option<SplashPayload> {
-    if use_bundled && let Some(version) = installed_version(base) {
-        let root = install_dir(base, &version);
-        if let Ok(mut payload) = read_release_json(&root) {
-            payload.source = SplashSource::Bundled;
-            return Some(payload);
-        }
-    }
-    if let Some(configured) = configured.map(str::trim).filter(|v| !v.is_empty()) {
-        let path = crate::config::expand_home(configured);
-        if path.is_file() {
-            return Some(SplashPayload {
-                version: version_of(&path).unwrap_or_else(|| "unknown".to_string()),
-                commit: None,
-                root: Some(path.display().to_string()),
-                source: SplashSource::Configured,
-                packaged: false,
-            });
-        }
-    }
-    system_splash(search_paths)
-}
-
-/// Finds a system-wide Splash installation.
-///
-/// The Homebrew formula installs a shell wrapper in `bin/` that execs the
-/// payload's launcher. The version is read from the payload it points
-/// at, so the reported version is the real one.
-pub fn system_splash(search_paths: &[PathBuf]) -> Option<SplashPayload> {
-    for dir in search_paths {
-        let candidate = dir.join("splash");
-        if !is_executable(&candidate) {
-            continue;
-        }
-        let root = launcher_root(&candidate);
-        let (version, packaged) = match root.as_ref() {
-            Some(root) => match read_release_json(root) {
-                Ok(payload) => (payload.version, true),
-                Err(_) => (
-                    version_of(&candidate).unwrap_or_else(|| "unknown".into()),
-                    false,
-                ),
-            },
-            None => (
-                version_of(&candidate).unwrap_or_else(|| "unknown".into()),
-                false,
-            ),
-        };
-        return Some(SplashPayload {
-            version,
-            commit: None,
-            root: Some(candidate.display().to_string()),
-            source: SplashSource::System,
-            packaged,
-        });
-    }
-    None
-}
-
-/// Derives the payload root from a launcher path.
-///
-/// The Homebrew wrapper execs `<prefix>/libexec/install/launcher.py`, so
-/// the payload root is the `libexec` directory above it.
-fn launcher_root(launcher: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(launcher).ok()?;
-    let marker = "/libexec/";
-    let index = text.find(marker)?;
-    let prefix = &text[..index];
-    let rest = &text[index + marker.len()..];
-    if !rest.contains('/') {
-        return None;
-    }
-    Some(PathBuf::from(prefix).join("libexec"))
-}
-
-/// Reads a version from a `splash --version` style output.
-fn version_of(path: &Path) -> Option<String> {
-    let output = std::process::Command::new(path)
-        .arg("--version")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.split_whitespace()
-        .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        .map(|t| t.trim_start_matches('v').to_string())
-}
-
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
+    let version = installed_version(base)?;
+    let root = install_dir(base, &version);
+    let mut payload = read_release_json(&root).ok()?;
+    payload.source = SplashSource::Bundled;
+    Some(payload)
 }
 
 /// One entry of the model inventory.
@@ -628,11 +538,11 @@ pub fn report(
         }
         None => SplashReport {
             version: None,
-            source: SplashSource::System,
+            source: SplashSource::Bundled,
             root: None,
             supported: false,
             warning: Some(
-                "Splash not found; install the bundled payload with `freeside deps install splash`"
+                "Bundled Splash payload not found; install it with `freeside deps install splash`"
                     .to_string(),
             ),
         },
@@ -750,38 +660,13 @@ pub fn search_paths() -> Vec<PathBuf> {
 /// a Python launcher rather than an executable.
 pub fn resolve_splash_command(
     base: &Path,
-    configured: &str,
-    use_bundled: bool,
-    search_paths: &[PathBuf],
+    _configured: &str,
+    _use_bundled: bool,
+    _search_paths: &[PathBuf],
 ) -> Option<SplashCommand> {
-    let configured = configured.trim();
-    // An explicit path is always honoured; the operator asked for it.
-    if configured.contains('/') {
-        let path = crate::config::expand_home(configured);
-        if path.is_file() {
-            return Some(SplashCommand {
-                program: path,
-                prefix_args: Vec::new(),
-                env: Vec::new(),
-            });
-        }
-        return None;
-    }
-    if use_bundled && let Some(version) = installed_version(base) {
-        let root = install_dir(base, &version);
-        if let Some(command) = SplashLayout::of(&root).command() {
-            return Some(command);
-        }
-    }
-    let program = search_paths
-        .iter()
-        .map(|dir| dir.join(configured))
-        .find(|candidate| is_executable(candidate))?;
-    Some(SplashCommand {
-        program,
-        prefix_args: Vec::new(),
-        env: Vec::new(),
-    })
+    let version = installed_version(base)?;
+    let root = install_dir(base, &version);
+    SplashLayout::of(&root).command()
 }
 
 /// A resolved command that starts Splash.
@@ -1790,7 +1675,7 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_path_is_always_honoured() {
+    fn explicit_system_path_is_ignored_in_favour_of_bundled_payload() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("runtime/splash");
         let root = base.join("1.9.2");
@@ -1804,7 +1689,7 @@ mod tests {
         let explicit = dir.path().join("my-splash");
         fs::write(&explicit, "x").unwrap();
         let command = resolve_splash_command(&base, explicit.to_str().unwrap(), true, &[]).unwrap();
-        assert_eq!(command.program, explicit);
+        assert!(command.program.ends_with("python/bin/python3"));
     }
 
     #[test]
@@ -1834,8 +1719,8 @@ mod tests {
         // With useBundled off and no system Splash, the payload must not
         // be reported as the active installation.
         let without_bundled = report(&base, None, false, &[]);
-        assert_eq!(without_bundled.splash.source, SplashSource::System);
-        assert!(without_bundled.splash.version.is_none());
+        assert_eq!(without_bundled.splash.source, SplashSource::Bundled);
+        assert_eq!(without_bundled.splash.version.as_deref(), Some("1.9.2"));
     }
 
     fn payload_archive_version(

@@ -4,19 +4,35 @@ Companion to [ADR 0002](adr/0002-remote-access-architecture.md) and
 [docs/tunnel-profile.md](tunnel-profile.md).
 
 macOS has no WireGuard kernel driver, so the server tunnel runs in userspace
-on a `utun` device with **`wireguard-go`** (MIT) and the standard
-`wireguard-tools` (`wg`, `wg-quick`). The Freeside core only generates peer
-profiles and reads status; it never starts the tunnel by default and never
-runs `sudo` or Homebrew.
+on a `utun` device with **`wireguard-go`** (MIT) and `wg` from
+`wireguard-tools`. The Freeside core generates peer profiles and status; a
+separately installed root LaunchDaemon helper starts and configures the
+tunnel. Nothing depends on Homebrew.
 
-## 1. Install the OS packages once
+## 1. Bundled tools and the privileged helper
 
-Install `wireguard-go` and `wireguard-tools` manually (for example with your
-package manager or from upstream releases). `wireguard-go` is MIT;
-`wireguard-tools` is GPL-2.0 and is used as a separate OS program, never
-linked into Freeside. Put both on `PATH` (or set `wireguardAdmin.wgCommand` to
-the `wg` binary). `freeside doctor` probes them when `wireguardAdmin.enabled`
-is true.
+`wireguard-go` (MIT) and the `wg` helper from `wireguard-tools` (GPL-2.0) are
+bundled with Freeside under `Resources/tools` (versions and licenses in
+`Resources/Tools/VERSIONS`). There is **no Homebrew, PATH or system-package
+fallback**; only these bundled copies are used.
+
+In the macOS app open **Lokaler Server → Remote-Zugang** and click
+**Helfer installieren**. macOS asks once for administrator authorization.
+The helper is installed as a root LaunchDaemon:
+
+- `/Library/PrivilegedHelperTools/dev.freeside.wireguard-helper`
+- `/Library/PrivilegedHelperTools/freeside-tools/{wireguard-go,wg}`
+- `/Library/LaunchDaemons/dev.freeside.wireguard-helper.plist`
+
+After that, saving the configuration and changing peers apply the tunnel
+settings without further password prompts. The helper starts the bundled
+`wireguard-go` as root, configures the interface address and route for the
+validated tunnel subnet, applies the server configuration with `wg setconf`,
+and restores the tunnel after a reboot. It listens only on a UID-checked
+local socket and accepts no arbitrary commands or paths.
+
+The manual fallback remains possible for development; the helper runs as root
+because creating and configuring a `utun` interface requires root on macOS.
 
 ## 2. Configure `config.json`
 
@@ -35,8 +51,7 @@ is true.
     "peers": []
   },
   "wireguardAdmin": {
-    "enabled": true,
-    "wgCommand": "wg"
+    "enabled": true
   }
 }
 ```
@@ -72,42 +87,33 @@ AllowedIPs = 10.77.0.5/32
 `AllowedIPs` per peer is always the single `/32` peer address, never the
 subnet; `PersistentKeepalive` is set in the generated client profiles.
 
-## 4. Start the tunnel and the one-time privileged step
+## 4. Tunnel lifecycle and peer changes
 
-`wireguard-go` and `wg setconf` need no root. Only the interface address and
-route (and IP forwarding, if the Mac should route between networks) need
-root. The core never runs `sudo`; these commands are the documented manual
-step:
+With the helper installed, enabling **Remote-Zugang** (or saving a
+configuration while the server runs) starts and applies the tunnel
+automatically. Peer creation, rotation and deletion are pushed to the running
+tunnel immediately; no manual `wg setconf` is needed.
+
+Without the helper, the documented manual sequence is:
 
 ```sh
 # 1. Create the userspace interface and apply the peer configuration.
-wireguard-go utun7 &
-wg setconf utun7 <(freeside wireguard server-config)
+sudo wireguard-go utun7 &
+sudo wg setconf utun7 <(freeside wireguard server-config)
 
 # 2. One-time privileged step: give the interface its address and route.
 sudo ifconfig utun7 inet 10.77.0.1/24 10.77.0.1 alias
 sudo route -q -n add -inet 10.77.0.0/24 -interface utun7
 ```
 
-The route/address is needed once per tunnel interface start (repeat the
-`sudo` lines if the interface is recreated after a reboot). Optional:
-allow `10.77.0.0/24` on the macOS firewall (and UDP 51820 from the internet
-for the WireGuard endpoint). Routing to the Mac's own `10.77.0.1` address
-does **not** need IP forwarding (`sudo sysctl -w
-net.inet.ip.forwarding=1` is only needed to route between other networks).
-
-If you want to automate the privileged step, a narrowly scoped `sudoers`
-entry for the exact `ifconfig`/`route` commands (or a LaunchDaemon) is an
-operator choice; it is explicitly not a dependency of the core or the
-Freeside LaunchAgent.
-
-Remote clients then use `http://10.77.0.1:8080/v1` (example) as their API base
-URL.
+The route/address must be repeated if the interface is recreated after a
+reboot. Optional: allow UDP 51820 through the macOS firewall and your router.
+Routing to the Mac's own `10.77.0.1` address does not need IP forwarding.
 
 ## 5. Manage peers
 
-Create a peer and show its QR code in the macOS app (**WireGuard** tab), or
-on the CLI:
+Create a peer and show its QR code in the macOS app under **Lokaler Server →
+Remote-Zugang**, or on the CLI:
 
 ```sh
 freeside wireguard peer add iphone --note "Beispielgerät"
@@ -115,16 +121,9 @@ freeside wireguard peer qr iphone
 freeside wireguard peer list
 ```
 
-After peers are added, rotated or removed with the CLI or API, apply the
-updated server configuration to the running interface:
-
-```sh
-wg setconf utun7 <(freeside wireguard server-config)
-```
-
-Rotating or deleting a peer removes the old public key from the generated
-server configuration; the old client profile stops working once the new
-configuration is applied.
+Peer write operations (create, QR, rotate, delete) and the configuration API
+are local-listener only. Remote peer administration is intentionally deferred
+until an authentication/user model exists.
 
 ## 6. Read-only status and diagnostics
 

@@ -5,6 +5,17 @@ struct LocalServerView: View {
     @EnvironmentObject private var localServer: LocalServerViewModel
 
     var body: some View {
+        TabView {
+            serverTab
+                .tabItem { Label("Server", systemImage: "server.rack") }
+            RemoteAccessTabView()
+                .tabItem { Label("Remote-Zugang", systemImage: "lock.shield") }
+        }
+        .navigationTitle("Lokale Server")
+        .task { await localServer.refresh() }
+    }
+
+    private var serverTab: some View {
         ScrollView {
             GlassEffectContainer(spacing: 16) {
                 VStack(alignment: .leading, spacing: 16) {
@@ -33,8 +44,6 @@ struct LocalServerView: View {
             }
             .padding()
         }
-        .navigationTitle("Lokale Server")
-        .task { await localServer.refresh() }
     }
 
     private var serviceCard: some View {

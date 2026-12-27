@@ -542,6 +542,50 @@ async fn handle_inner(
         return Ok(json_response(StatusCode::OK, status));
     }
 
+    if path == "/v1/proxy/wireguard/config" && method == Method::GET {
+        if !local_listener {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "WireGuard configuration is only available on the local listener",
+            ));
+        }
+        let value = wireguard_config_response(&cfg)
+            .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
+        return Ok(json_response(StatusCode::OK, value));
+    }
+
+    if path == "/v1/proxy/wireguard/config" && method == Method::POST {
+        if !local_listener {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "WireGuard configuration is only available on the local listener",
+            ));
+        }
+        if !allow_control {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "WireGuard configuration is disabled on this listener",
+            ));
+        }
+        if !has_action_header(&headers, "wireguard-config") {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "missing X-Freeside-Action header",
+            ));
+        }
+        let limit = cfg.max_body_bytes.min(1024 * 1024);
+        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+        update_wireguard_config(&cfg, payload)
+            .map_err(|err| ApiError::new(400, "invalid_request_error", format!("{err:#}")))?;
+        let value = wireguard_config_response(&cfg)
+            .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
+        return Ok(json_response(StatusCode::OK, value));
+    }
+
     if path == "/v1/proxy/wireguard/peers" && method == Method::GET {
         return Ok(json_response(StatusCode::OK, wireguard.peers_json()));
     }
@@ -627,6 +671,7 @@ async fn handle_inner(
             .create_peer(&name, note, preshared_key)
             .await
             .map_err(peer_api_error)?;
+        let _ = wireguard.sync_helper().await;
         return Ok(json_response(
             StatusCode::CREATED,
             serde_json::to_value(&enrollment).unwrap_or(Value::Null),
@@ -700,6 +745,7 @@ async fn handle_inner(
         }
         let name = percent_decode(raw_name);
         let enrollment = wireguard.rotate_peer(&name).await.map_err(peer_api_error)?;
+        let _ = wireguard.sync_helper().await;
         return Ok(json_response(
             StatusCode::OK,
             serde_json::to_value(&enrollment).unwrap_or(Value::Null),
@@ -718,6 +764,13 @@ async fn handle_inner(
                 "WireGuard peer management is disabled on this listener",
             ));
         }
+        if !local_listener {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "WireGuard peer management is only available on the local listener",
+            ));
+        }
         if !has_action_header(&headers, "wireguard-peer-delete") {
             return Err(ApiError::new(
                 403,
@@ -727,6 +780,7 @@ async fn handle_inner(
         }
         let name = percent_decode(raw);
         wireguard.remove_peer(&name).await.map_err(peer_api_error)?;
+        let _ = wireguard.sync_helper().await;
         return Ok(json_response(StatusCode::OK, json!({"removed": name})));
     }
 
@@ -1433,6 +1487,137 @@ impl Stream for ObservedStream {
             }
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireguardConfigUpdate {
+    enabled: bool,
+    bind: String,
+    port: u16,
+    allowed_cidrs: Vec<String>,
+    interface: String,
+    listen_port: u16,
+    server_address: String,
+    #[serde(default)]
+    endpoint: Option<String>,
+    preshared_key: bool,
+    #[serde(default)]
+    wireguard_admin_enabled: Option<bool>,
+}
+
+fn read_raw_config(path: &std::path::Path) -> anyhow::Result<Value> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| anyhow::anyhow!("read {}: {err}", path.display()))?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|err| anyhow::anyhow!("config is not valid JSON: {err}"))?;
+    if !value.is_object() {
+        anyhow::bail!("config root must be a JSON object");
+    }
+    Ok(value)
+}
+
+fn update_wireguard_config(cfg: &crate::config::Config, payload: Value) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let update: WireguardConfigUpdate =
+        serde_json::from_value(payload).context("invalid WireGuard configuration")?;
+    let mut root = read_raw_config(&cfg.config_path)?;
+    let root_obj = root.as_object_mut().unwrap();
+    let mut wg = root_obj
+        .get("wireguard")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    wg.insert("enabled".into(), json!(update.enabled));
+    wg.insert("bind".into(), json!(update.bind.trim()));
+    wg.insert("port".into(), json!(update.port));
+    wg.insert("allowedCidrs".into(), json!(update.allowed_cidrs));
+    wg.insert("interface".into(), json!(update.interface.trim()));
+    wg.insert("listenPort".into(), json!(update.listen_port));
+    wg.insert("serverAddress".into(), json!(update.server_address.trim()));
+    match update.endpoint.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => {
+            wg.insert("endpoint".into(), json!(value));
+        }
+        _ => {
+            wg.remove("endpoint");
+        }
+    }
+    wg.insert("presharedKey".into(), json!(update.preshared_key));
+    root_obj.insert("wireguard".into(), Value::Object(wg));
+    let mut admin = root_obj
+        .get("wireguardAdmin")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(enabled) = update.wireguard_admin_enabled {
+        admin.insert("enabled".into(), json!(enabled));
+    }
+    root_obj.insert("wireguardAdmin".into(), Value::Object(admin));
+
+    let parent = cfg
+        .config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let bytes = serde_json::to_vec_pretty(&root)?;
+    temp.write_all(&bytes)?;
+    temp.write_all(b"\n")?;
+    temp.as_file().sync_all()?;
+    // Validate with the exact same loader the server uses before replacing
+    // the real configuration.
+    crate::config::Config::load(temp.path()).context("invalid configuration")?;
+    temp.persist(&cfg.config_path)
+        .map_err(|err| anyhow::anyhow!("replace configuration: {}", err.error))?;
+    Ok(())
+}
+
+fn wireguard_config_response(cfg: &crate::config::Config) -> anyhow::Result<Value> {
+    let loaded = crate::config::Config::load(&cfg.config_path)?;
+    let raw = read_raw_config(&cfg.config_path)?;
+    let raw_endpoint = raw
+        .get("wireguard")
+        .and_then(|v| v.get("endpoint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let allowed: Vec<String> = loaded
+        .wireguard
+        .allowed
+        .iter()
+        .map(|cidr| format!("{}/{}", std::net::Ipv4Addr::from(cidr.network), cidr.prefix))
+        .collect();
+    let helper_installed = crate::wireguard_helper::helper_installed();
+    let tunnel = crate::wireguard_helper::helper_status(&loaded.wireguard.interface).ok();
+    let tunnel_running = tunnel
+        .as_ref()
+        .and_then(|v| v.get("running"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(json!({
+        "enabled": loaded.wireguard.enabled,
+        "bind": loaded.wireguard.bind,
+        "port": loaded.wireguard.port,
+        "allowedCidrs": allowed,
+        "interface": loaded.wireguard.interface,
+        "listenPort": loaded.wireguard.listen_port,
+        "serverAddress": loaded.wireguard.server_address,
+        "endpoint": raw_endpoint,
+        "effectiveEndpoint": loaded.wireguard.endpoint,
+        "ddnsDomain": loaded.ddns.domain,
+        "presharedKey": loaded.wireguard.preshared_key,
+        "wireguardAdminEnabled": loaded.wireguard_admin.enabled,
+        "helperInstalled": helper_installed,
+        "tunnelRunning": tunnel_running,
+        "tunnelStatus": tunnel.as_ref().and_then(|v| v.get("status")).and_then(Value::as_str).unwrap_or(if helper_installed { "unavailable" } else { "helper_missing" }),
+        "configPath": loaded.config_path,
+    }))
 }
 
 #[cfg(test)]

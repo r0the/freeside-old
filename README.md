@@ -26,7 +26,7 @@ WireGuard tunnel.
 - **Secure remote access:** local listener plus optional WireGuard listener
   with a CIDR allowlist, generated peer profiles (`.conf`/QR), and DynDNS.
 - **macOS app:** local server installation and control, dependencies, DynDNS,
-  and WireGuard peer management.
+  WireGuard configuration with a privileged helper, and peer management.
 
 ## Documentation
 

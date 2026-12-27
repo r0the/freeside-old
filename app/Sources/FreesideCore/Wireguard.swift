@@ -127,3 +127,92 @@ public struct WireguardDeleteResponse: Decodable, Sendable {
 
     enum CodingKeys: String, CodingKey { case removed }
 }
+
+/// Server-side WireGuard/remote-access configuration managed from the local
+/// server view (`GET /v1/proxy/wireguard/config`).
+public struct WireguardServerConfig: Decodable, Sendable, Equatable {
+    public var enabled: Bool
+    public var bind: String
+    public var port: Int
+    public var allowedCidrs: [String]
+    public var interface: String
+    public var listenPort: Int
+    public var serverAddress: String
+    public var endpoint: String?
+    public var effectiveEndpoint: String?
+    public var ddnsDomain: String?
+    public var presharedKey: Bool
+    public var wireguardAdminEnabled: Bool
+    public var helperInstalled: Bool
+    public var tunnelRunning: Bool
+    public var tunnelStatus: String?
+    public var configPath: String?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        bind = try c.decodeIfPresent(String.self, forKey: .bind) ?? "0.0.0.0"
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 8080
+        allowedCidrs = try c.decodeIfPresent([String].self, forKey: .allowedCidrs) ?? []
+        interface = try c.decodeIfPresent(String.self, forKey: .interface) ?? "utun7"
+        listenPort = try c.decodeIfPresent(Int.self, forKey: .listenPort) ?? 51820
+        serverAddress = try c.decodeIfPresent(String.self, forKey: .serverAddress) ?? "10.77.0.1/24"
+        endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint)
+        effectiveEndpoint = try c.decodeIfPresent(String.self, forKey: .effectiveEndpoint)
+        ddnsDomain = try c.decodeIfPresent(String.self, forKey: .ddnsDomain)
+        presharedKey = try c.decodeIfPresent(Bool.self, forKey: .presharedKey) ?? true
+        wireguardAdminEnabled = try c.decodeIfPresent(Bool.self, forKey: .wireguardAdminEnabled) ?? false
+        helperInstalled = try c.decodeIfPresent(Bool.self, forKey: .helperInstalled) ?? false
+        tunnelRunning = try c.decodeIfPresent(Bool.self, forKey: .tunnelRunning) ?? false
+        tunnelStatus = try c.decodeIfPresent(String.self, forKey: .tunnelStatus)
+        configPath = try c.decodeIfPresent(String.self, forKey: .configPath)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, bind, port, allowedCidrs, interface, listenPort, serverAddress
+        case endpoint, effectiveEndpoint, ddnsDomain, presharedKey, wireguardAdminEnabled
+        case helperInstalled, tunnelRunning, tunnelStatus, configPath
+    }
+}
+
+public struct WireguardConfigUpdate: Encodable, Sendable, Equatable {
+    public var enabled: Bool
+    public var bind: String
+    public var port: Int
+    public var allowedCidrs: [String]
+    public var interface: String
+    public var listenPort: Int
+    public var serverAddress: String
+    public var endpoint: String?
+    public var presharedKey: Bool
+    public var wireguardAdminEnabled: Bool
+
+    public init(
+        enabled: Bool,
+        bind: String,
+        port: Int,
+        allowedCidrs: [String],
+        interface: String,
+        listenPort: Int,
+        serverAddress: String,
+        endpoint: String?,
+        presharedKey: Bool,
+        wireguardAdminEnabled: Bool
+    ) {
+        self.enabled = enabled
+        self.bind = bind
+        self.port = port
+        self.allowedCidrs = allowedCidrs
+        self.interface = interface
+        self.listenPort = listenPort
+        self.serverAddress = serverAddress
+        self.endpoint = endpoint
+        self.presharedKey = presharedKey
+        self.wireguardAdminEnabled = wireguardAdminEnabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, bind, port, allowedCidrs, interface, listenPort, serverAddress
+        case endpoint, presharedKey, wireguardAdminEnabled
+    }
+}

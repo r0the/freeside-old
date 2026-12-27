@@ -80,6 +80,28 @@ public actor FreesideClient {
         )
     }
 
+    // MARK: - WireGuard server configuration (local listener only)
+
+    public func wireguardConfig(for profile: ServerProfile) async throws -> WireguardServerConfig {
+        try await request(
+            profile, path: "/v1/proxy/wireguard/config", type: WireguardServerConfig.self
+        )
+    }
+
+    public func updateWireguardConfig(
+        for profile: ServerProfile, update: WireguardConfigUpdate
+    ) async throws -> WireguardServerConfig {
+        let body = try JSONEncoder().encode(update)
+        return try await request(
+            profile,
+            path: "/v1/proxy/wireguard/config",
+            method: "POST",
+            body: body,
+            headers: ["X-Freeside-Action": "wireguard-config"],
+            type: WireguardServerConfig.self
+        )
+    }
+
     // MARK: - WireGuard peers
 
     public func wireguardPeers(for profile: ServerProfile) async throws -> [WireguardPeer] {

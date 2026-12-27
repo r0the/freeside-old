@@ -13,11 +13,9 @@
     "peers": []
   },
   "wireguardAdmin": {
-    "enabled": false,
-    "wgCommand": "wg"
+    "enabled": false
   },
   "splash": {
-    "command": "splash",
     "port": 8001,
     "defaultArgs": [],
     "startTimeoutMinutes": 30,
@@ -27,8 +25,7 @@
     "stateFile": "~/.local/state/freeside/state.json"
   },
   "dependencies": {
-    "splashDir": "~/Library/Application Support/Freeside/runtime/splash",
-    "useBundled": true
+    "splashDir": "~/Library/Application Support/Freeside/runtime/splash"
   },
   "shutdown": { "graceSeconds": 10 },
   "ddns": {

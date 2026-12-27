@@ -15,7 +15,12 @@ final class LocalServerViewModel: ObservableObject {
     @Published var lastRefreshedAt: Date?
     @Published var foreignServer: LocalServerProcess?
     @Published var foreignVersion: String?
+    @Published var wireguardConfig: WireguardServerConfig?
+    @Published var wireguardError: String?
+    @Published var wireguardMessage: String?
+    @Published var wireguardBusy = false
 
+    private let client = FreesideClient()
     private var service: LocalService?
     private var monitorTask: Task<Void, Never>?
     private var autoUpdateAttempted: String?
@@ -33,6 +38,17 @@ final class LocalServerViewModel: ObservableObject {
         foreignServer = LocalServerDetector.detectForeignServer()
         startMonitoring()
         Task { [weak self] in await self?.refresh() }
+    }
+
+    /// The local API profile used for local-server-only endpoints. It is not
+    /// persisted and always targets loopback.
+    var localServerProfile: ServerProfile {
+        let listen = doctorReport?.listen
+        let rawHost = listen?.host ?? "127.0.0.1"
+        let host = (rawHost.isEmpty || rawHost == "0.0.0.0" || rawHost == "::")
+            ? "127.0.0.1" : rawHost
+        let port = listen?.port ?? 8000
+        return ServerProfile(name: "Lokaler Server", baseURL: "http://\(host):\(port)", kind: .local)
     }
 
     var isForeignServer: Bool { foreignServer != nil }
@@ -72,6 +88,11 @@ final class LocalServerViewModel: ObservableObject {
             foreignVersion = try? await foreignService.version()
         }
         lastRefreshedAt = Date()
+        if isRunning, canManage {
+            await reloadWireguardConfig()
+        } else {
+            wireguardConfig = nil
+        }
     }
 
     private func autoUpdateIfNeeded() async {
@@ -174,6 +195,94 @@ final class LocalServerViewModel: ObservableObject {
 
     func uninstall() async {
         await perform("Deinstallation") { try await self.service?.uninstall() ?? "Kein Binary gefunden." }
+    }
+
+    func reloadWireguardConfig() async {
+        guard isRunning, canManage else {
+            wireguardConfig = nil
+            return
+        }
+        do {
+            wireguardConfig = try await client.wireguardConfig(for: localServerProfile)
+            wireguardError = nil
+        } catch {
+            wireguardError = error.localizedDescription
+            wireguardConfig = nil
+        }
+    }
+
+    @discardableResult
+    func saveWireguardConfig(_ update: WireguardConfigUpdate) async -> Bool {
+        guard canManage, isRunning else {
+            wireguardError = "Der lokale Server muss laufen, um die Konfiguration zu ändern."
+            return false
+        }
+        wireguardBusy = true
+        isBusy = true
+        defer {
+            wireguardBusy = false
+            isBusy = false
+        }
+        do {
+            let saved = try await client.updateWireguardConfig(
+                for: localServerProfile, update: update)
+            wireguardConfig = saved
+            wireguardMessage = "Remote-Zugang gespeichert – Server wird neu gestartet …"
+            wireguardError = nil
+            _ = try await service?.restart()
+            await loadState()
+            if isRunning { await reloadWireguardConfig() }
+            wireguardMessage = "Remote-Zugang gespeichert und Server neu gestartet."
+            return true
+        } catch {
+            wireguardError = error.localizedDescription
+            wireguardMessage = nil
+            return false
+        }
+    }
+
+    func installWireguardHelper() async {
+        guard let service, canManage else {
+            wireguardError = "Kein lokales Binary gefunden."
+            return
+        }
+        wireguardBusy = true
+        isBusy = true
+        defer {
+            wireguardBusy = false
+            isBusy = false
+        }
+        do {
+            wireguardMessage = try await service.installWireguardHelper()
+            wireguardError = nil
+            if isRunning {
+                _ = try await service.restart()
+            }
+            await loadState()
+            if isRunning { await reloadWireguardConfig() }
+        } catch {
+            wireguardError = error.localizedDescription
+            wireguardMessage = nil
+        }
+    }
+
+    func removeWireguardHelper() async {
+        guard let service, canManage else { return }
+        wireguardBusy = true
+        isBusy = true
+        defer {
+            wireguardBusy = false
+            isBusy = false
+        }
+        do {
+            wireguardMessage = try await service.uninstallWireguardHelper()
+            wireguardError = nil
+            await loadState()
+            if isRunning { await reloadWireguardConfig() }
+        } catch {
+            wireguardError = error.localizedDescription
+            wireguardMessage = nil
+        }
     }
 
     private func templateURL() -> URL? {

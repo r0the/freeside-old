@@ -273,8 +273,6 @@ struct DashboardView: View {
                 .tabItem { Label("Abhängigkeiten", systemImage: "shippingbox") }
             DdnsTabView()
                 .tabItem { Label("DynDNS", systemImage: "network") }
-            WireguardTabView()
-                .tabItem { Label("WireGuard", systemImage: "lock.shield") }
         }
         .navigationTitle(viewModel.selectedProfile?.name ?? "Freeside")
     }

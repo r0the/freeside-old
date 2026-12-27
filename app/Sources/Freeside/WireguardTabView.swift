@@ -14,6 +14,7 @@ private struct QRSheetItem: Identifiable {
 /// available on the local listener.
 struct WireguardTabView: View {
     @EnvironmentObject private var viewModel: AppViewModel
+    let profile: ServerProfile?
 
     @State private var name = ""
     @State private var note = ""
@@ -41,10 +42,10 @@ struct WireguardTabView: View {
             }
             .padding()
         }
-        .task(id: viewModel.selectedProfileID) {
+        .task(id: profile?.baseURL) {
             notice = nil
             localError = nil
-            await viewModel.loadWireguardPeers()
+            await viewModel.loadWireguardPeers(for: profile)
         }
         .sheet(item: $qrItem) { item in
             qrSheet(item)
@@ -112,13 +113,14 @@ struct WireguardTabView: View {
                 }
                 .buttonStyle(.glassProminent)
                 .disabled(
-                    viewModel.wireguardBusy
+                    profile == nil
+                        || viewModel.wireguardBusy
                         || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
                 Button {
                     notice = nil
                     localError = nil
-                    Task { await viewModel.loadWireguardPeers() }
+                    Task { await viewModel.loadWireguardPeers(for: profile) }
                 } label: {
                     Text("Aktualisieren")
                 }
@@ -274,6 +276,7 @@ struct WireguardTabView: View {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let peer = await viewModel.createWireguardPeer(
+            for: profile,
             name: trimmedName,
             note: trimmedNote.isEmpty ? nil : trimmedNote,
             presharedKey: presharedKey
@@ -293,7 +296,7 @@ struct WireguardTabView: View {
         qrLoading = true
         qrItem = QRSheetItem(name: peerName)
         Task {
-            let data = await viewModel.loadWireguardQR(name: peerName)
+            let data = await viewModel.loadWireguardQR(for: profile, name: peerName)
             guard qrItem?.name == peerName else { return }
             qrImageData = data
             qrLoading = false
@@ -307,7 +310,7 @@ struct WireguardTabView: View {
         rotateTarget = nil
         localError = nil
         notice = nil
-        if await viewModel.rotateWireguardPeer(name: peer.name) {
+        if await viewModel.rotateWireguardPeer(for: profile, name: peer.name) {
             notice = "Schlüssel für \(peer.name) rotiert. Bitte neuen QR-Code scannen."
             openQR(for: peer.name)
         } else {
@@ -319,7 +322,7 @@ struct WireguardTabView: View {
         deleteTarget = nil
         localError = nil
         notice = nil
-        await viewModel.deleteWireguardPeer(name: peer.name)
+        await viewModel.deleteWireguardPeer(for: profile, name: peer.name)
         if viewModel.wireguardError == nil {
             notice = "Peer \(peer.name) gelöscht."
         } else {

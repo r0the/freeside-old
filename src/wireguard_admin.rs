@@ -182,50 +182,53 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Resolves a command name against `configured` (path or name) and the
-/// well-known search path (Homebrew, `/usr/local/bin`, `~/.local/bin`).
-pub fn resolve_binary(configured: Option<&str>, default_name: &str) -> Option<PathBuf> {
-    let raw = configured.unwrap_or(default_name).trim();
-    if raw.is_empty() {
-        return None;
+/// Directory of the bundled WireGuard tools distributed with Freeside.
+///
+/// There is intentionally no PATH or system-package fallback. In the macOS
+/// app the tools live next to `freeside` (`Resources/tools`); in CLI
+/// releases they are a sibling `tools` directory.
+pub fn bundled_tools_dir() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("FREESIDE_TOOLS_DIR") {
+        let path = PathBuf::from(value);
+        if path.is_dir() {
+            return Some(path);
+        }
     }
-    if raw.contains('/') {
-        let path = crate::config::expand_home(raw);
-        return is_executable(&path).then_some(path);
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    for candidate in [
+        dir.join("tools"),
+        dir.parent()
+            .map(|parent| parent.join("Resources").join("tools"))?,
+    ] {
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
     }
-    crate::runtime::search_paths()
-        .into_iter()
-        .map(|dir| dir.join(raw))
-        .find(|candidate| is_executable(candidate))
+    None
 }
 
-pub fn resolve_wg(admin: &WireguardAdminConfig) -> Option<PathBuf> {
-    resolve_binary(admin.wg_command.as_deref(), "wg")
+pub fn resolve_bundled_tool(name: &str) -> Option<PathBuf> {
+    let path = bundled_tools_dir()?.join(name);
+    is_executable(&path).then_some(path)
+}
+
+/// Only the bundled `wg` is used. `wireguardAdmin.wgCommand` is kept in
+/// the config format for backwards compatibility but is ignored.
+pub fn resolve_wg(_admin: &WireguardAdminConfig) -> Option<PathBuf> {
+    resolve_bundled_tool("wg")
 }
 
 pub fn resolve_wireguard_go() -> Option<PathBuf> {
-    resolve_binary(None, "wireguard-go")
+    resolve_bundled_tool("wireguard-go")
 }
 
-fn search_path_env() -> Option<String> {
-    let paths = crate::runtime::search_paths();
-    std::env::join_paths(paths)
-        .ok()
-        .map(|value| value.to_string_lossy().into_owned())
-}
-
-fn run_wg_dump_blocking(configured: Option<&str>) -> Result<WgDump, String> {
-    let binary = resolve_binary(configured, "wg").ok_or_else(|| {
-        format!(
-            "wg command not found (configured: {})",
-            configured.unwrap_or("wg")
-        )
+fn run_wg_dump_blocking() -> Result<WgDump, String> {
+    let binary = resolve_bundled_tool("wg").ok_or_else(|| {
+        "bundled wg tool not found (expected in the tools directory next to freeside)".to_string()
     })?;
     let mut command = Command::new(&binary);
     command.args(["show", "all", "dump"]);
-    if let Some(path) = search_path_env() {
-        command.env("PATH", path);
-    }
     let output = command
         .output()
         .map_err(|err| format!("could not run {}: {err}", binary.display()))?;
@@ -241,27 +244,21 @@ fn run_wg_dump_blocking(configured: Option<&str>) -> Result<WgDump, String> {
     parse_dump(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Runs `wg show all dump` outside the async runtime (`spawn_blocking`).
-pub async fn run_wg_dump(configured: Option<&str>) -> Result<WgDump, String> {
-    let configured = configured.map(str::to_string);
-    tokio::task::spawn_blocking(move || run_wg_dump_blocking(configured.as_deref()))
+/// Runs `wg show all dump` using the bundled tool outside the async runtime.
+pub async fn run_wg_dump(_configured: Option<&str>) -> Result<WgDump, String> {
+    tokio::task::spawn_blocking(run_wg_dump_blocking)
         .await
         .map_err(|err| format!("wg status task failed: {err}"))?
 }
 
-/// Probes the configured `wg` binary for `doctor`.
-pub fn probe_wg(admin: &WireguardAdminConfig) -> Result<String, String> {
-    let binary = resolve_wg(admin).ok_or_else(|| {
-        format!(
-            "wg command '{}' not found; install wireguard-tools or set wireguardAdmin.wgCommand",
-            admin.wg_command.as_deref().unwrap_or("wg")
-        )
+/// Probes the bundled `wg` binary for `doctor`.
+pub fn probe_wg(_admin: &WireguardAdminConfig) -> Result<String, String> {
+    let binary = resolve_bundled_tool("wg").ok_or_else(|| {
+        "bundled wg tool not found; Freeside must be started from its app or release bundle"
+            .to_string()
     })?;
     let mut command = Command::new(&binary);
     command.arg("--version");
-    if let Some(path) = search_path_env() {
-        command.env("PATH", path);
-    }
     let output = command
         .output()
         .map_err(|err| format!("could not run {}: {err}", binary.display()))?;
@@ -339,7 +336,22 @@ pub async fn status_json(
         });
     }
 
-    match run_wg_dump(admin.wg_command.as_deref()).await {
+    let interface = wireguard.interface.clone();
+    let helper =
+        tokio::task::spawn_blocking(move || crate::wireguard_helper::helper_status(&interface))
+            .await
+            .ok()
+            .and_then(Result::ok);
+    let dump_result = if let Some(value) = helper {
+        match value.get("dump").cloned().filter(|v| !v.is_null()) {
+            Some(dump) => serde_json::from_value::<WgDump>(dump)
+                .map_err(|err| format!("invalid helper status: {err}")),
+            None => Ok(WgDump::default()),
+        }
+    } else {
+        run_wg_dump(admin.wg_command.as_deref()).await
+    };
+    match dump_result {
         Ok(dump) => {
             let running = dump
                 .interfaces
@@ -480,10 +492,12 @@ mod tests {
         assert!(parse_dump("").unwrap().interfaces.is_empty());
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn fake_wg(dir: &Path, dump: &str) -> PathBuf {
         let dump_path = dir.join("dump.txt");
         std::fs::write(&dump_path, dump).unwrap();
-        let path = dir.join("fake-wg");
+        let path = dir.join("wg");
         std::fs::write(
             &path,
             format!(
@@ -498,12 +512,14 @@ mod tests {
 
     #[tokio::test]
     async fn status_reads_dump_and_merges_configured_peers() {
+        let _env = ENV_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dump = sample_dump();
         let script = fake_wg(dir.path(), &dump);
+        unsafe { std::env::set_var("FREESIDE_TOOLS_DIR", dir.path()) };
         let admin = WireguardAdminConfig {
             enabled: true,
-            wg_command: Some(script.display().to_string()),
+            wg_command: None,
         };
         let wg_cfg = WireguardConfig {
             enabled: true,
@@ -552,10 +568,12 @@ mod tests {
 
     #[tokio::test]
     async fn status_degrades_gracefully_when_wg_is_unavailable() {
+        let _env = ENV_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("FREESIDE_TOOLS_DIR", dir.path()) };
         let admin = WireguardAdminConfig {
             enabled: true,
-            wg_command: Some(dir.path().join("missing-wg").display().to_string()),
+            wg_command: None,
         };
         let wg_cfg = WireguardConfig {
             enabled: true,

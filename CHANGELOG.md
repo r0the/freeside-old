@@ -9,6 +9,42 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### Added
+
+- macOS app: **Lokaler Server → Remote-Zugang** tab with WireGuard server
+  configuration (listener, endpoint, subnet, allowlist, interface, ports,
+  preshared-key default), tunnel status, bundled root helper installation,
+  automatic server restart after saving, and full peer management (create,
+  QR, rotate, delete). Peer administration remains local-listener only.
+- Privileged WireGuard helper (`freeside wireguard-helper`): installed as a
+  root LaunchDaemon after one macOS admin prompt, runs the bundled
+  `wireguard-go`, configures interface address/route, applies `wg setconf`,
+  restores the tunnel on boot and exposes a narrow UID-checked local socket.
+  Peer changes are synchronised to the running tunnel automatically.
+- Local-only WireGuard configuration API: `GET/POST
+  /v1/proxy/wireguard/config` (validated atomic config writes; POST requires
+  `X-Freeside-Action: wireguard-config`).
+- Bundled WireGuard tools (`wireguard-go` 0.0.20250522 and `wg` from
+  wireguard-tools 1.0.20250521) with license notices and version manifest.
+- macOS app now installs bundled tools next to the installed server binary.
+
+### Changed
+
+- Runtime resolution uses bundled tools only: no `PATH`, Homebrew, system
+  Splash, `splash.command`, `wireguardAdmin.wgCommand` or `useBundled`
+  fallback. The legacy config keys remain accepted for compatibility but are
+  ignored. LaunchAgent PATH no longer includes Homebrew directories.
+- WireGuard peer deletion is local-listener only, matching create/QR/rotate.
+- The WireGuard peer tab moved from provider profiles to the local server's
+  Remote-Zugang tab.
+
+### Fixed
+
+- Docs no longer claim that `wireguard-go` runs without root; the helper
+  runs the tunnel as root with a narrow validated interface.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added
@@ -199,7 +235,8 @@ First feature-complete development release.
   `service install`.
 - Structured JSON Lines logging and persistent request statistics.
 
-[Unreleased]: https://github.com/r0the/freeside/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/r0the/freeside/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/r0the/freeside/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/r0the/freeside/releases/tag/v0.3.3
 [0.3.2]: https://github.com/r0the/freeside/releases/tag/v0.3.2

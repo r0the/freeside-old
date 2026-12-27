@@ -240,97 +240,75 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    // MARK: - WireGuard peers
+    // MARK: - WireGuard peers (local server only)
 
-    func loadWireguardPeers() async {
-        guard let profile = selectedProfile else { return }
-        let profileID = profile.id
+    func loadWireguardPeers(for profile: ServerProfile?) async {
+        guard let profile else { return }
         do {
-            let peers = try await client.wireguardPeers(for: profile)
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
-            wireguardPeers = peers
+            wireguardPeers = try await client.wireguardPeers(for: profile)
             wireguardError = nil
         } catch {
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
             wireguardError = error.localizedDescription
         }
     }
 
     @discardableResult
     func createWireguardPeer(
-        name: String, note: String?, presharedKey: Bool?
+        for profile: ServerProfile?, name: String, note: String?, presharedKey: Bool?
     ) async -> WireguardPeer? {
-        guard let profile = selectedProfile else { return nil }
-        let profileID = profile.id
+        guard let profile else { return nil }
         wireguardBusy = true
-        defer {
-            if selectedProfileID == profileID { wireguardBusy = false }
-        }
+        defer { wireguardBusy = false }
         do {
             let enrollment = try await client.createWireguardPeer(
                 for: profile,
                 request: WireguardPeerCreateRequest(
                     name: name, note: note, presharedKey: presharedKey))
-            guard selectedProfileID == profileID, !Task.isCancelled else { return nil }
             wireguardError = nil
-            await loadWireguardPeers()
+            await loadWireguardPeers(for: profile)
             return enrollment.peer
         } catch {
-            guard selectedProfileID == profileID, !Task.isCancelled else { return nil }
             wireguardError = error.localizedDescription
             return nil
         }
     }
 
     @discardableResult
-    func rotateWireguardPeer(name: String) async -> Bool {
-        guard let profile = selectedProfile else { return false }
-        let profileID = profile.id
+    func rotateWireguardPeer(for profile: ServerProfile?, name: String) async -> Bool {
+        guard let profile else { return false }
         wireguardBusy = true
-        defer {
-            if selectedProfileID == profileID { wireguardBusy = false }
-        }
+        defer { wireguardBusy = false }
         do {
             _ = try await client.rotateWireguardPeer(for: profile, name: name)
-            guard selectedProfileID == profileID, !Task.isCancelled else { return false }
             wireguardError = nil
-            await loadWireguardPeers()
+            await loadWireguardPeers(for: profile)
             return true
         } catch {
-            guard selectedProfileID == profileID, !Task.isCancelled else { return false }
             wireguardError = error.localizedDescription
             return false
         }
     }
 
-    func deleteWireguardPeer(name: String) async {
-        guard let profile = selectedProfile else { return }
-        let profileID = profile.id
+    func deleteWireguardPeer(for profile: ServerProfile?, name: String) async {
+        guard let profile else { return }
         wireguardBusy = true
-        defer {
-            if selectedProfileID == profileID { wireguardBusy = false }
-        }
+        defer { wireguardBusy = false }
         do {
             _ = try await client.deleteWireguardPeer(for: profile, name: name)
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
             wireguardError = nil
-            await loadWireguardPeers()
+            await loadWireguardPeers(for: profile)
         } catch {
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
             wireguardError = error.localizedDescription
         }
     }
 
-    func loadWireguardQR(name: String) async -> Data? {
-        guard let profile = selectedProfile else { return nil }
-        let profileID = profile.id
+    func loadWireguardQR(for profile: ServerProfile?, name: String) async -> Data? {
+        guard let profile else { return nil }
         do {
             let data = try await client.wireguardPeerQR(for: profile, name: name)
-            guard selectedProfileID == profileID, !Task.isCancelled else { return nil }
             wireguardError = nil
             return data
         } catch {
-            guard selectedProfileID == profileID, !Task.isCancelled else { return nil }
             wireguardError = error.localizedDescription
             return nil
         }

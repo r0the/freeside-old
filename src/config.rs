@@ -936,7 +936,10 @@ mod tests {
         assert_eq!(cfg.wireguard.peers[0].name, "iphone");
         assert_eq!(cfg.wireguard.peers[0].allowed_ips, ["10.77.0.5/32"]);
         assert_eq!(cfg.wireguard.peers[0].preshared_key.as_deref(), Some(psk));
-        assert_eq!(cfg.wireguard.peers[0].note.as_deref(), Some("Beispielgerät"));
+        assert_eq!(
+            cfg.wireguard.peers[0].note.as_deref(),
+            Some("Beispielgerät")
+        );
         assert!(cfg.wireguard_admin.enabled);
         assert_eq!(
             cfg.wireguard_admin.wg_command.as_deref(),

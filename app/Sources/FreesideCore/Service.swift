@@ -165,6 +165,28 @@ public enum ConfigInstaller {
     }
 }
 
+/// Bundled third-party runtime tools (wireguard-go, wg). There is no
+/// fallback to Homebrew or PATH.
+public enum BundledTools {
+    public static func resolve(binary: FreesideBinary? = nil, bundle: Bundle = .main) -> URL? {
+        var candidates: [URL] = []
+        if let url = bundle.url(forResource: "tools", withExtension: nil) {
+            candidates.append(url)
+        }
+        if let binary {
+            let dir = binary.url.deletingLastPathComponent()
+            candidates.append(dir.appendingPathComponent("tools"))
+            candidates.append(
+                dir.deletingLastPathComponent().appendingPathComponent("Resources/tools"))
+        }
+        return candidates.first {
+            FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("wg").path)
+                && FileManager.default.isExecutableFile(
+                    atPath: $0.appendingPathComponent("wireguard-go").path)
+        }
+    }
+}
+
 /// Compares the app's bundled server version with the installed server copy
 /// so the app can replace an outdated or missing installation automatically.
 public enum LocalServerVersion {
@@ -245,6 +267,13 @@ public actor LocalService {
             try FileManager.default.setAttributes(
                 [.posixPermissions: 0o755], ofItemAtPath: installURL.path)
         }
+        // Keep the bundled tools next to the installed server binary so the
+        // LaunchAgent resolves exactly this release's tools.
+        if let tools = BundledTools.resolve(binary: binary) {
+            let dest = installURL.deletingLastPathComponent().appendingPathComponent("tools")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.copyItem(at: tools, to: dest)
+        }
         var output: [String] = []
         if let payloadURL {
             let payloadResult = try await run(
@@ -279,6 +308,25 @@ public actor LocalService {
     public func stop() async throws -> String { try await action("stop") }
     public func restart() async throws -> String { try await action("restart") }
     public func uninstall() async throws -> String { try await action("uninstall") }
+
+    /// Installs the root WireGuard helper via a one-time macOS admin prompt.
+    public func installWireguardHelper() async throws -> String {
+        let result = try await run(
+            binary.url, arguments: ["wireguard-helper", "install"], timeout: 180)
+        guard result.exitCode == 0 else {
+            throw FreesideError.unreachable(result.stderr.isEmpty ? result.stdout : result.stderr)
+        }
+        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func uninstallWireguardHelper() async throws -> String {
+        let result = try await run(
+            binary.url, arguments: ["wireguard-helper", "uninstall"], timeout: 180)
+        guard result.exitCode == 0 else {
+            throw FreesideError.unreachable(result.stderr.isEmpty ? result.stdout : result.stderr)
+        }
+        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     public func status() async throws -> ServiceStatus {
         let result = try await run(binary.url, arguments: ["--config", configURL.path, "service", "status"])

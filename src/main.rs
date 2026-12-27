@@ -14,6 +14,7 @@ mod stats;
 mod transform;
 mod tunnel;
 mod wireguard_admin;
+mod wireguard_helper;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -71,6 +72,34 @@ enum Command {
     Service {
         #[command(subcommand)]
         action: ServiceCommand,
+    },
+    /// Privileged WireGuard tunnel helper (internal)
+    #[command(hide = true)]
+    WireguardHelper {
+        #[command(subcommand)]
+        action: WireguardHelperCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WireguardHelperCommand {
+    Install {
+        #[arg(long)]
+        client_uid: Option<u32>,
+        #[arg(long)]
+        elevated: bool,
+    },
+    Uninstall {
+        #[arg(long)]
+        elevated: bool,
+    },
+    Run {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        allowed_uid: u32,
+        #[arg(long)]
+        tools_dir: PathBuf,
     },
 }
 
@@ -221,6 +250,20 @@ fn main() {
             .and_then(|rt| rt.block_on(wireguard_command(config_path, action))),
         Command::Doctor { format } => doctor(config_path, format),
         Command::Service { action } => service(config_path, action),
+        Command::WireguardHelper { action } => match action {
+            WireguardHelperCommand::Install {
+                client_uid,
+                elevated,
+            } => wireguard_helper::install_helper(client_uid, elevated),
+            WireguardHelperCommand::Uninstall { elevated } => {
+                wireguard_helper::uninstall_helper(elevated)
+            }
+            WireguardHelperCommand::Run {
+                socket,
+                allowed_uid,
+                tools_dir,
+            } => wireguard_helper::run_helper(socket, allowed_uid, tools_dir),
+        },
     };
     if let Err(err) = result {
         eprintln!("Error: {err:#}");
@@ -256,6 +299,13 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     let ddns = ddns::DdnsService::new(cfg.ddns.clone(), cfg.config_path.clone(), logger.clone());
     ddns.spawn(manager.subscribe_shutdown());
     let wireguard_service = tunnel::WireguardService::from_config(&cfg, logger.clone());
+    if let Err(err) = wireguard_service.sync_helper().await {
+        logger.warn(
+            "wireguard.helper_sync",
+            &format!("Tunnel helper not applied: {err}"),
+            serde_json::Map::new(),
+        );
+    }
 
     let local_addr = format!("{}:{}", cfg.listen.host, cfg.listen.port);
     let local_listener = TcpListener::bind(&local_addr)
@@ -572,6 +622,7 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
                     .create_peer(&name, note.as_deref(), psk_override)
                     .await
                     .map_err(peer_err)?;
+                let _ = service.sync_helper().await;
                 eprintln!(
                     "Peer '{}' created ({}). Save this configuration now; the private key is shown once:",
                     enrollment.peer.name,
@@ -582,6 +633,7 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
             }
             WireguardPeerCommand::Rotate { name } => {
                 let enrollment = service.rotate_peer(&name).await.map_err(peer_err)?;
+                let _ = service.sync_helper().await;
                 eprintln!(
                     "Peer '{}' rotated ({}). Import the new configuration; the old one is no longer valid:",
                     enrollment.peer.name,
@@ -592,6 +644,7 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
             }
             WireguardPeerCommand::Remove { name } => {
                 service.remove_peer(&name).await.map_err(peer_err)?;
+                let _ = service.sync_helper().await;
                 println!("Peer '{name}' removed.");
                 Ok(())
             }
@@ -1587,13 +1640,10 @@ fn service(config_path: PathBuf, action: ServiceCommand) -> Result<()> {
             std::fs::create_dir_all(&log_dir)?;
             let stdout = log_dir.join("stdout.log");
             let stderr = log_dir.join("stderr.log");
-            // LaunchAgents inherit only a minimal PATH; include Homebrew
-            // and the user's bin directory so `splash` can be spawned.
-            let home = config::expand_home("~");
-            let path_env = format!(
-                "/opt/homebrew/bin:/usr/local/bin:{}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                home.display()
-            );
+            // All runtime tools are bundled. Keep a minimal system PATH
+            // only for macOS utilities; there is no Homebrew or user PATH
+            // lookup fallback.
+            let path_env = "/usr/bin:/bin:/usr/sbin:/sbin".to_string();
             let plist = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

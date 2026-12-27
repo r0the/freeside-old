@@ -31,6 +31,7 @@ struct Options {
     default_args: Vec<String>,
     record_headers: bool,
     bundled_splash: bool,
+    tools_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -50,6 +51,7 @@ impl Default for Options {
             default_args: Vec::new(),
             record_headers: false,
             bundled_splash: false,
+            tools_dir: None,
         }
     }
 }
@@ -120,7 +122,9 @@ impl TestServer {
         if let Some(grace) = opts.shutdown_grace_seconds {
             cfg["shutdown"] = json!({"graceSeconds": grace});
         }
-        if opts.bundled_splash {
+        {
+            // Splash is bundled-only: even tests run the fake Splash through
+            // a bundled payload layout.
             let base = dir.path().join("runtime/splash");
             let root = base.join("1.9.2");
             std::fs::create_dir_all(root.join("install")).unwrap();
@@ -147,11 +151,16 @@ impl TestServer {
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
         let runtime_dir = dir.path().join("splash-runtime");
         std::fs::create_dir_all(&runtime_dir).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_freeside"))
+        let mut child_cmd = Command::new(env!("CARGO_BIN_EXE_freeside"));
+        child_cmd
             .arg("--config")
             .arg(&cfg_path)
             .arg("serve")
-            .env("FREESIDE_SPLASH_RUNTIME_DIR", &runtime_dir)
+            .env("FREESIDE_SPLASH_RUNTIME_DIR", &runtime_dir);
+        if let Some(tools) = &opts.tools_dir {
+            child_cmd.env("FREESIDE_TOOLS_DIR", tools);
+        }
+        let child = child_cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -2301,6 +2310,114 @@ async fn wireguard_enrolment_is_never_exposed_on_the_wireguard_listener() {
         .await
         .unwrap();
     assert_eq!(remote_rotate.status(), 403);
+    let remote_delete = srv
+        .client()
+        .delete(format!("{wg}/v1/proxy/wireguard/peers/iphone"))
+        .header("x-freeside-action", "wireguard-peer-delete")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote_delete.status(), 403);
+}
+
+#[tokio::test]
+async fn wireguard_config_api_updates_local_config_without_losing_other_sections() {
+    let srv = TestServer::start(Options {
+        wireguard: Some(json!({
+            "enabled": false,
+            "endpoint": "old.example.com:51820",
+            "peers": []
+        })),
+        ..Default::default()
+    })
+    .await;
+    let created = srv
+        .client()
+        .post(format!("{}/v1/proxy/wireguard/peers", srv.base))
+        .header("x-freeside-action", "wireguard-peer-create")
+        .json(&json!({"name": "iphone"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+
+    let config: Value = srv
+        .client()
+        .get(format!("{}/v1/proxy/wireguard/config", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(config["serverAddress"], "10.77.0.1/24");
+
+    let update = json!({
+        "enabled": false,
+        "bind": "0.0.0.0",
+        "port": 8099,
+        "allowedCidrs": ["10.77.0.0/24"],
+        "interface": "utun8",
+        "listenPort": 51999,
+        "serverAddress": "10.77.0.1/24",
+        "endpoint": "new.example.com",
+        "presharedKey": false,
+        "wireguardAdminEnabled": true
+    });
+    let missing_action = srv
+        .client()
+        .post(format!("{}/v1/proxy/wireguard/config", srv.base))
+        .json(&update)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_action.status(), 403);
+
+    let saved = srv
+        .client()
+        .post(format!("{}/v1/proxy/wireguard/config", srv.base))
+        .header("x-freeside-action", "wireguard-config")
+        .json(&update)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+    let saved: Value = saved.json().await.unwrap();
+    assert_eq!(saved["interface"], "utun8");
+    assert_eq!(saved["listenPort"], 51999);
+    assert_eq!(saved["allowedCidrs"][0], "10.77.0.0/24");
+    assert_eq!(saved["effectiveEndpoint"], "new.example.com:51999");
+    assert_eq!(saved["presharedKey"], false);
+
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(srv.config_path()).unwrap()).unwrap();
+    assert_eq!(config["wireguard"]["peers"][0]["name"], "iphone");
+    assert_eq!(config["wireguard"]["listenPort"], 51999);
+    assert!(config["models"].as_array().unwrap().len() >= 1);
+
+    let invalid = srv
+        .client()
+        .post(format!("{}/v1/proxy/wireguard/config", srv.base))
+        .header("x-freeside-action", "wireguard-config")
+        .json(&json!({
+            "enabled": true,
+            "bind": "0.0.0.0",
+            "port": 8099,
+            "allowedCidrs": [],
+            "interface": "utun8",
+            "listenPort": 51999,
+            "serverAddress": "10.88.0.1/24",
+            "endpoint": null,
+            "presharedKey": false,
+            "wireguardAdminEnabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(srv.config_path()).unwrap()).unwrap();
+    assert_eq!(config["wireguard"]["enabled"], false);
 }
 
 #[tokio::test]
@@ -2308,7 +2425,7 @@ async fn wireguard_status_and_doctor_read_only_probe() {
     let tools = tempfile::tempdir().unwrap();
     let dump_path = tools.path().join("dump.txt");
     std::fs::write(&dump_path, "").unwrap();
-    let wg_script = tools.path().join("fake-wg");
+    let wg_script = tools.path().join("wg");
     std::fs::write(
         &wg_script,
         format!(
@@ -2329,9 +2446,9 @@ async fn wireguard_status_and_doctor_read_only_probe() {
             "peers": []
         })),
         wireguard_admin: Some(json!({
-            "enabled": true,
-            "wgCommand": wg_script.display().to_string()
+            "enabled": true
         })),
+        tools_dir: Some(tools.path().to_path_buf()),
         ..Default::default()
     })
     .await;
@@ -2418,16 +2535,11 @@ async fn wireguard_status_and_doctor_read_only_probe() {
         .unwrap(),
     )
     .unwrap();
-    let path_env = format!(
-        "{}:{}",
-        tools.path().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
-        .env("PATH", path_env)
+        .env("FREESIDE_TOOLS_DIR", tools.path())
         .output()
         .unwrap();
     let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
