@@ -22,7 +22,7 @@
     "shutdownTimeoutSeconds": 30,
     "drainWaitSeconds": 120,
     "logFile": "~/Library/Logs/Freeside/freeside.log",
-    "stateFile": "~/.local/state/freeside/state.json"
+    "stateFile": "~/Library/Application Support/Freeside/state.json"
   },
   "dependencies": {
     "splashDir": "~/Library/Application Support/Freeside/runtime/splash"

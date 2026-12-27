@@ -1328,6 +1328,8 @@ mod tests {
         let state_path = dir.path().join("wireguard.json");
         let state_meta = fs::metadata(&state_path).unwrap();
         assert_eq!(state_meta.permissions().mode() & 0o777, 0o600);
+        let config_meta = fs::metadata(dir.path().join("config.json")).unwrap();
+        assert_eq!(config_meta.permissions().mode() & 0o777, 0o600);
         assert!(
             fs::read_to_string(&state_path)
                 .unwrap()

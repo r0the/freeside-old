@@ -8,6 +8,7 @@ use crate::stats::now_iso;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -694,12 +695,20 @@ impl Manager {
 }
 
 fn write_state(path: &Path, value: Value) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(&value).unwrap_or_default();
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(&value).unwrap_or_default())?;
-    fs::rename(tmp, path)
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 fn is_alive(pid: i32) -> bool {
@@ -757,4 +766,30 @@ pub(super) async fn terminate_process_group(child: &mut Child) {
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_state_creates_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_state(&path, json!({"pid": 123, "phase": "ready"})).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // An existing broad-permission file is replaced with mode 0600 too.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_state(&path, json!({"pid": 456, "phase": "ready"})).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }

@@ -66,7 +66,7 @@ Peer creation fails with `409 endpoint_not_configured` while neither is set.
 
 ```sh
 # Write a 0600 file (contains the server private key):
-freeside wireguard server-config --output "$HOME/.local/state/freeside/wg0.conf"
+freeside wireguard server-config --output "$HOME/Library/Application Support/Freeside/wg0.conf"
 
 # Or stream it for wg setconf:
 freeside wireguard server-config

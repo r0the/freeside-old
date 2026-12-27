@@ -118,12 +118,28 @@ pub struct SplashFile {
     pub shutdown_timeout_seconds: Option<f64>,
     #[serde(default)]
     pub drain_wait_seconds: Option<f64>,
-    #[serde(default)]
+    // `None` = field missing (default path), `Some(None)` = explicit `null`
+    // (disabled), `Some(Some(path))` = explicit path.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_log_file",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub log_file: Option<Option<String>>,
     #[serde(default)]
     pub state_file: Option<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+}
+
+/// Deserializes a present `splash.logFile` value: JSON `null` becomes
+/// `Some(None)`, a string becomes `Some(Some(s))`. A missing field keeps
+/// the serde default `None` and therefore triggers the default path.
+fn deserialize_log_file<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 fn default_splash_command() -> String {
@@ -509,7 +525,7 @@ impl Config {
             cfg.splash
                 .state_file
                 .as_deref()
-                .unwrap_or("~/.local/state/freeside/state.json"),
+                .unwrap_or("~/Library/Application Support/Freeside/state.json"),
         );
         let state_dir = state_file
             .parent()
@@ -798,6 +814,14 @@ mod tests {
         assert_eq!(cfg.resolve("a"), Some(0));
         assert_eq!(cfg.resolve("B"), Some(1));
         assert_eq!(cfg.max_body_bytes, 128 * 1024 * 1024);
+        assert_eq!(
+            cfg.splash.state_file,
+            expand_home("~/Library/Application Support/Freeside/state.json")
+        );
+        assert_eq!(
+            cfg.splash.stats_file,
+            expand_home("~/Library/Application Support/Freeside/stats.jsonl")
+        );
         assert!(!cfg.splash.api_key.is_empty());
         let other = Config::load(&path).unwrap();
         assert_ne!(
@@ -1151,5 +1175,59 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&base(Some(bad))).unwrap()).unwrap();
             assert!(Config::load(&path).is_err());
         }
+    }
+
+    #[test]
+    fn distinguishes_missing_null_and_explicit_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let base = |splash: serde_json::Value| {
+            serde_json::json!({
+                "splash": splash,
+                "listen": {"host": "127.0.0.1", "port": 9000},
+                "models": [{"name": "A", "id": "owner/A"}]
+            })
+        };
+        let load = |value: serde_json::Value| {
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            Config::load(&path).unwrap()
+        };
+
+        let missing = load(base(serde_json::json!({"command": "splash", "port": 9001})));
+        assert_eq!(
+            missing.splash.log_file,
+            Some(expand_home("~/Library/Logs/Freeside/freeside.log"))
+        );
+
+        let disabled = load(base(serde_json::json!({
+            "command": "splash", "port": 9001, "logFile": null
+        })));
+        assert_eq!(disabled.splash.log_file, None);
+
+        let explicit = load(base(serde_json::json!({
+            "command": "splash", "port": 9001, "logFile": "~/tmp/custom.log"
+        })));
+        assert_eq!(
+            explicit.splash.log_file,
+            Some(expand_home("~/tmp/custom.log"))
+        );
+
+        // Serialization round-trips the three states without conflating them.
+        let file = SplashFile {
+            command: "splash".into(),
+            host: None,
+            port: 9001,
+            default_args: Vec::new(),
+            start_timeout_minutes: None,
+            shutdown_timeout_seconds: None,
+            drain_wait_seconds: None,
+            log_file: Some(None),
+            state_file: None,
+            env: HashMap::new(),
+        };
+        let json = serde_json::to_value(&file).unwrap();
+        assert!(json.get("logFile").is_some_and(serde_json::Value::is_null));
+        let reparsed: SplashFile = serde_json::from_value(json).unwrap();
+        assert_eq!(reparsed.log_file, Some(None));
     }
 }

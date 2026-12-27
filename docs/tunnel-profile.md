@@ -115,7 +115,7 @@ freeside wireguard peer qr iphone --output iphone-qr.png   # PNG, mode 0600
 
 | Secret | Stored where | Exposed by |
 | --- | --- | --- |
-| Server private key | State file `~/.local/state/freeside/wireguard.json`, mode `0600` | `freeside wireguard server-config` only |
+| Server private key | State file `~/Library/Application Support/Freeside/wireguard.json`, mode `0600` | `freeside wireguard server-config` only |
 | Peer private keys | Same state file, mode `0600` | Create/rotate response (`profile.peer.privateKey`), `.conf`, QR code |
 | Peer preshared keys | `config.json` (`wireguard.peers[].presharedKey`), mode `0600` | Server config generation; never in peer listings/status |
 | Peer public keys | `config.json` (`wireguard.peers[].publicKey`) | Peer listing, server config, status |

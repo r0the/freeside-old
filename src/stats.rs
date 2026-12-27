@@ -704,7 +704,19 @@ fn append_lines(path: &Path, lines: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(lines.as_bytes())?;
     file.flush()?;
     Ok(())
@@ -752,14 +764,21 @@ fn serialize_records(records: &[StatRecord]) -> String {
     body
 }
 
-/// Atomarer Ersatz: erst temporäre Datei schreiben, dann umbenennen.
+/// Atomarer Ersatz: erst temporäre Datei (0600) schreiben, dann umbenennen.
 fn write_records_atomic(path: &Path, body: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    let tmp = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, path)
+    temp.write_all(body.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 // ----- Referenz-Aggregation (nur Tests/Verifikation) -----
@@ -1314,6 +1333,33 @@ mod tests {
         assert!(
             snapshot < Duration::from_secs(1),
             "Snapshot zu langsam: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn stats_file_is_created_and_rewritten_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("stats.jsonl");
+        append_lines(&path, "{\"a\":1}\n").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Existing broad permissions are tightened on the next append.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        append_lines(&path, "{\"a\":2}\n").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        write_records_atomic(&path, "{\"a\":3}\n").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }

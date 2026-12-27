@@ -2564,3 +2564,45 @@ async fn wireguard_status_and_doctor_read_only_probe() {
     );
     assert!(doctor["splash"].get("apiKeySet").is_none());
 }
+
+#[tokio::test]
+async fn doctor_does_not_create_log_directory_when_log_file_is_null() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&json!({
+            "listen": {"host": "127.0.0.1", "port": free_port()},
+            "splash": {
+                "command": "missing-splash",
+                "port": 1,
+                "logFile": null,
+                "stateFile": dir.path().join("state.json")
+            },
+            "models": [{"name": "A", "id": "owner/A"}],
+            "wireguard": {"enabled": false}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
+        .arg("--config")
+        .arg(&config_path)
+        .args(["doctor", "--format", "json"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
+    let checks = doctor["checks"].as_array().unwrap();
+    assert!(
+        checks.iter().all(|c| c["name"] != "log-directory"),
+        "log directory check must not appear when logging is disabled: {checks:?}"
+    );
+    let log_dir = home.path().join("Library/Logs/Freeside");
+    assert!(!log_dir.exists(), "log directory must not be created");
+    assert!(
+        !log_dir.join("freeside.log").exists(),
+        "log file must not be created"
+    );
+}

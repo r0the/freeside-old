@@ -9,6 +9,11 @@ are managed, and what to observe when running the server.
 ~/Library/Application Support/Freeside/
 ├── freeside                       # the Rust core (installed copy)
 ├── config.json                    # configuration (0600)
+├── state.json                     # PID/model of the running instance (0600)
+├── stats.jsonl                    # request statistics (0600)
+├── ddns.json                      # last reported DDNS IP (0600)
+├── wireguard.json                 # WireGuard server/peer keys (0600)
+├── freeside.lock                  # single-instance lock
 ├── tools/                         # bundled wg + wireguard-go, licenses, VERSIONS
 └── runtime/
 │   └── splash/
@@ -28,7 +33,6 @@ are managed, and what to observe when running the server.
 
 ~/.cache/huggingface/hub/           # the model weights (size depends on installed models)
 
-~/.local/state/freeside/            # state.json, stats.jsonl, ddns.json, wireguard.json (0600)
 ~/Library/Logs/Freeside/            # JSON Lines logs
 ~/Library/LaunchAgents/dev.freeside.plist
 ```
@@ -156,6 +160,9 @@ enable auto-login for the operator account.
 
 ```sh
 cargo build --release
+mkdir -p "$HOME/Library/Application Support/Freeside"
+cp config.example.json "$HOME/Library/Application Support/Freeside/config.json"
+chmod 600 "$HOME/Library/Application Support/Freeside/config.json"
 ./target/release/freeside --config "$HOME/Library/Application Support/Freeside/config.json" service install
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.freeside.plist
 ```

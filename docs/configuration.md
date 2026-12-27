@@ -31,7 +31,7 @@ Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 | `ddns.ipCheckUrl` | – | `https://` URL returning the current public IP as plain text. |
 | `ddns.intervalSeconds` | `300` | Check interval in seconds. The last reported IP is stored in `ddns.json` next to the state file. |
 | `splash.logFile` | `~/Library/Logs/Freeside/freeside.log` | JSON Lines log; `null` disables file logging. |
-| `splash.stateFile` | `~/.local/state/freeside/state.json` | PID/model of the running instance; `stats.jsonl` lives alongside it. |
+| `splash.stateFile` | `~/Library/Application Support/Freeside/state.json` | PID/model of the running instance; `stats.jsonl`, `ddns.json`, `wireguard.json` and `freeside.lock` live alongside it (written with mode `0600`). |
 | `splash.env` | `{}` | Additional environment variables for Splash. `SPLASH_API_KEY` is reserved and always overwritten by the generated internal key. |
 | `dependencies.splashDir` | `~/Library/Application Support/Freeside/runtime/splash` | Where bundled Splash payloads are installed. |
 | `dependencies.useBundled` | ignored | Legacy compatibility field; the bundled Splash payload is always required. |

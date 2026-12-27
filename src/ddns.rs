@@ -1062,6 +1062,13 @@ mod tests {
             signature: Some(cfg.signature()),
         };
         write_json_atomic(&state_file, &state).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&state_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let reloaded = DdnsService::new(cfg.clone(), config_path.clone(), Logger::new(None));
         let json = reloaded.status_json();
         assert_eq!(json["lastReportedIp"], "198.51.100.4");

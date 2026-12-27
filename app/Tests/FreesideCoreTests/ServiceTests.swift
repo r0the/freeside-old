@@ -105,6 +105,9 @@ import Testing
 
     #expect(try ConfigInstaller.ensureConfig(template: template, destination: destination) == true)
     #expect(try String(contentsOf: destination, encoding: .utf8) == "{\"splash\":{}}")
+    let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+    let permissions = attributes[.posixPermissions] as? NSNumber
+    #expect(permissions?.intValue == 0o600)
 
     try Data("{\"changed\":true}".utf8).write(to: destination)
     #expect(try ConfigInstaller.ensureConfig(template: template, destination: destination) == false)

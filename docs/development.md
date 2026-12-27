@@ -18,6 +18,7 @@ Run the following commands from the repository root:
 cargo build --release
 mkdir -p "$HOME/Library/Application Support/Freeside"
 cp config.example.json "$HOME/Library/Application Support/Freeside/config.json"
+chmod 600 "$HOME/Library/Application Support/Freeside/config.json"
 # edit config.json (models, ports, optional WireGuard)
 ./target/release/freeside --config "$HOME/Library/Application Support/Freeside/config.json" serve
 ```
