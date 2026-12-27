@@ -101,6 +101,9 @@ entry for the exact `ifconfig`/`route` commands (or a LaunchDaemon) is an
 operator choice; it is explicitly not a dependency of the core or the
 Freeside LaunchAgent.
 
+Remote clients then use `http://10.77.0.1:8080/v1` (example) as their API base
+URL.
+
 ## 5. Manage peers
 
 Create a peer and show its QR code in the macOS app (**WireGuard** tab), or

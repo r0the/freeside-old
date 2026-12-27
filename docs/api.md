@@ -1,0 +1,50 @@
+# HTTP API
+
+| Method and path | Behavior |
+| --- | --- |
+| `POST /v1/chat/completions` | Resolve the model from `model`, start/switch Splash, forward the request (including SSE streaming). Without `model`: running model or `defaultModel`. |
+| `POST /v1/completions` | Same as `/v1/chat/completions` for legacy completions. |
+| `POST /v1/responses` | Same as `/v1/chat/completions` for the Responses API. |
+| `GET /v1/models` | Configured models/aliases plus live metadata of the loaded model. |
+| `GET /v1/models/{id}` | Single model entry (ID or alias, URL-encoded). |
+| `POST /v1/proxy/switch` | Requires header `X-Freeside-Action: switch`; body `{"model":"…"}` or empty for `defaultModel`: preload/switch the model. |
+| `POST /v1/proxy/download` | Requires header `X-Freeside-Action: download`; body `{"model":"…"}`: start a model download/preparation in a separate process. |
+| `POST /v1/proxy/download/cancel` | Requires header `X-Freeside-Action: cancel`; body `{"model":"…"}`: cancel a running download; partial cache data is kept. |
+| `GET /v1/responses/{id}` | Forwarded to the running Splash instance. |
+| `DELETE /v1/responses/{id}` | Forwarded to the running Splash instance. |
+| `GET /health` | `200` while Freeside is running (includes the Freeside version). |
+| `GET /ready` | `200` only with a ready Splash instance, otherwise `503` with phase. |
+| `GET /status` | HTML status page in browsers, including the Freeside version, or JSON otherwise (`?format=json`, `?range=day\|week\|month\|all`). Includes the `ddns` status section. |
+| `GET /wireguard/status` | Read-only `wg show all dump` status merged with configured peers (interface, handshakes, traffic; never private/preshared keys; degrades to `"status":"unavailable"`). |
+| `GET /v1/proxy/wireguard/peers` | Configured peers and tunnel endpoint without private or preshared keys. |
+| `POST /v1/proxy/wireguard/peers` | Requires `X-Freeside-Action: wireguard-peer-create` (local listener only); body `{"name":"…","note":"…","presharedKey":true}`; creates keys/address and returns `{peer, profile, conf}`. |
+| `POST /v1/proxy/wireguard/peers/{name}/qr` | Requires `X-Freeside-Action: wireguard-peer-qr` (local listener only); returns the peer profile as QR PNG (contains the private key). |
+| `POST /v1/proxy/wireguard/peers/{name}/rotate` | Requires `X-Freeside-Action: wireguard-peer-rotate` (local listener only); new keys/PSK, returns updated `{peer, profile, conf}`. |
+| `DELETE /v1/proxy/wireguard/peers/{name}` | Requires `X-Freeside-Action: wireguard-peer-delete`; removes the peer. |
+| `GET /v1/proxy/ddns` | DynDNS configuration and status as JSON (token is write-only: only `tokenSet`/`tokenSource` are exposed). |
+| `POST /v1/proxy/ddns` | Requires header `X-Freeside-Action: ddns-config`; updates and persists the DynDNS configuration (validated, atomic config write, applied live). |
+| `POST /v1/proxy/ddns/check` | Requires header `X-Freeside-Action: ddns-check`; fetches the current public IP without updating DNS. |
+| `POST /v1/proxy/ddns/update` | Requires header `X-Freeside-Action: ddns-update`; checks the IP and updates DNS when changed (`{"force":true}` sends regardless). |
+| `GET /v1/proxy/stats` | Session and overall statistics as JSON (`?range=day\|week\|month\|all`). |
+| `GET /v1/proxy/deps` | Runtime dependencies: Splash version/source/support and the local model inventory with sizes. |
+| `GET /v1/proxy/log` | Splash log of the current instance, paginated (`?after=<seq>&limit=<n>`). |
+| `GET /favicon.svg` | Project icon as favicon. |
+| `GET /apple-touch-icon.svg` | Project icon as Apple touch icon. |
+| `GET /app-icon.svg` | Project icon. |
+| Everything else | `404` (OpenAI error format). |
+
+The API is deliberately limited to OpenAI routes; Anthropic routes
+(`/v1/messages*`) do not exist. Client request headers are filtered through an
+explicit allowlist: only `Content-Type` and `Content-Encoding` are forwarded,
+while Freeside generates `Host`, the final `Content-Length` and (only when
+configured) `Authorization: Bearer <splash.apiKey>`. Client `Authorization`,
+`x-api-key`, `Origin`, `Cookie`, `X-Forwarded-*` and all other headers are
+**never** forwarded to Splash. See
+[header-forwarding.md](header-forwarding.md).
+
+## HTTPS
+
+HTTPS is not implemented in the current version. The server listens on HTTP
+on loopback and on the WireGuard listener. For public access, terminate TLS
+with a reverse proxy such as Caddy or add native TLS support (for example
+with `rustls`).

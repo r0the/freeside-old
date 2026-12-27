@@ -1,8 +1,7 @@
 # Installation and Operation
 
-Companion to [ADR 0003](adr/0003-installation-and-service-account.md).
-This file holds the practical steps: what gets installed where, how models
-are managed, and what the operator has to know.
+This guide describes what Freeside installs, how to install it, how models
+are managed, and what to observe when running the server.
 
 ## 1. What is installed, and where
 
@@ -12,21 +11,21 @@ are managed, and what the operator has to know.
 ├── runtime/
 │   └── splash/
 │       └── <version>/             # versioned payload
-│           ├── python/            # venv: huggingface_hub, httpx, …
+│           ├── python/            # Python environment for Splash
 │           ├── engine/            # Metal binary + metallib
 │           ├── server/            # server package
 │           ├── install/           # launcher and helpers
-│           ├── release.json       # { version, commit, clean }
+│           ├── release.json       # version information
 │           └── THIRD_PARTY_NOTICES
 └── config.json → ~/.config/freeside/config.json
 
 ~/Library/Application Support/Splash/   # Splash's own store (metadata)
 │   ├── models/                        # selections + resolved + metadata
-│   ├── pin-owners/                    # which selection pins which blob
+│   ├── pin-owners/                    # which selection pins which cache blob
 │   ├── runtime/                       # serve records and locks
 │   └── thinking.key
 
-~/.cache/huggingface/hub/           # the weights (size depends on installed models)
+~/.cache/huggingface/hub/           # the model weights (size depends on installed models)
 
 ~/.config/freeside/config.json      # configuration (0600)
 ~/.local/state/freeside/            # state.json, stats.jsonl, ddns.json, wireguard.json (0600)
@@ -34,7 +33,7 @@ are managed, and what the operator has to know.
 ~/Library/LaunchAgents/dev.freeside.plist
 ```
 
-**Two separate places hold model data.** The core presents them as one
+**Two separate places hold model data.** Freeside presents them as one
 inventory:
 
 | Location | Content | Managed by |
@@ -42,47 +41,30 @@ inventory:
 | `Splash/models` | model store (symlink tree, metadata) | Splash (shared across payload versions) |
 | `~/.cache/huggingface/hub` | the actual GGUF weights | HuggingFace cache |
 
-The bundled payload is started with `PYTHONPATH` only, **not**
-`SPLASH_DATA_DIR`: Splash keeps its `runtime/` and `pin-owners/` in
-Application Support anyway, and setting the variable would point it at a
-fresh empty store and hide the existing models.
+## 2. Installation
 
-## 2. Installation (no sudo, no Homebrew)
+The macOS app is distributed as an Installer package,
+`Freeside-<version>.pkg`. Double-clicking the package opens the native
+macOS installer wizard (Welcome → Install → Summary). It installs
+`Freeside.app` to `/Applications` and asks for an administrator password
+for that copy.
 
-The macOS app is distributed as an Installer package, `Freeside-<version>.pkg`.
-It is built from the assembled `Freeside.app` (which bundles the core and the
-Splash payload, version pinned in `splash-payload.version`):
-
-```sh
-cd app
-./scripts/make-bundle.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml | head -1)"
-./scripts/make-pkg.sh      # unsigned build/Freeside-<version>.pkg
-```
-
-Double-clicking the package opens the native macOS installer wizard
-(Welcome → Install → Summary). It installs `Freeside.app` to `/Applications`
-and asks for an administrator password for that copy. DMG drag & drop is not
-used; a DMG cannot run an installer wizard by itself.
-
-After launching Freeside, the app sets up the local server for the logged-in
-user (the app runs these steps from its **Lokaler Server** panel):
+After launching Freeside, the app sets up the local server for the
+logged-in user from its **Lokaler Server** panel:
 
 1. Copy the core to `~/Library/Application Support/Freeside/freeside`.
-2. Install/update the bundled payload to
-   `~/Library/Application Support/Freeside/runtime/splash/<version>/`
-   (the app runs `freeside deps update` with `FREESIDE_SPLASH_PAYLOAD`).
+2. Install or update the bundled Splash payload to
+   `~/Library/Application Support/Freeside/runtime/splash/<version>/`.
 3. Write `~/.config/freeside/config.json` from the bundled template,
    mode `0600`.
-4. Generate the LaunchAgent plist and register it:
-   `freeside service install`, then
-   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.freeside.plist`.
-5. Start.
+4. Generate the LaunchAgent plist and register it.
+5. Start the server.
 
-`serve` also holds a single-instance lock in the state directory
-(`freeside.lock`), so a second core started with the same configuration exits
-with a clear error instead of touching the running instance or Splash.
+The server also holds a single-instance lock in the state directory
+(`freeside.lock`), so a second instance started with the same configuration
+exits with a clear error instead of interfering with the running instance.
 
-The core then manages the payload itself:
+The core then manages the bundled Splash payload and models itself:
 
 ```
 freeside deps list                    # Splash version/source + model inventory
@@ -95,21 +77,12 @@ freeside deps models                  # local models with sizes
 freeside deps models remove ID        # remove selection first, then unpinned cache blobs
 ```
 
-`deps list` reports the Splash version and where it came from
-(bundled, system, configured path), plus the model inventory and its size.
+`deps list` reports the Splash version and where it came from (bundled,
+system, configured path), plus the model inventory and its size.
 
-### Splash version compatibility
-
-`src/splash_output.rs` parses Splash's human-readable output as a fallback
-behind structured signals. That parsing is version-dependent. The core
-therefore keeps the payload version and the adapter in step:
-
-- the payload's `release.json` gives `{ version, commit, clean }`;
-- the fixtures in `tests/fixtures/splash_output/` declare which output
-  shapes are covered (`v1-current.json`, `v0-legacy.json`,
-  `v2-json-events.json`);
-- `doctor` reports a payload version whose shapes are not covered as
-  incompatible (`splash-version`), and `deps install` warns about it.
+`freeside deps doctor` reports a missing or incompatible Splash payload,
+and `freeside deps update` warns before installing a payload that is not
+known to be compatible with the core.
 
 ## 3. Model management
 
@@ -143,7 +116,7 @@ Deletion removes the selection link in the store first, then its
 and its cache blobs are deleted only when no other selection still pins
 them; shared blobs stay while another snapshot references them. The resolved
 assembly is removed once no selection links it. A model held by a running
-Splash server is refused — stop the server first. The core never removes a
+Splash server is refused — stop the server first. Freeside never removes a
 cache entry it cannot attribute to a known model id, and never touches
 another user's cache.
 
@@ -160,58 +133,26 @@ repository (`models--unsloth--Qwen4-35B-A3B-GGUF`, dropping the
 quantization suffix) and sums the files in its snapshot directories, so the
 reported size for a model matches `du`.
 
-## 4. Service account: logged-in user, not a separate account
+## 4. Running the server
 
 The server runs as the **logged-in user**, as a LaunchAgent in the
-`gui/<uid>` domain.
+`gui/<uid>` domain. It therefore starts after login; for a headless Mac,
+enable auto-login for the operator account.
 
-### Why
+### Manual LaunchAgent setup
 
-The decisive reason is the model data. The weights live in
-`~/.cache/huggingface` — **per user**, and not relocatable by the core
-(Splash's `SPLASH_DATA_DIR` moves only its data directory, not the cache).
-A separate system account would have an empty HuggingFace cache and its own
-empty `~/Library/Application Support/Splash`, so the model weights would
-have to be downloaded a second time.
-
-Secondary reasons: the LaunchAgent path is already implemented and tested
-(`service install|start|stop|restart|status|uninstall`), the app already
-drives it, and the config/state/log paths are already defined per user. A
-LaunchDaemon in `/Library/LaunchDaemons` would additionally require root to
-install, a separate keychain story, and a second IPC surface for the app.
-
-### Trade-offs
-
-- **The server does not start before login.** For a headless Mac, enable
-  auto-login for the operator account. Documented as a prerequisite, not a
-  hidden failure.
-- **The server runs with the user's privileges**, so it also runs as that
-  user on the LAN. The existing trust zones compensate: the WireGuard
-  listener admits only allowlisted source addresses, the local listener
-  binds to `127.0.0.1`, control writes require `X-Freeside-Action`.
-
-### When a dedicated account becomes necessary
-
-A separate account is the right answer when the server must
-
-- run **without any logged-in user**, or
-- be **isolated from the operator's home directory** — e.g. because models
-  are loaded from user-supplied paths, or the deployment grows beyond one
-  trusted operator.
-
-The supported configuration in that case:
-
-```
-/Library/LaunchDaemons/dev.freeside.plist   # UserName = freeside
+```sh
+cargo build --release
+./target/release/freeside --config ~/.config/freeside/config.json service install
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.freeside.plist
 ```
 
-- a dedicated, non-login system account,
-- the payload, model store and HF cache under that account's home,
-- `SPLASH_DATA_DIR` in the daemon's `EnvironmentVariables`,
-- root required to install the plist.
+Stop/remove: `launchctl bootout gui/$(id -u)/dev.freeside` (the plist can be
+deleted afterwards). `service install` only writes the plist and does not
+start anything automatically.
 
-It is documented but not the default, because of the duplicate download
-consequence.
+Running the server under a dedicated system account is not part of the
+standard setup and is not automated by the app or by `freeside service`.
 
 ## 5. Operator checklist
 
@@ -221,13 +162,13 @@ consequence.
 - [ ] Firewall: allow the core binary; the WireGuard listener expects
       allowlisted sources only.
 - [ ] Models present locally, or a download started from the status page.
-- [ ] `freeside deps doctor` clean — Splash version compatible with the
-      output adapter.
+- [ ] `freeside deps doctor` clean.
 - [ ] Config file mode `0600`, secrets not in the config where avoidable
       (`splash.apiKey`, `ddns.token` accept environment overrides).
 
-## 6. Current limitations
+## 6. Known limitations
 
-- The launchd plist is written as a string template in `src/main.rs`; a
-  dedicated-account variant is not implemented.
+- The server does not start before a user logs in on the Mac.
+- A dedicated-account setup with a LaunchDaemon is not automated by the
+  app or by `freeside service`.
 - The `wg` helper is not bundled.
