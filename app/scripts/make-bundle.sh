@@ -4,14 +4,19 @@
 # Signing/notarization is a later phase (see app/README.md).
 #
 # Usage: make-bundle.sh [VERSION] [SPLASH_PAYLOAD_ARCHIVE]
-# Without a payload archive, target/release/splash-payload.tar.gz is used if
-# present, otherwise the pinned Splash payload is downloaded (see
-# ../splash-payload.version).
+# Without VERSION the version is read from ../Cargo.toml. Without a payload
+# archive, target/release/splash-payload.tar.gz is used if present, otherwise
+# the pinned Splash payload is downloaded (see ../splash-payload.version).
 set -eu
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml | head -1)}"
 PAYLOAD="${2:-${SPLASH_PAYLOAD_ARCHIVE:-}}"
+
+[ -n "$VERSION" ] || {
+    printf 'make-bundle: could not determine version\n' >&2
+    exit 1
+}
 APP_DIR="build/Freeside.app"
 tmp_payload_dir=""
 

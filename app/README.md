@@ -58,8 +58,8 @@ With Xcode:
 ```sh
 swift build                      # or: open Package.swift in Xcode
 swift test
-./scripts/make-bundle.sh 0.1.0   # unsigned build/Freeside.app
-./scripts/make-pkg.sh 0.1.0      # unsigned build/Freeside-0.1.0.pkg (Installer wizard)
+./scripts/make-bundle.sh         # unsigned build/Freeside.app (version from ../Cargo.toml)
+./scripts/make-pkg.sh            # unsigned build/Freeside-<version>.pkg (Installer wizard)
 ```
 
 ## Notes
