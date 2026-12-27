@@ -20,8 +20,10 @@ Three questions had to be answered:
 Research surfaced hard constraints:
 
 - **macOS has no WireGuard kernel driver.** Every tunnel runs in userspace
-  (`wireguard-go`, MIT) on the `utun` device. `wireguard-go` itself needs no
-  root; only `ifconfig`/`route`/`sysctl` do.
+  (`wireguard-go`, MIT) on the `utun` device. Creating the `utun` device with
+  `wireguard-go` requires root on macOS (an unprivileged start fails with
+  `Failed to create TUN device: operation not permitted`); `wg setconf` as
+  well as `ifconfig`/`route`/`sysctl` are privileged operations too.
 - **Apple Network Extensions require an entitlement.** A macOS/iOS app that
   owns a tunnel needs
   `com.apple.developer.networking.networkextension`

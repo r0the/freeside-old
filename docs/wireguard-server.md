@@ -93,24 +93,44 @@ subnet; `PersistentKeepalive` is set in the generated client profiles.
 
 With the helper installed, enabling **Remote-Zugang aktivieren** (or saving
 a configuration while the server runs) starts and applies the tunnel
-automatically; turning the toggle off stops the tunnel. Peer creation, rotation and deletion are pushed to the running
-tunnel immediately; no manual `wg setconf` is needed.
+automatically; turning the toggle off stops the tunnel. Peer creation,
+rotation and deletion are pushed to the running tunnel immediately; no
+manual `wg setconf` is needed.
 
-Without the helper, the documented manual sequence is:
+Without the helper, the documented manual sequence requires **root** for
+both creating the `utun` device and applying the configuration. Running
+`wireguard-go utun7` as a regular user fails with `Failed to create TUN
+device: operation not permitted`; `wg setconf` also needs root to configure
+the interface. Run the following from an interactive terminal (the `sudo`
+prompts ask for your administrator password):
 
 ```sh
-# 1. Create the userspace interface and apply the peer configuration.
-sudo wireguard-go utun7 &
-sudo wg setconf utun7 <(freeside wireguard server-config)
+# Bundled tools: app bundle path, or `<release>/tools` next to the CLI binary.
+TOOLS="/Applications/Freeside.app/Contents/Resources/tools"
 
-# 2. One-time privileged step: give the interface its address and route.
+# 1. Generate the server configuration (section 3).
+freeside wireguard server-config --output "$HOME/Library/Application Support/Freeside/wg0.conf"
+
+# 2. Authenticate once, then create the userspace interface as root.
+sudo -v
+sudo "$TOOLS/wireguard-go" utun7 &
+
+# 3. Apply the peer configuration once the interface is up.
+sudo "$TOOLS/wg" setconf utun7 "$HOME/Library/Application Support/Freeside/wg0.conf"
+
+# 4. Give the interface its address and route.
 sudo ifconfig utun7 inet 10.77.0.1/24 10.77.0.1 alias
 sudo route -q -n add -inet 10.77.0.0/24 -interface utun7
 ```
 
-The route/address must be repeated if the interface is recreated after a
-reboot. Optional: allow UDP 51820 through the macOS firewall and your router.
-Routing to the Mac's own `10.77.0.1` address does not need IP forwarding.
+`ifconfig` and `route` are system tools under `/sbin`; the `wireguard-go`
+and `wg` binaries come from the bundled tools directory shown above (the
+privileged helper uses its own copy under
+`/Library/PrivilegedHelperTools/freeside-tools`). Without the helper, peer
+changes require regenerating `wg0.conf` and rerunning `wg setconf`. The
+interface, address and route must be recreated after a reboot. Optional:
+allow UDP 51820 through the macOS firewall and your router. Routing to the
+Mac's own `10.77.0.1` address does not need IP forwarding.
 
 ## 5. Manage peers
 
