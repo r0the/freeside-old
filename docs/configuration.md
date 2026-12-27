@@ -53,6 +53,16 @@ characters are not passed to Splash as `--served-model-name`; instead,
 Freeside rewrites the `model` field in the request body to the real model ID
 and renames the response back.
 
+## Changing configuration at runtime
+
+There is no configuration reload signal (such as `SIGHUP`) and no file
+watcher. At runtime, configuration is changed only through the API endpoints
+that own the respective settings (`POST /v1/proxy/wireguard/config`,
+`POST /v1/proxy/wireguard/peers`, `POST /v1/proxy/ddns`), which validate the
+input and write the file atomically. Settings read only at startup (for
+example `listen`, `splash` and `maxBodyBytes`) take effect after a restart of
+the service.
+
 See [installation.md](installation.md) for runtime dependencies and payload
 management, and [ddns.md](ddns.md) / [wireguard-server.md](wireguard-server.md)
 for the respective setups.

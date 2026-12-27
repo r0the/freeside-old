@@ -76,5 +76,6 @@ swift test
   PATH fallback. Enabling Remote-Zugang installs the root tunnel helper and
   tools once after an admin prompt and keeps them in sync with the app.
 - Minimum deployment target: macOS 26 (Liquid Glass).
-- Signing, notarization and Sparkle auto-update are not implemented; they
+- App Store distribution is deferred ([ADR 0005](../docs/adr/0005-app-distribution-and-sandbox.md)).
+  Signing, notarization and Sparkle auto-update are not implemented and
   require a Developer ID certificate.
