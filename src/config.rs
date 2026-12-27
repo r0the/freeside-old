@@ -97,8 +97,6 @@ fn default_wg_server_address() -> String {
 pub struct WireguardAdminFile {
     #[serde(default)]
     pub enabled: Option<bool>,
-    #[serde(default)]
-    pub wg_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -206,9 +204,6 @@ pub struct DependenciesFile {
     /// Directory the bundled Splash payloads are installed into.
     #[serde(default)]
     pub splash_dir: Option<String>,
-    /// Whether the bundled payload may be used to satisfy `splash.command`.
-    #[serde(default)]
-    pub use_bundled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -228,8 +223,6 @@ pub struct ShutdownConfig {
 pub struct DependenciesConfig {
     /// Directory the bundled Splash payloads live in.
     pub splash_dir: PathBuf,
-    /// Whether the bundled payload may satisfy `splash.command`.
-    pub use_bundled: bool,
 }
 
 impl DependenciesConfig {
@@ -237,17 +230,13 @@ impl DependenciesConfig {
         let Some(file) = file else {
             return Self {
                 splash_dir: crate::runtime::default_base(),
-                use_bundled: true,
             };
         };
         let splash_dir = match file.splash_dir.as_deref().map(str::trim) {
             Some(dir) if !dir.is_empty() => expand_home(dir),
             _ => crate::runtime::default_base(),
         };
-        Self {
-            splash_dir,
-            use_bundled: file.use_bundled.unwrap_or(true),
-        }
+        Self { splash_dir }
     }
 }
 
@@ -302,7 +291,6 @@ pub struct WireguardPeer {
 #[derive(Debug, Clone)]
 pub struct WireguardAdminConfig {
     pub enabled: bool,
-    pub wg_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -614,14 +602,8 @@ impl Config {
         let peers = crate::tunnel::parse_configured_peers(&wg_file.peers, &server_address)
             .map_err(|err| anyhow!("wireguard.peers: {err}"))?;
         let wireguard_admin_file = cfg.wireguard_admin.clone().unwrap_or_default();
-        let admin_command = match wireguard_admin_file.wg_command.as_deref().map(str::trim) {
-            Some(value) if !value.is_empty() => Some(value.to_string()),
-            Some(_) => bail!("wireguardAdmin.wgCommand must not be empty"),
-            None => None,
-        };
         let wireguard_admin = WireguardAdminConfig {
             enabled: wireguard_admin_file.enabled.unwrap_or(wg_file.enabled),
-            wg_command: admin_command,
         };
 
         if cfg.models.is_empty() {
@@ -888,6 +870,16 @@ mod tests {
                 v["models"][0]["aliass"] = serde_json::json!(["x"]);
                 v
             }),
+            ("dependencies.useBundled", {
+                let mut v = base.clone();
+                v["dependencies"] = serde_json::json!({"useBundled": true});
+                v
+            }),
+            ("wireguardAdmin.wgCommand", {
+                let mut v = base.clone();
+                v["wireguardAdmin"] = serde_json::json!({"wgCommand": "/opt/bin/wg"});
+                v
+            }),
         ] {
             std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
             let err = Config::load(&path)
@@ -910,7 +902,7 @@ mod tests {
             "wireguard": {"enabled": true, "bind": "0.0.0.0", "port": 8080,
                           "allowedCidrs": ["10.77.0.0/24"]},
             "ddns": {"enabled": false},
-            "dependencies": {"splashDir": "~/tmp/splash", "useBundled": false},
+            "dependencies": {"splashDir": "~/tmp/splash"},
             "shutdown": {"graceSeconds": 5},
             "maxBodyBytes": "64M",
             "defaultModel": "A",
@@ -918,7 +910,6 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let cfg = Config::load(&path).unwrap();
-        assert!(!cfg.dependencies.use_bundled);
         assert_eq!(cfg.dependencies.splash_dir, expand_home("~/tmp/splash"));
         assert_eq!(cfg.max_body_bytes, 64 * 1024 * 1024);
         assert_eq!(cfg.shutdown.grace_ms, 5000);
@@ -958,7 +949,7 @@ mod tests {
             &path,
             serde_json::to_vec(&base(
                 valid_wg.clone(),
-                Some(serde_json::json!({"enabled": true, "wgCommand": "/opt/bin/wg"})),
+                Some(serde_json::json!({"enabled": true})),
             ))
             .unwrap(),
         )
@@ -981,10 +972,6 @@ mod tests {
             Some("Beispielgerät")
         );
         assert!(cfg.wireguard_admin.enabled);
-        assert_eq!(
-            cfg.wireguard_admin.wg_command.as_deref(),
-            Some("/opt/bin/wg")
-        );
 
         // Defaults: endpoint falls back to ddns.domain, admin follows wireguard.enabled.
         std::fs::write(
@@ -1061,20 +1048,10 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&base(bad_wg, None)).unwrap()).unwrap();
             assert!(Config::load(&path).is_err());
         }
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&base(
-                serde_json::json!({"enabled": false}),
-                Some(serde_json::json!({"enabled": true, "wgCommand": ""})),
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(Config::load(&path).is_err());
     }
 
     #[test]
-    fn dependencies_default_to_the_bundled_payload() {
+    fn dependencies_default_to_the_standard_splash_dir() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let value = serde_json::json!({
@@ -1084,7 +1061,6 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let cfg = Config::load(&path).unwrap();
-        assert!(cfg.dependencies.use_bundled);
         assert_eq!(cfg.dependencies.splash_dir, crate::runtime::default_base());
     }
 

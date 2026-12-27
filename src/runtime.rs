@@ -287,12 +287,11 @@ pub fn installed_version(base: &Path) -> Option<String> {
 /// Finds the bundled Splash payload.
 ///
 /// Only the bundled payload is supported: there is no configured/system/PATH
-/// fallback. `configured`, `use_bundled` and `search_paths` remain in the
-/// signature for compatibility with older callers/tests but are ignored.
+/// fallback. `configured` and `search_paths` remain in the signature for
+/// compatibility with older callers/tests but are ignored.
 pub fn locate(
     base: &Path,
     _configured: Option<&str>,
-    _use_bundled: bool,
     _search_paths: &[PathBuf],
 ) -> Option<SplashPayload> {
     let version = installed_version(base)?;
@@ -525,10 +524,9 @@ pub struct SplashReport {
 pub fn report(
     base: &Path,
     configured: Option<&str>,
-    use_bundled: bool,
     search_paths: &[PathBuf],
 ) -> DependencyReport {
-    let payload = locate(base, configured, use_bundled, search_paths);
+    let payload = locate(base, configured, search_paths);
     let splash = match payload {
         Some(payload) => {
             let supported = payload.is_supported();
@@ -669,7 +667,6 @@ pub fn search_paths() -> Vec<PathBuf> {
 pub fn resolve_splash_command(
     base: &Path,
     _configured: &str,
-    _use_bundled: bool,
     _search_paths: &[PathBuf],
 ) -> Option<SplashCommand> {
     let version = installed_version(base)?;
@@ -1445,7 +1442,7 @@ mod tests {
     fn missing_payload_recommends_valid_deps_install_command() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("runtime/splash");
-        let report = report(&base, None, true, &[]);
+        let report = report(&base, None, &[]);
         let warning = report.splash.warning.expect("missing payload warning");
         assert!(
             warning.contains("`freeside deps install`"),
@@ -1467,7 +1464,7 @@ mod tests {
         let newer = base.join("1.10.0");
         fs::create_dir_all(&newer).unwrap();
         fs::write(newer.join("release.json"), r#"{"version":"1.10.0"}"#).unwrap();
-        let newer_report = report(&base, None, true, &[]);
+        let newer_report = report(&base, None, &[]);
         assert_eq!(newer_report.splash.version.as_deref(), Some("1.10.0"));
         assert!(newer_report.splash.supported);
         assert!(newer_report.splash.warning.is_none());
@@ -1476,7 +1473,7 @@ mod tests {
         let old = base.join("1.8.9");
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("release.json"), r#"{"version":"1.8.9"}"#).unwrap();
-        let old_report = report(&base, None, true, &[]);
+        let old_report = report(&base, None, &[]);
         assert_eq!(old_report.splash.version.as_deref(), Some("1.8.9"));
         assert!(!old_report.splash.supported);
         assert_eq!(
@@ -1568,7 +1565,7 @@ mod tests {
     #[test]
     fn reports_a_missing_splash_without_failing() {
         let dir = tempfile::tempdir().unwrap();
-        let report = report(dir.path(), None, true, &[]);
+        let report = report(dir.path(), None, &[]);
         assert!(report.splash.version.is_none());
         assert!(!report.splash.supported);
         assert!(report.splash.warning.is_some());
@@ -1577,7 +1574,7 @@ mod tests {
     #[test]
     fn report_json_carries_splash_and_models() {
         let dir = tempfile::tempdir().unwrap();
-        let report = report(dir.path(), None, true, &[]);
+        let report = report(dir.path(), None, &[]);
         let value = report_json(&report);
         assert!(value.get("splash").is_some());
         assert!(value.get("models").is_some());
@@ -1692,7 +1689,7 @@ mod tests {
         install_payload(&base, &archive).unwrap();
         // The payload has no interpreter, so no command can be built from
         // it; the configured command must not be silently used instead.
-        let command = resolve_splash_command(&base, "splash", true, &[]);
+        let command = resolve_splash_command(&base, "splash", &[]);
         assert!(command.is_none());
     }
 
@@ -1708,7 +1705,7 @@ mod tests {
         fs::write(root.join("install/launcher.py"), "pass").unwrap();
         fs::write(root.join("engine/splash"), "x").unwrap();
         fs::write(root.join("python/bin/python3"), "x").unwrap();
-        let command = resolve_splash_command(&base, "splash", true, &[]).unwrap();
+        let command = resolve_splash_command(&base, "splash", &[]).unwrap();
         assert!(command.program.ends_with("python/bin/python3"));
         assert_eq!(
             command.prefix_args,
@@ -1742,7 +1739,7 @@ mod tests {
         fs::write(root.join("python/bin/python3"), "x").unwrap();
         let explicit = dir.path().join("my-splash");
         fs::write(&explicit, "x").unwrap();
-        let command = resolve_splash_command(&base, explicit.to_str().unwrap(), true, &[]).unwrap();
+        let command = resolve_splash_command(&base, explicit.to_str().unwrap(), &[]).unwrap();
         assert!(command.program.ends_with("python/bin/python3"));
     }
 
@@ -1753,28 +1750,6 @@ mod tests {
         fs::create_dir_all(base.join("1.9.2")).unwrap();
         fs::create_dir_all(base.join("1.10.0")).unwrap();
         assert_eq!(installed_version(&base).as_deref(), Some("1.10.0"));
-    }
-
-    #[test]
-    fn use_bundled_false_ignores_the_bundled_payload_in_the_report() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("runtime/splash");
-        let root = base.join("1.9.2");
-        fs::create_dir_all(root.join("install")).unwrap();
-        fs::create_dir_all(root.join("engine")).unwrap();
-        fs::write(root.join("release.json"), r#"{"version":"1.9.2"}"#).unwrap();
-        fs::write(root.join("install/launcher.py"), "pass").unwrap();
-        fs::write(root.join("engine/splash"), "x").unwrap();
-
-        let with_bundled = report(&base, None, true, &[]);
-        assert_eq!(with_bundled.splash.source, SplashSource::Bundled);
-        assert_eq!(with_bundled.splash.version.as_deref(), Some("1.9.2"));
-
-        // With useBundled off and no system Splash, the payload must not
-        // be reported as the active installation.
-        let without_bundled = report(&base, None, false, &[]);
-        assert_eq!(without_bundled.splash.source, SplashSource::Bundled);
-        assert_eq!(without_bundled.splash.version.as_deref(), Some("1.9.2"));
     }
 
     fn payload_archive_version(

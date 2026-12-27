@@ -750,11 +750,7 @@ fn dependency_report(config_path: &Path) -> runtime::DependencyReport {
         .map(|c| c.dependencies.splash_dir.clone())
         .unwrap_or_else(runtime::default_base);
     let configured = cfg.as_ref().map(|c| c.splash.command.as_str());
-    let use_bundled = cfg
-        .as_ref()
-        .map(|c| c.dependencies.use_bundled)
-        .unwrap_or(true);
-    runtime::report(&base, configured, use_bundled, &splash_search_paths())
+    runtime::report(&base, configured, &splash_search_paths())
 }
 
 fn deps(config_path: PathBuf, action: DepsCommand) -> Result<()> {
@@ -1057,7 +1053,6 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
     match runtime::resolve_splash_command(
         &cfg.dependencies.splash_dir,
         &cfg.splash.command,
-        cfg.dependencies.use_bundled,
         &splash_search_paths(),
     ) {
         Some(command) => record(
@@ -1090,7 +1085,6 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
     let deps = runtime::report(
         &cfg.dependencies.splash_dir,
         Some(cfg.splash.command.as_str()),
-        cfg.dependencies.use_bundled,
         &splash_search_paths(),
     );
     match (&deps.splash.version, deps.splash.supported) {
@@ -1241,7 +1235,7 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
     record("ddns", true, ddns_detail);
 
     if cfg.wireguard_admin.enabled {
-        match wireguard_admin::probe_wg(&cfg.wireguard_admin) {
+        match wireguard_admin::probe_wg() {
             Ok(detail) => record("wireguard-wg", true, detail),
             Err(err) => record("wireguard-wg", false, err),
         }
@@ -1415,8 +1409,7 @@ fn doctor_json(report: &DoctorReport) -> serde_json::Value {
         "wireguard": wireguard,
         "wireguardAdmin": {
             "enabled": cfg.wireguard_admin.enabled,
-            "wgCommand": cfg.wireguard_admin.wg_command,
-            "wgBinary": wireguard_admin::resolve_wg(&cfg.wireguard_admin)
+            "wgBinary": wireguard_admin::resolve_wg()
                 .map(|path| path.display().to_string()),
         },
         "splash": {
@@ -1426,7 +1419,6 @@ fn doctor_json(report: &DoctorReport) -> serde_json::Value {
         "dependencies": runtime::report_json(&runtime::report(
             &cfg.dependencies.splash_dir,
             Some(cfg.splash.command.as_str()),
-            cfg.dependencies.use_bundled,
             &splash_search_paths(),
         )),
         "ddns": {

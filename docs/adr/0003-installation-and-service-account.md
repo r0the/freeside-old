@@ -65,10 +65,9 @@ The core ships with a Splash payload and installs it to
 - Resolution uses **only** the bundled payload installed under
   `~/Library/Application Support/Freeside/runtime/splash/<version>/`
   (newest installed version). There is no `PATH`, system-package,
-  configured-path or Homebrew fallback. `splash.command` and
-  `dependencies.useBundled` remain accepted as legacy configuration fields
-  but are ignored; `dependencies.splashDir` only selects the payload base
-  directory.
+  configured-path or Homebrew fallback. `splash.command` is accepted as a
+  legacy configuration field but is ignored; `dependencies.splashDir` only
+  selects the payload base directory.
 - Homebrew is never invoked, and `freeside doctor`/`deps` do not detect or
   report Homebrew installations; the Homebrew formula was only examined to
   understand the upstream payload layout. Optional read-only Homebrew
@@ -149,6 +148,7 @@ system account via LaunchDaemon) is recorded in
    against the adapter, `freeside deps …`, `/v1/proxy/deps`.
 2. Model inventory: enumerate store selections, map to cache entries via
    `pin-owners`, report sizes, remove selection before cache.
-3. Bundled-only Splash resolution: `splash.command` and
-   `dependencies.useBundled` are legacy/ignored; no system fallback.
+3. Bundled-only Splash resolution: `splash.command` is legacy/ignored;
+   removed `dependencies.useBundled` keys are rejected as unknown fields;
+   no system fallback.
 4. Ship `THIRD_PARTY_NOTICES` with the payload.

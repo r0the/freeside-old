@@ -120,8 +120,8 @@ Splash runtime manager:
 - `wg` (wireguard-tools, GPL-2.0) and `wireguard-go` (MIT) ship in
   `Resources/tools` in the app bundle and in a sibling `tools/` directory in
   CLI releases, with versions and licenses in `VERSIONS`.
-- `src/wireguard_admin.rs` resolves only these bundled tools (no `PATH`,
-  system-package or legacy `wireguardAdmin.wgCommand` fallback) for read-only
+- `src/wireguard_admin.rs` resolves only these bundled tools (no `PATH`
+  or system-package fallback) for read-only
   `wg show all dump` status and for the `wg`/`wireguard-go` checks in
   `freeside doctor`.
 - `src/wireguard_helper.rs` installs copies of the bundled tools for the

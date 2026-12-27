@@ -213,9 +213,8 @@ pub fn resolve_bundled_tool(name: &str) -> Option<PathBuf> {
     is_executable(&path).then_some(path)
 }
 
-/// Only the bundled `wg` is used. `wireguardAdmin.wgCommand` is kept in
-/// the config format for backwards compatibility but is ignored.
-pub fn resolve_wg(_admin: &WireguardAdminConfig) -> Option<PathBuf> {
+/// Only the bundled `wg` is used.
+pub fn resolve_wg() -> Option<PathBuf> {
     resolve_bundled_tool("wg")
 }
 
@@ -245,14 +244,14 @@ fn run_wg_dump_blocking() -> Result<WgDump, String> {
 }
 
 /// Runs `wg show all dump` using the bundled tool outside the async runtime.
-pub async fn run_wg_dump(_configured: Option<&str>) -> Result<WgDump, String> {
+pub async fn run_wg_dump() -> Result<WgDump, String> {
     tokio::task::spawn_blocking(run_wg_dump_blocking)
         .await
         .map_err(|err| format!("wg status task failed: {err}"))?
 }
 
 /// Probes the bundled `wg` binary for `doctor`.
-pub fn probe_wg(_admin: &WireguardAdminConfig) -> Result<String, String> {
+pub fn probe_wg() -> Result<String, String> {
     let binary = resolve_bundled_tool("wg").ok_or_else(|| {
         "bundled wg tool not found; Freeside must be started from its app or release bundle"
             .to_string()
@@ -295,9 +294,8 @@ pub async fn status_json(
     wireguard: &WireguardConfig,
     configured_peers: Value,
 ) -> Value {
-    let command = resolve_wg(admin)
+    let command = resolve_wg()
         .map(|path| path.display().to_string())
-        .or_else(|| admin.wg_command.clone())
         .unwrap_or_else(|| "wg".to_string());
     let configured_array = configured_peers
         .as_array()
@@ -363,7 +361,7 @@ pub async fn status_json(
             None => Ok(WgDump::default()),
         }
     } else {
-        run_wg_dump(admin.wg_command.as_deref()).await
+        run_wg_dump().await
     };
     match dump_result {
         Ok(dump) => {
@@ -534,10 +532,7 @@ mod tests {
         let dump = sample_dump();
         let script = fake_wg(dir.path(), &dump);
         unsafe { std::env::set_var("FREESIDE_TOOLS_DIR", dir.path()) };
-        let admin = WireguardAdminConfig {
-            enabled: true,
-            wg_command: None,
-        };
+        let admin = WireguardAdminConfig { enabled: true };
         let wg_cfg = WireguardConfig {
             enabled: true,
             bind: "0.0.0.0".into(),
@@ -578,7 +573,7 @@ mod tests {
         assert!(!text.contains(PRIVATE_KEY));
         assert!(!text.contains(PRESHARED_KEY));
         assert_eq!(
-            probe_wg(&admin).unwrap(),
+            probe_wg().unwrap(),
             format!("wg: wireguard-tools v1.0.20210914 ({})", script.display())
         );
     }
@@ -588,10 +583,7 @@ mod tests {
         let _env = ENV_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("FREESIDE_TOOLS_DIR", dir.path()) };
-        let admin = WireguardAdminConfig {
-            enabled: true,
-            wg_command: None,
-        };
+        let admin = WireguardAdminConfig { enabled: true };
         let wg_cfg = WireguardConfig {
             enabled: true,
             bind: "0.0.0.0".into(),
@@ -610,10 +602,7 @@ mod tests {
         assert_eq!(status["available"], false);
         assert!(status["error"].as_str().unwrap().contains("not found"));
 
-        let disabled = WireguardAdminConfig {
-            enabled: false,
-            wg_command: None,
-        };
+        let disabled = WireguardAdminConfig { enabled: false };
         let status = status_json(&disabled, &wg_cfg, json!([])).await;
         assert_eq!(status["status"], "disabled");
         assert_eq!(status["available"], false);

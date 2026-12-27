@@ -139,7 +139,6 @@ impl TestServer {
             .unwrap();
             cfg["dependencies"] = json!({
                 "splashDir": base.to_string_lossy(),
-                "useBundled": true,
             });
         }
         let cfg_path = dir.path().join("config.json");
@@ -2523,7 +2522,7 @@ async fn wireguard_status_and_doctor_read_only_probe() {
             },
             "models": [{"name": "A", "id": "owner/A"}],
             "wireguard": {"enabled": false, "endpoint": "freeside.example.com:51820"},
-            "wireguardAdmin": {"enabled": true, "wgCommand": wg_script.display().to_string()}
+            "wireguardAdmin": {"enabled": true}
         }))
         .unwrap(),
     )

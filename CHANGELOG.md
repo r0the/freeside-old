@@ -27,6 +27,10 @@ The versioning and release rules are described in
 
 ### Changed
 
+- The legacy ignored config keys `dependencies.useBundled` and
+  `wireguardAdmin.wgCommand` were removed; both are now rejected as unknown
+  fields by strict config validation. The `wgCommand` field was also removed
+  from the `doctor` JSON output.
 - The internal Splash API key is now generated automatically for every server
   process and always used toward Splash (proxy requests, status/model probes,
   and all spawned Splash processes). `splash.apiKey` and the

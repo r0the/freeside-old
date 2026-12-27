@@ -395,7 +395,6 @@ async fn handle_inner(
                 crate::runtime::status_json(&crate::runtime::report(
                     &cfg.dependencies.splash_dir,
                     Some(cfg.splash.command.as_str()),
-                    cfg.dependencies.use_bundled,
                     &crate::runtime::search_paths(),
                 )),
             );
@@ -419,7 +418,6 @@ async fn handle_inner(
         let deps = crate::runtime::report(
             &cfg.dependencies.splash_dir,
             Some(cfg.splash.command.as_str()),
-            cfg.dependencies.use_bundled,
             &crate::runtime::search_paths(),
         );
         return Ok(json_response(

@@ -259,7 +259,6 @@ pub(super) fn resolved_splash_command(cfg: &Config) -> Option<crate::runtime::Sp
     crate::runtime::resolve_splash_command(
         &cfg.dependencies.splash_dir,
         &cfg.splash.command,
-        cfg.dependencies.use_bundled,
         &crate::runtime::search_paths(),
     )
 }
@@ -348,10 +347,7 @@ mod tests {
                 peers: vec![],
                 state_dir: dir.to_path_buf(),
             },
-            wireguard_admin: crate::config::WireguardAdminConfig {
-                enabled: false,
-                wg_command: None,
-            },
+            wireguard_admin: crate::config::WireguardAdminConfig { enabled: false },
             splash: SplashConfig {
                 command: "true".into(),
                 port: 0,
@@ -370,7 +366,6 @@ mod tests {
             ddns: crate::ddns::DdnsConfig::disabled(dir.join("ddns.json")),
             dependencies: crate::config::DependenciesConfig {
                 splash_dir: dir.join("runtime/splash"),
-                use_bundled: true,
             },
             models: vec![model],
             by_name,
