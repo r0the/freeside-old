@@ -92,8 +92,8 @@ freeside deps models                  # local models with sizes
 freeside deps models remove ID        # remove selection first, then unpinned cache blobs
 ```
 
-`deps list` reports the Splash version and where it came from (bundled,
-system, configured path), plus the model inventory and its size.
+`deps list` reports the bundled Splash payload version (the only supported
+source) plus the model inventory and its size.
 
 `freeside deps doctor` reports a missing Splash payload or a version older
 than 1.9 as unsupported, and `freeside deps update` warns before installing

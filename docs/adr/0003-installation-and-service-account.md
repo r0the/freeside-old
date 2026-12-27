@@ -62,9 +62,17 @@ The core ships with a Splash payload and installs it to
   1.9`); older or unparseable versions are reported by `doctor` as
   incompatible. The fixtures in `tests/fixtures/splash_output/` test the
   adapter and are not a per-version runtime allowlist.
-- `splash.command` defaults to the bundled payload and falls back to a
-  system installation only if explicitly configured. Homebrew is
-  **detected read-only** and reported, never invoked.
+- Resolution uses **only** the bundled payload installed under
+  `~/Library/Application Support/Freeside/runtime/splash/<version>/`
+  (newest installed version). There is no `PATH`, system-package,
+  configured-path or Homebrew fallback. `splash.command` and
+  `dependencies.useBundled` remain accepted as legacy configuration fields
+  but are ignored; `dependencies.splashDir` only selects the payload base
+  directory.
+- Homebrew is never invoked, and `freeside doctor`/`deps` do not detect or
+  report Homebrew installations; the Homebrew formula was only examined to
+  understand the upstream payload layout. Optional read-only Homebrew
+  diagnostics would be a separate follow-up, never a runtime fallback.
 - `THIRD_PARTY_NOTICES` is shipped verbatim with the payload.
 - The core never installs into `/usr/local` or a shared prefix.
 
@@ -75,7 +83,8 @@ The core ships with a Splash payload and installs it to
 > installed in `~/Library/Application Support/Splash/models` (they would
 > be re-installed from the HuggingFace cache). Splash keeps `runtime/` and
 > `pin-owners/` in Application Support regardless of `SPLASH_DATA_DIR`, so
-> the standard store is used and shared with a system installation.
+> the standard store is used and shared with any separately installed
+> Splash installation (which Freeside itself never invokes).
 > `SPLASH_DATA_DIR` remains available as an explicit operator setting via
 > `splash.env`.
 
@@ -83,8 +92,9 @@ The core ships with a Splash payload and installs it to
 
 - The model store is Splash's standard
   `~/Library/Application Support/Splash/models` (shared across payload
-  versions and a system installation). The core enumerates and reports
-  it read-only. The store holds symlinks and metadata, not weights.
+  versions and with any separately installed Splash). The core enumerates
+  and reports it read-only. The store holds symlinks and metadata, not
+  weights.
 - The **weights** remain in the HuggingFace cache. The core lists them
   read-only through the cache layout and reports size, and deletes them
   through the cache's own revision/ref mechanism — never by removing
@@ -139,6 +149,6 @@ system account via LaunchDaemon) is recorded in
    against the adapter, `freeside deps …`, `/v1/proxy/deps`.
 2. Model inventory: enumerate store selections, map to cache entries via
    `pin-owners`, report sizes, remove selection before cache.
-3. `splash.command` defaults to the bundled payload; keep the system
-   fallback explicit.
+3. Bundled-only Splash resolution: `splash.command` and
+   `dependencies.useBundled` are legacy/ignored; no system fallback.
 4. Ship `THIRD_PARTY_NOTICES` with the payload.
