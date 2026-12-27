@@ -9,6 +9,19 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-27
+
+### Fixed
+
+- Bundled `wireguard-go` is now started with `WG_PROCESS_FOREGROUND=1`, so
+  the helper keeps the real child PID, updates the existing interface instead
+  of spawning duplicates, and can stop it cleanly.
+- Starting/restarting the LaunchAgent after the server binary was replaced
+  re-registers the job with launchd (`bootout` + `bootstrap`) when a plain
+  kickstart/start fails or the old job is stuck (`EX_CONFIG`/stale LWCR).
+- The Remote-Zugang view now offers **Server starten** when the local server
+  is stopped and explains that saving requires a running server.
+
 ## [0.5.1] - 2026-12-27
 
 ### Added
@@ -252,7 +265,8 @@ First feature-complete development release.
   `service install`.
 - Structured JSON Lines logging and persistent request statistics.
 
-[Unreleased]: https://github.com/r0the/freeside/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/r0the/freeside/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/r0the/freeside/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/r0the/freeside/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/r0the/freeside/compare/v0.3.3...v0.4.0

@@ -596,6 +596,7 @@ impl HelperState {
         let child = Command::new(&wireguard_go)
             .arg("utun")
             .env("WG_TUN_NAME_FILE", &name_file)
+            .env("WG_PROCESS_FOREGROUND", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

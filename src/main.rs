@@ -1543,7 +1543,14 @@ fn service_start() -> Result<()> {
         return Ok(());
     }
     let plist_path = ensure_plist()?;
-    bootstrap_or_wait(&domain, &plist_path)
+    if let Err(first) = bootstrap_or_wait(&domain, &plist_path) {
+        // A failed/crash-looping job can stay registered in launchd after the
+        // binary was replaced. Re-register it once before reporting failure.
+        let _ = run_launchctl(&["bootout", &format!("{domain}/{LAUNCH_AGENT_LABEL}")]);
+        bootstrap_or_wait(&domain, &plist_path).map_err(|_| first)
+    } else {
+        Ok(())
+    }
 }
 
 fn service_stop() -> Result<()> {
@@ -1560,14 +1567,22 @@ fn service_stop() -> Result<()> {
 
 fn service_restart() -> Result<()> {
     let domain = launch_domain()?;
+    let plist_path = ensure_plist()?;
     if loaded_pid()?.is_some() {
-        let out = run_launchctl(&["kickstart", "-k", &format!("{domain}/{LAUNCH_AGENT_LABEL}")])?;
-        require_launchctl_success(&out, "kickstart")?;
-        println!("Freeside service restarted ({LAUNCH_AGENT_LABEL})");
-    } else {
-        let plist_path = ensure_plist()?;
-        bootstrap_or_wait(&domain, &plist_path)?;
+        if let Ok(out) =
+            run_launchctl(&["kickstart", "-k", &format!("{domain}/{LAUNCH_AGENT_LABEL}")])
+            && out.status.success()
+            && wait_for_stable_pid(std::time::Duration::from_secs(6)).is_some()
+        {
+            println!("Freeside service restarted ({LAUNCH_AGENT_LABEL})");
+            return Ok(());
+        }
     }
+    // Replacing the unsigned server binary invalidates launchd's cached
+    // LWCR/code requirement. A bootout + bootstrap re-registers the job.
+    let _ = run_launchctl(&["bootout", &format!("{domain}/{LAUNCH_AGENT_LABEL}")]);
+    bootstrap_or_wait(&domain, &plist_path)?;
+    println!("Freeside service restarted ({LAUNCH_AGENT_LABEL})");
     Ok(())
 }
 

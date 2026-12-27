@@ -110,6 +110,17 @@ struct RemoteAccessTabView: View {
             }
             Divider()
             HStack(spacing: 8) {
+                if !localServer.isRunning, localServer.canManage, localServer.isInstalled {
+                    Button("Server starten") {
+                        Task {
+                            await localServer.start()
+                            await localServer.reloadWireguardConfig()
+                            apply(localServer.wireguardConfig)
+                        }
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(localServer.isBusy || localServer.wireguardBusy)
+                }
                 if config?.helperInstalled == true {
                     Button("Helfer aktualisieren") {
                         Task { await localServer.installWireguardHelper() }
@@ -171,6 +182,11 @@ struct RemoteAccessTabView: View {
             Text("Änderungen an Server-Adresse oder Subnetz machen bestehende Peer-Profile ungültig. Speichern startet den lokalen Server neu.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if !localServer.isRunning {
+                Label("Zum Speichern muss der lokale Server laufen.", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             Divider()
             HStack(spacing: 8) {
                 Button("Speichern & Neustart") {
