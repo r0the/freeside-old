@@ -12,11 +12,26 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+
+      - name: Verify annotated tag on main
+        run: |
+          tag_type="$(git cat-file -t "$GITHUB_REF_NAME")"
+          if [ "$tag_type" != "tag" ]; then
+            echo "Tag $GITHUB_REF_NAME must be an annotated tag (got $tag_type; create it with git tag -a)" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor "$GITHUB_REF_NAME^{commit}" refs/remotes/origin/main; then
+            echo "Tag $GITHUB_REF_NAME must point to a commit reachable from origin/main" >&2
+            exit 1
+          fi
 
       - name: Verify tag matches Cargo.toml
         run: |

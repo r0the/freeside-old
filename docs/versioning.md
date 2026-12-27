@@ -38,7 +38,8 @@ All runtime output derives from Cargo's `CARGO_PKG_VERSION`:
 
 The release workflow and the local fallback script verify that the current
 commit is tagged with the version in `Cargo.toml` before they build or
-publish anything.
+publish anything. The workflow additionally rejects lightweight tags and
+tags whose commit is not reachable from `origin/main`.
 
 ## Changelog
 
@@ -67,7 +68,8 @@ User-visible changes are collected under `## [Unreleased]` in
    ```sh
    git push origin main vX.Y.Z
    ```
-   The `Release` GitHub Actions workflow verifies that the tag matches
+   The `Release` GitHub Actions workflow verifies that the tag is annotated,
+   points to a commit reachable from `origin/main`, and matches
    `Cargo.toml`, runs formatting, Clippy, and tests, builds the
    `aarch64-apple-darwin` binary, fetches the pinned Splash payload
    (`splash-payload.version`, checksum-verified), archives it with

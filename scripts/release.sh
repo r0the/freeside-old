@@ -15,6 +15,8 @@ branch=$(git symbolic-ref --quiet --short HEAD) ||
 [ "$branch" = "main" ] || fail "release must be run from main (current: $branch)"
 tag=$(git describe --tags --exact-match HEAD 2>/dev/null) ||
     fail "HEAD is not tagged (expected annotated tag vX.Y.Z)"
+[ "$(git cat-file -t "$tag")" = "tag" ] ||
+    fail "tag $tag must be annotated (create it with git tag -a)"
 version=$(cargo metadata --locked --no-deps --format-version 1 |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
 [ "v$version" = "$tag" ] ||
