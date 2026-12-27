@@ -770,7 +770,10 @@ fn deps(config_path: PathBuf, action: DepsCommand) -> Result<()> {
                 bail!("Splash not found");
             }
             if !report.splash.supported {
-                bail!("Splash version is not supported by the output adapter");
+                bail!(
+                    "Splash version is not supported by the output adapter (requires Splash {} or newer)",
+                    runtime::MIN_SUPPORTED_VERSION
+                );
             }
             Ok(())
         }
@@ -824,7 +827,8 @@ fn deps(config_path: PathBuf, action: DepsCommand) -> Result<()> {
             println!("Splash {version} installed at {root}");
             if !payload.is_supported() {
                 println!(
-                    "Warning: Splash {version} is not covered by the output adapter (supported: 1.9 and newer)"
+                    "Warning: {}",
+                    runtime::unsupported_version_message(&version)
                 );
             }
             Ok(())
@@ -843,7 +847,8 @@ fn deps(config_path: PathBuf, action: DepsCommand) -> Result<()> {
             }
             if !update.payload.is_supported() {
                 println!(
-                    "Warning: Splash {version} is not covered by the output adapter (supported: 1.9 and newer)"
+                    "Warning: {}",
+                    runtime::unsupported_version_message(&version)
                 );
             }
             Ok(())
@@ -1098,7 +1103,8 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
             "splash-version",
             false,
             format!(
-                "Splash {version} ({}) is not covered by the output adapter (supported: 1.9 and newer)",
+                "{} ({})",
+                runtime::unsupported_version_message(version),
                 deps.splash.source.as_str()
             ),
         ),

@@ -57,10 +57,11 @@ The core ships with a Splash payload and installs it to
 - The payload is a release archive of the upstream layout
   (`python/`, `engine/`, `server/`, `install/`, `release.json`,
   `THIRD_PARTY_NOTICES`). It is **not** rebuilt from a Homebrew formula.
-- `release.json` is read at install time and recorded; the Splash version
-  is pinned against the output adapter in `src/splash_output.rs`, so
-  core and payload versions move together. A version whose fixtures are
-  not covered is reported by `doctor` as incompatible.
+- `release.json` is read at install time and recorded. The output adapter
+  in `src/splash_output.rs` accepts Splash 1.9 and newer (`major.minor >=
+  1.9`); older or unparseable versions are reported by `doctor` as
+  incompatible. The fixtures in `tests/fixtures/splash_output/` test the
+  adapter and are not a per-version runtime allowlist.
 - `splash.command` defaults to the bundled payload and falls back to a
   system installation only if explicitly configured. Homebrew is
   **detected read-only** and reported, never invoked.
@@ -109,8 +110,9 @@ system account via LaunchDaemon) is recorded in
 
 - Installation is self-contained: no Homebrew, no system-wide prefix, no
   sudo.
-- The Splash version is pinned against the output adapter, so status
-  parsing stays reliable.
+- The Splash version is checked against the output adapter's minimum
+  supported version (1.9), so older payloads are rejected instead of
+  being mis-parsed.
 - Model management can report real sizes and remove a model completely,
   including its cached weights.
 
@@ -133,7 +135,7 @@ system account via LaunchDaemon) is recorded in
 
 ## Follow-ups
 
-1. `src/runtime.rs` — payload install, version record, compatibility check
+1. `src/runtime.rs` — payload install, version record, minimum-version check
    against the adapter, `freeside deps …`, `/v1/proxy/deps`.
 2. Model inventory: enumerate store selections, map to cache entries via
    `pin-owners`, report sizes, remove selection before cache.

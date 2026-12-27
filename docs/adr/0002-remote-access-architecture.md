@@ -100,8 +100,8 @@ LaunchAgent do it, but this is explicitly not a dependency of the core.
 
 - a versioned, self-contained **bundled payload** for Splash, installed to
   `~/Library/Application Support/Freeside/runtime/splash/<version>/`,
-- a **compatibility check** between bundled Splash version and the
-  `splash_output` adapter (the adapter is version-dependent),
+- a **minimum-version check** between bundled Splash version and the
+  `splash_output` adapter (the adapter accepts Splash 1.9 and newer),
 - `freeside deps list|doctor|install|update` and `freeside models list|remove`,
 - `/v1/proxy/deps` endpoints and a "Dependencies" tab in the app.
 
@@ -109,8 +109,9 @@ Homebrew is **never** invoked by the core and is not a fallback. Runtime
 tools (Splash, `wireguard-go`, `wg`) are bundled with the release. Rationale:
 Homebrew is often a shared, group-owned installation; `brew install` from a
 background service would produce unattended sudo prompts and is untestable.
-Splash is version-pinned against the output adapter, so a bundled payload
-keeps that pair controlled. (0.5.0 removed the earlier system-path fallback.)
+Splash is checked against the output adapter's minimum supported version
+(1.9), so a bundled payload keeps that pair controlled. (0.5.0 removed the
+earlier system-path fallback.)
 
 ### D6 — The tunnel profile format is the contract between server and clients
 

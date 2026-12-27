@@ -91,9 +91,11 @@ freeside deps models remove ID        # remove selection first, then unpinned ca
 `deps list` reports the Splash version and where it came from (bundled,
 system, configured path), plus the model inventory and its size.
 
-`freeside deps doctor` reports a missing or incompatible Splash payload,
-and `freeside deps update` warns before installing a payload that is not
-known to be compatible with the core.
+`freeside deps doctor` reports a missing Splash payload or a version older
+than 1.9 as unsupported, and `freeside deps update` warns before installing
+such a payload. Versions 1.9 and newer are accepted by the minimum-version
+check; the output fixtures in `tests/fixtures/splash_output/` are adapter
+tests, not a per-version allowlist.
 
 ## 3. Model management
 

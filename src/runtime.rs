@@ -60,21 +60,32 @@ pub struct SplashPayload {
 }
 
 impl SplashPayload {
-    /// The version of a payload that is too old for the adapter.
+    /// Whether this payload meets the output adapter's minimum version.
     ///
-    /// The adapter understands the output shapes of Splash 1.9 and the
-    /// legacy wording; see `docs/splash-output.md` and the fixtures in
-    /// `tests/fixtures/splash_output/`.
+    /// The adapter accepts Splash 1.9 and newer. The fixtures in
+    /// `tests/fixtures/splash_output/` are adapter regression tests, not a
+    /// per-version runtime allowlist.
     pub fn is_supported(&self) -> bool {
         version_supported(&self.version)
     }
 }
 
-/// Whether the output adapter understands a Splash version.
+/// The minimum Splash `major.minor` accepted by the output adapter.
+pub const MIN_SUPPORTED_VERSION: &str = "1.9";
+
+/// Human-readable reason for a Splash version below the supported minimum.
+pub fn unsupported_version_message(version: &str) -> String {
+    format!(
+        "Splash {version} is not supported by the output adapter (requires Splash {MIN_SUPPORTED_VERSION} or newer)"
+    )
+}
+
+/// Whether a Splash version meets the adapter's minimum version.
 ///
-/// The adapter covers Splash 1.9 output shapes and the legacy wording as
-/// a fallback. Anything older is reported as unsupported so `doctor` can
-/// say so instead of silently mis-parsing the status output.
+/// This is a minimum-version check (`major.minor >= 1.9`), not a
+/// per-version fixture check. Older or unparseable versions are reported
+/// as unsupported so `doctor` can say so instead of silently mis-parsing
+/// the status output.
 pub fn version_supported(version: &str) -> bool {
     let Ok((major, minor)) = parse_semver(version) else {
         return false;
@@ -525,10 +536,7 @@ pub fn report(
                 warning: if supported {
                     None
                 } else {
-                    Some(format!(
-                        "Splash {} is not covered by the output adapter (supported: 1.9 and newer)",
-                        payload.version
-                    ))
+                    Some(unsupported_version_message(&payload.version))
                 },
                 version: Some(payload.version),
                 source: payload.source,
@@ -1431,6 +1439,36 @@ mod tests {
     #[test]
     fn version_support_accepts_a_v_prefix() {
         assert!(version_supported("v1.9.2"));
+    }
+
+    #[test]
+    fn version_support_is_a_minimum_without_per_version_fixture_gate() {
+        // No dedicated fixtures exist for 1.10 or 2.0; the runtime check is
+        // deliberately the minimum version only.
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("runtime/splash");
+
+        let newer = base.join("1.10.0");
+        fs::create_dir_all(&newer).unwrap();
+        fs::write(newer.join("release.json"), r#"{"version":"1.10.0"}"#).unwrap();
+        let newer_report = report(&base, None, true, &[]);
+        assert_eq!(newer_report.splash.version.as_deref(), Some("1.10.0"));
+        assert!(newer_report.splash.supported);
+        assert!(newer_report.splash.warning.is_none());
+
+        fs::remove_dir_all(&newer).unwrap();
+        let old = base.join("1.8.9");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("release.json"), r#"{"version":"1.8.9"}"#).unwrap();
+        let old_report = report(&base, None, true, &[]);
+        assert_eq!(old_report.splash.version.as_deref(), Some("1.8.9"));
+        assert!(!old_report.splash.supported);
+        assert_eq!(
+            old_report.splash.warning.as_deref(),
+            Some(
+                "Splash 1.8.9 is not supported by the output adapter (requires Splash 1.9 or newer)"
+            )
+        );
     }
 
     #[test]

@@ -21,9 +21,12 @@ never invokes a package manager.
 | `freeside deps models` | List the local models and their sizes. |
 | `freeside deps models remove ID` | Remove a model's store selection first, then only the cache snapshots/blobs no other selection pins (`pin-owners`). |
 
-Splash is version-pinned against the output adapter in `src/splash_output.rs`:
-`doctor` and `deps doctor` report a payload whose output shapes the fixtures
-do not cover as unsupported. The model store is Splash's standard
+The output adapter accepts Splash **1.9 and newer** (`major.minor >= 1.9`,
+`src/runtime.rs::version_supported`). `doctor` and `deps doctor` report older
+or unparseable versions as unsupported. This is a minimum-version gate, not a
+per-version fixture check: the fixtures in `tests/fixtures/splash_output/` are
+adapter regression tests, not a runtime compatibility allowlist. The model
+store is Splash's standard
 `~/Library/Application Support/Splash/models`; the weights stay in the
 per-user HuggingFace cache; the inventory is read-only, model deletion is
 explicit through `deps models remove`. The release artifacts and the app

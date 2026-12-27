@@ -21,6 +21,9 @@ The versioning and release rules are described in
 
 - Installation and release documentation now describe the bundled WireGuard
   tools instead of claiming that the `wg` helper is not bundled.
+- Splash compatibility reporting now states the actual rule consistently:
+  the output adapter accepts Splash 1.9 and newer, while the output fixtures
+  are adapter regression tests rather than a per-version runtime allowlist.
 
 ## [0.5.5] - 2026-12-27
 

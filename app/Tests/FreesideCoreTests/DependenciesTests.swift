@@ -36,13 +36,13 @@ import Testing
     let json = """
     {
       "splash": {"version": "1.8.0", "source": "system", "supported": false,
-                 "warning": "Splash 1.8.0 is not covered by the output adapter"},
+                 "warning": "Splash 1.8.0 is not supported by the output adapter (requires Splash 1.9 or newer)"},
       "models": []
     }
     """.data(using: .utf8)!
     let deps = try JSONDecoder().decode(DependencyStatus.self, from: json)
     #expect(deps.splash?.supported == false)
-    #expect(deps.splash?.warning?.contains("not covered") == true)
+    #expect(deps.splash?.warning?.contains("requires Splash 1.9 or newer") == true)
     #expect(deps.availableModelCount == 0)
     #expect(deps.totalSizeBytes == 0)
 }
