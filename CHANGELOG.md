@@ -9,6 +9,19 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+### Added
+
+- Release archives (GitHub workflow and `scripts/release.sh`) now ship the
+  bundled WireGuard tools (`wg`, `wireguard-go`), their license files and
+  `VERSIONS` under `tools/` next to the `freeside` binary.
+- `freeside doctor` now checks the privileged WireGuard helper installation,
+  its root tools and LaunchDaemon state (`wireguard-helper` check).
+
+### Fixed
+
+- Installation and release documentation now describe the bundled WireGuard
+  tools instead of claiming that the `wg` helper is not bundled.
+
 ## [0.5.5] - 2026-12-27
 
 ### Changed

@@ -59,9 +59,14 @@ jobs:
       - name: Package
         run: |
           name="freeside-${GITHUB_REF_NAME}-aarch64-apple-darwin"
-          mkdir -p "dist/$name"
+          mkdir -p "dist/$name/tools"
           cp target/aarch64-apple-darwin/release/freeside README.md LICENSE CHANGELOG.md config.example.json "dist/$name/"
           cp dist/splash-payload.tar.gz "dist/$name/splash-payload.tar.gz"
+          cp app/Resources/Tools/wg app/Resources/Tools/wireguard-go \
+            app/Resources/Tools/LICENSE.wireguard-go \
+            app/Resources/Tools/LICENSE.wireguard-tools \
+            app/Resources/Tools/VERSIONS "dist/$name/tools/"
+          chmod 755 "dist/$name/tools/wg" "dist/$name/tools/wireguard-go"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > SHA256SUMS)
 

@@ -43,10 +43,19 @@ if [ -z "$payload_archive" ]; then
 fi
 [ -f "$payload_archive" ] || fail "payload archive not found: $payload_archive"
 
+tools_src="app/Resources/Tools"
+for tool in wg wireguard-go LICENSE.wireguard-go LICENSE.wireguard-tools VERSIONS; do
+    [ -f "$tools_src/$tool" ] || fail "bundled WireGuard file missing: $tools_src/$tool"
+done
+
 rm -rf "$stage" "$dist_dir/$name.tar.gz" "$dist_dir/SHA256SUMS"
-mkdir -p "$stage"
+mkdir -p "$stage/tools"
 cp "$binary" README.md LICENSE CHANGELOG.md config.example.json "$stage/"
 cp "$payload_archive" "$stage/splash-payload.tar.gz"
+cp "$tools_src/wg" "$tools_src/wireguard-go" \
+    "$tools_src/LICENSE.wireguard-go" "$tools_src/LICENSE.wireguard-tools" \
+    "$tools_src/VERSIONS" "$stage/tools/"
+chmod 755 "$stage/tools/wg" "$stage/tools/wireguard-go"
 tar -C "$dist_dir" -czf "$dist_dir/$name.tar.gz" "$name"
 (cd "$dist_dir" && shasum -a 256 "$name.tar.gz" >SHA256SUMS)
 

@@ -1269,6 +1269,52 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
         );
     }
 
+    let helper = wireguard_helper::helper_health();
+    let helper_required = cfg.wireguard.enabled;
+    if !helper.installed() {
+        record(
+            "wireguard-helper",
+            !helper_required,
+            if helper_required {
+                "WireGuard helper is not installed; enable Remote-Zugang in the app or run `freeside wireguard-helper install`"
+                    .to_string()
+            } else {
+                "WireGuard helper: not installed (optional while wireguard.enabled is false)"
+                    .to_string()
+            },
+        );
+    } else if !helper.complete() {
+        record(
+            "wireguard-helper",
+            false,
+            format!(
+                "WireGuard helper is installed but root tools are missing: {} (reinstall the helper)",
+                helper.missing_tools.join(", ")
+            ),
+        );
+    } else if !helper.loaded {
+        record(
+            "wireguard-helper",
+            !helper_required,
+            if helper_required {
+                "WireGuard helper is installed but not loaded; reinstall or restart it with `freeside wireguard-helper install`"
+                    .to_string()
+            } else {
+                "WireGuard helper: installed but not loaded (optional while wireguard.enabled is false)"
+                    .to_string()
+            },
+        );
+    } else {
+        record(
+            "wireguard-helper",
+            true,
+            format!(
+                "WireGuard helper: installed and loaded ({})",
+                wireguard_helper::HELPER_BIN
+            ),
+        );
+    }
+
     Ok(DoctorReport {
         cfg,
         checks,

@@ -27,8 +27,61 @@ const PLIST_PATH: &str = "/Library/LaunchDaemons/dev.freeside.wireguard-helper.p
 const WIREGUARD_RUN_DIR: &str = "/var/run/wireguard";
 const DESIRED_STATE_PATH: &str = "/Library/Application Support/Freeside/wireguard-helper.json";
 
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
 pub fn helper_installed() -> bool {
-    Path::new(HELPER_BIN).is_file() && Path::new(PLIST_PATH).is_file()
+    is_executable(Path::new(HELPER_BIN)) && Path::new(PLIST_PATH).is_file()
+}
+
+/// Installation and runtime state of the privileged helper for `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperHealth {
+    pub binary_present: bool,
+    pub plist_present: bool,
+    pub missing_tools: Vec<&'static str>,
+    pub loaded: bool,
+}
+
+impl HelperHealth {
+    pub fn installed(&self) -> bool {
+        self.binary_present && self.plist_present
+    }
+
+    pub fn complete(&self) -> bool {
+        self.installed() && self.missing_tools.is_empty()
+    }
+}
+
+pub fn helper_health() -> HelperHealth {
+    helper_health_at(
+        Path::new(HELPER_BIN),
+        Path::new(PLIST_PATH),
+        Path::new(ROOT_TOOLS_DIR),
+        launchctl_helper_loaded(),
+    )
+}
+
+fn helper_health_at(
+    helper_bin: &Path,
+    plist: &Path,
+    tools_dir: &Path,
+    loaded: bool,
+) -> HelperHealth {
+    let missing_tools = ["wg", "wireguard-go"]
+        .into_iter()
+        .filter(|tool| !is_executable(&tools_dir.join(tool)))
+        .collect();
+    HelperHealth {
+        binary_present: is_executable(helper_bin),
+        plist_present: plist.is_file(),
+        missing_tools,
+        loaded,
+    }
 }
 
 fn socket_path() -> PathBuf {
@@ -787,5 +840,42 @@ mod tests {
     fn computes_route_network_from_cidr() {
         assert_eq!(route_network("10.77.0.1/24"), "10.77.0.0/24");
         assert_eq!(route_network("10.88.4.1/22"), "10.88.4.0/22");
+    }
+
+    #[test]
+    fn inspects_helper_installation_tools_and_launchd_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        let plist = dir.path().join("helper.plist");
+        let tools = dir.path().join("tools");
+        fs::create_dir_all(&tools).unwrap();
+
+        let missing = helper_health_at(&helper, &plist, &tools, false);
+        assert!(!missing.installed());
+        assert!(!missing.complete());
+        assert_eq!(missing.missing_tools, vec!["wg", "wireguard-go"]);
+        assert!(!missing.loaded);
+
+        fs::write(&helper, "bin").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&plist, "plist").unwrap();
+        fs::write(tools.join("wg"), "wg").unwrap();
+        fs::set_permissions(tools.join("wg"), fs::Permissions::from_mode(0o755)).unwrap();
+        let partial = helper_health_at(&helper, &plist, &tools, true);
+        assert!(partial.installed());
+        assert!(!partial.complete());
+        assert_eq!(partial.missing_tools, vec!["wireguard-go"]);
+        assert!(partial.loaded);
+
+        fs::write(tools.join("wireguard-go"), "wg-go").unwrap();
+        fs::set_permissions(
+            tools.join("wireguard-go"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let complete = helper_health_at(&helper, &plist, &tools, true);
+        assert!(complete.installed());
+        assert!(complete.complete());
+        assert!(complete.missing_tools.is_empty());
     }
 }

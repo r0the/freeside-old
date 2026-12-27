@@ -2559,5 +2559,11 @@ async fn wireguard_status_and_doctor_read_only_probe() {
             .contains("wireguard-tools")
     );
     assert_eq!(check("wireguard-go")["ok"], true);
+    assert!(
+        check("wireguard-helper")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("WireGuard helper")
+    );
     assert_eq!(doctor["wireguardAdmin"]["enabled"], true);
 }

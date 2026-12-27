@@ -9,6 +9,7 @@ are managed, and what to observe when running the server.
 ~/Library/Application Support/Freeside/
 ├── freeside                       # the Rust core (installed copy)
 ├── config.json                    # configuration (0600)
+├── tools/                         # bundled wg + wireguard-go, licenses, VERSIONS
 └── runtime/
 │   └── splash/
 │       └── <version>/             # versioned payload
@@ -55,7 +56,8 @@ Installing and starting the local server are separate steps:
 **Installieren** (or **Aktualisieren** when a newer server version is
 available) prepares the local server for the logged-in user:
 
-1. Copy the core to `~/Library/Application Support/Freeside/freeside`.
+1. Copy the core to `~/Library/Application Support/Freeside/freeside` and
+   the bundled WireGuard tools to `~/Library/Application Support/Freeside/tools/`.
 2. Install or update the bundled Splash payload to
    `~/Library/Application Support/Freeside/runtime/splash/<version>/`.
 3. Write `~/Library/Application Support/Freeside/config.json` from the
@@ -182,4 +184,3 @@ app or by `freeside service`, and it is not covered by the standard setup.
 - A dedicated-account setup with a LaunchDaemon is a documented manual escape
   hatch only, not an implemented or automated mode; it is not automated by the
   app or by `freeside service` and not covered by the standard tests.
-- The `wg` helper is not bundled.

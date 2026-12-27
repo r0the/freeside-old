@@ -132,7 +132,7 @@ until an authentication/user model exists.
 ```sh
 freeside wireguard status          # human-readable
 freeside wireguard status --json   # same shape as GET /wireguard/status
-freeside doctor                    # probes wg, wireguard-go, ports, Splash
+freeside doctor                    # probes wg, wireguard-go, helper, ports, Splash
 curl http://127.0.0.1:8000/wireguard/status
 ```
 
