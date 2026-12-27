@@ -390,14 +390,24 @@ async fn handle_inner(
         }
         if let Some(root) = snap.as_object_mut() {
             root.insert("ddns".into(), ddns.status_json());
-            root.insert(
-                "dependencies".into(),
-                crate::runtime::status_json(&crate::runtime::report(
-                    &cfg.dependencies.splash_dir,
-                    Some(cfg.splash.command.as_str()),
+            let base = cfg.dependencies.splash_dir.clone();
+            let command = cfg.splash.command.clone();
+            let deps = tokio::task::spawn_blocking(move || {
+                crate::runtime::report(
+                    &base,
+                    Some(command.as_str()),
                     &crate::runtime::search_paths(),
-                )),
-            );
+                )
+            })
+            .await
+            .map_err(|err| {
+                ApiError::new(
+                    500,
+                    "internal_error",
+                    format!("dependency report task failed: {err}"),
+                )
+            })?;
+            root.insert("dependencies".into(), crate::runtime::status_json(&deps));
         }
         return Ok(json_response(StatusCode::OK, snap));
     }
@@ -415,11 +425,23 @@ async fn handle_inner(
     }
 
     if path == "/v1/proxy/deps" && method == Method::GET {
-        let deps = crate::runtime::report(
-            &cfg.dependencies.splash_dir,
-            Some(cfg.splash.command.as_str()),
-            &crate::runtime::search_paths(),
-        );
+        let base = cfg.dependencies.splash_dir.clone();
+        let command = cfg.splash.command.clone();
+        let deps = tokio::task::spawn_blocking(move || {
+            crate::runtime::report(
+                &base,
+                Some(command.as_str()),
+                &crate::runtime::search_paths(),
+            )
+        })
+        .await
+        .map_err(|err| {
+            ApiError::new(
+                500,
+                "internal_error",
+                format!("dependency report task failed: {err}"),
+            )
+        })?;
         return Ok(json_response(
             StatusCode::OK,
             crate::runtime::report_json(&deps),
@@ -546,8 +568,19 @@ async fn handle_inner(
                 "WireGuard configuration is only available on the local listener",
             ));
         }
-        let value = wireguard_config_response(&cfg, wireguard.helper_error())
-            .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
+        let helper_error = wireguard.helper_error();
+        let cfg_read = cfg.clone();
+        let value =
+            tokio::task::spawn_blocking(move || wireguard_config_response(&cfg_read, helper_error))
+                .await
+                .map_err(|err| {
+                    ApiError::new(
+                        500,
+                        "wireguard_config_error",
+                        format!("wireguard config task failed: {err}"),
+                    )
+                })?
+                .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
         return Ok(json_response(StatusCode::OK, value));
     }
 
@@ -575,10 +608,30 @@ async fn handle_inner(
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
         let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        update_wireguard_config(&cfg, payload)
+        let cfg_update = cfg.clone();
+        tokio::task::spawn_blocking(move || update_wireguard_config(&cfg_update, payload))
+            .await
+            .map_err(|err| {
+                ApiError::new(
+                    500,
+                    "internal_error",
+                    format!("wireguard config update task failed: {err}"),
+                )
+            })?
             .map_err(|err| ApiError::new(400, "invalid_request_error", format!("{err:#}")))?;
-        let value = wireguard_config_response(&cfg, wireguard.helper_error())
-            .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
+        let helper_error = wireguard.helper_error();
+        let cfg_read = cfg.clone();
+        let value =
+            tokio::task::spawn_blocking(move || wireguard_config_response(&cfg_read, helper_error))
+                .await
+                .map_err(|err| {
+                    ApiError::new(
+                        500,
+                        "wireguard_config_error",
+                        format!("wireguard config task failed: {err}"),
+                    )
+                })?
+                .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
         return Ok(json_response(StatusCode::OK, value));
     }
 

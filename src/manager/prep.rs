@@ -63,6 +63,21 @@ fn spawn_prep_process(
     cmd.spawn()
 }
 
+async fn spawn_prep_process_async(
+    mgr: &Arc<Manager>,
+    model_key: usize,
+    port: u16,
+    offline: bool,
+    splash_command: Option<crate::runtime::SplashCommand>,
+) -> std::io::Result<Child> {
+    let mgr = mgr.clone();
+    tokio::task::spawn_blocking(move || {
+        spawn_prep_process(&mgr, model_key, port, offline, splash_command.as_ref())
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 fn attach_prep_readers(
     mgr: &Arc<Manager>,
     child: &mut Child,
@@ -153,7 +168,11 @@ pub(super) async fn run_prep_process(
     let check_first = matches!(mode, PrepMode::CheckOnly);
     let model = &mgr.cfg.models[model_key];
     let mut shutdown_rx = mgr.subscribe_shutdown();
-    let Some(prep_port) = free_local_port() else {
+    let Some(prep_port) = tokio::task::spawn_blocking(free_local_port)
+        .await
+        .ok()
+        .flatten()
+    else {
         let error = "could not allocate an internal port";
         mgr.logger.error(
             "model.local.check_failed",
@@ -175,41 +194,57 @@ pub(super) async fn run_prep_process(
     };
     let diagnostics =
         splash_output::new_diagnostics_handle(format!("prep:{}", model.name), Instant::now());
-    let resolved_splash = super::resolved_splash_command(&mgr.cfg);
-    let record_dirs = super::splash_record_dirs(&mgr.cfg, resolved_splash.as_ref());
+    let resolved_splash = super::resolved_splash_command(mgr.cfg.clone()).await;
+    let record_dirs = super::splash_record_dirs(mgr.cfg.clone(), resolved_splash.clone()).await;
 
     if check_first {
         if cancel_rx.try_recv().is_ok() || mgr.shutdown_phase().is_shutting_down() {
             mgr.finish_prep_job(model_key, None).await;
             return;
         }
-        let mut child = {
+        {
             let inner = mgr.inner.lock().await;
             if inner.lifecycle.is_shutting_down() || mgr.shutdown_phase().is_shutting_down() {
                 drop(inner);
                 mgr.finish_prep_job(model_key, None).await;
                 return;
             }
-            match spawn_prep_process(&mgr, model_key, prep_port, true, resolved_splash.as_ref()) {
-                Ok(child) => child,
-                Err(e) => {
-                    drop(inner);
-                    let msg = format!("Local availability check could not be started: {e}");
-                    mgr.logger.error(
-                        "model.local.check_failed",
-                        &format!("Local check for {} failed: {msg}", model.name),
-                        Logger::with_fields(vec![
-                            ("model", json!(model.name)),
-                            ("upstreamModel", json!(model.id)),
-                            ("error", json!(msg)),
-                        ]),
-                    );
-                    mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
-                        .await;
-                    return;
-                }
+        }
+        let mut child = match spawn_prep_process_async(
+            &mgr,
+            model_key,
+            prep_port,
+            true,
+            resolved_splash.clone(),
+        )
+        .await
+        {
+            Ok(child) => child,
+            Err(e) => {
+                let msg = format!("Local availability check could not be started: {e}");
+                mgr.logger.error(
+                    "model.local.check_failed",
+                    &format!("Local check for {} failed: {msg}", model.name),
+                    Logger::with_fields(vec![
+                        ("model", json!(model.name)),
+                        ("upstreamModel", json!(model.id)),
+                        ("error", json!(msg)),
+                    ]),
+                );
+                mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
+                    .await;
+                return;
             }
         };
+        {
+            let inner = mgr.inner.lock().await;
+            if inner.lifecycle.is_shutting_down() || mgr.shutdown_phase().is_shutting_down() {
+                drop(inner);
+                terminate_process_group(&mut child).await;
+                mgr.finish_prep_job(model_key, None).await;
+                return;
+            }
+        }
         let prep_pid = child.id();
         if let Some(pid) = prep_pid {
             mgr.prep_pid.store(pid as i32, Ordering::Release);
@@ -231,10 +266,14 @@ pub(super) async fn run_prep_process(
                 cancelled = true;
                 break;
             }
-            if let Some(pid) = prep_pid
-                && let Some(record) =
-                    splash_output::read_serve_record_in_dirs(&record_dirs, prep_port, pid)
-            {
+            let maybe_record = match prep_pid {
+                Some(pid) => {
+                    splash_output::read_serve_record_in_dirs_async(&record_dirs, prep_port, pid)
+                        .await
+                }
+                None => None,
+            };
+            if let Some(record) = maybe_record {
                 splash_output::record_structured_signal(&diagnostics);
                 if record.is_missing_model() {
                     structured_missing = true;
@@ -353,10 +392,14 @@ pub(super) async fn run_prep_process(
             mgr.finish_prep_job(model_key, local).await;
             return;
         }
-        let record_missing = prep_pid.is_some_and(|pid| {
-            splash_output::read_serve_record_in_dirs(&record_dirs, prep_port, pid)
-                .is_some_and(|record| record.is_missing_model())
-        });
+        let record_missing = match prep_pid {
+            Some(pid) => {
+                splash_output::read_serve_record_in_dirs_async(&record_dirs, prep_port, pid)
+                    .await
+                    .is_some_and(|record| record.is_missing_model())
+            }
+            None => false,
+        };
         let missing = structured_missing || record_missing || {
             let r = recent.lock().await;
             r.iter().any(|l| line_indicates_missing_model(l))
@@ -408,25 +451,36 @@ pub(super) async fn run_prep_process(
         mgr.finish_prep_job(model_key, local).await;
         return;
     }
-    let mut child = {
+    {
         let inner = mgr.inner.lock().await;
         if inner.lifecycle.is_shutting_down() || mgr.shutdown_phase().is_shutting_down() {
             drop(inner);
             mgr.finish_prep_job(model_key, None).await;
             return;
         }
-        match spawn_prep_process(&mgr, model_key, prep_port, false, resolved_splash.as_ref()) {
+    }
+    let mut child =
+        match spawn_prep_process_async(&mgr, model_key, prep_port, false, resolved_splash.clone())
+            .await
+        {
             Ok(child) => child,
             Err(e) => {
-                drop(inner);
                 let msg = format!("Download process could not be started: {e}");
                 mgr.logger.error("model.download.failed", &msg, Map::new());
                 mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
                     .await;
                 return;
             }
+        };
+    {
+        let inner = mgr.inner.lock().await;
+        if inner.lifecycle.is_shutting_down() || mgr.shutdown_phase().is_shutting_down() {
+            drop(inner);
+            terminate_process_group(&mut child).await;
+            mgr.finish_prep_job(model_key, None).await;
+            return;
         }
-    };
+    }
     let prep_pid = child.id();
     if let Some(pid) = prep_pid {
         mgr.prep_pid.store(pid as i32, Ordering::Release);
@@ -458,10 +512,13 @@ pub(super) async fn run_prep_process(
             cancelled = true;
             break;
         }
-        if let Some(pid) = prep_pid
-            && let Some(record) =
-                splash_output::read_serve_record_in_dirs(&record_dirs, prep_port, pid)
-        {
+        let maybe_record = match prep_pid {
+            Some(pid) => {
+                splash_output::read_serve_record_in_dirs_async(&record_dirs, prep_port, pid).await
+            }
+            None => None,
+        };
+        if let Some(record) = maybe_record {
             splash_output::record_structured_signal(&diagnostics);
             if record.is_missing_model() {
                 structured_missing = true;
@@ -683,10 +740,14 @@ pub(super) async fn run_prep_process(
         };
         mgr.finish_prep_job(model_key, local).await;
     } else {
-        let record_failure = prep_pid.and_then(|pid| {
-            splash_output::read_serve_record_in_dirs(&record_dirs, prep_port, pid)
-                .and_then(|record| record.failure_summary())
-        });
+        let record_failure = match prep_pid {
+            Some(pid) => {
+                splash_output::read_serve_record_in_dirs_async(&record_dirs, prep_port, pid)
+                    .await
+                    .and_then(|record| record.failure_summary())
+            }
+            None => None,
+        };
         let detail = if structured_missing {
             exit_message.unwrap_or_else(|| "Splash reported the model as missing locally".into())
         } else {

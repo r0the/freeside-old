@@ -1,9 +1,10 @@
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 #[derive(Clone)]
 pub struct Logger {
@@ -11,21 +12,39 @@ pub struct Logger {
 }
 
 struct LoggerInner {
-    file: Mutex<Option<PathBuf>>,
-    file_ok: Mutex<bool>,
+    tx: Mutex<Option<Sender<String>>>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for LoggerInner {
+    fn drop(&mut self) {
+        self.tx.lock().unwrap().take();
+        if let Some(handle) = self.writer.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Logger {
     pub fn new(path: Option<PathBuf>) -> Self {
-        if let Some(p) = &path
-            && let Some(dir) = p.parent()
-        {
-            let _ = fs::create_dir_all(dir);
-        }
+        let Some(path) = path else {
+            return Self {
+                inner: Arc::new(LoggerInner {
+                    tx: Mutex::new(None),
+                    writer: Mutex::new(None),
+                }),
+            };
+        };
+        let (tx, rx) = mpsc::channel::<String>();
+        let writer = std::thread::Builder::new()
+            .name("freeside-log-writer".into())
+            .spawn(move || log_writer_loop(path, rx))
+            .ok();
+        let tx = if writer.is_some() { Some(tx) } else { None };
         Self {
             inner: Arc::new(LoggerInner {
-                file: Mutex::new(path),
-                file_ok: Mutex::new(true),
+                tx: Mutex::new(tx),
+                writer: Mutex::new(writer),
             }),
         }
     }
@@ -41,8 +60,14 @@ impl Logger {
             obj.entry(k).or_insert(v);
         }
         let line = Value::Object(obj).to_string();
-        eprintln!("{line}");
-        self.write_line(&line);
+        match self.inner.tx.lock().unwrap().as_ref() {
+            Some(tx) => {
+                if let Err(err) = tx.send(line) {
+                    eprintln!("{}", err.0);
+                }
+            }
+            None => eprintln!("{line}"),
+        }
     }
 
     pub fn info(&self, event: &str, msg: &str) {
@@ -64,19 +89,20 @@ impl Logger {
         }
         m
     }
+}
 
-    fn write_line(&self, line: &str) {
-        let path = { self.inner.file.lock().unwrap().clone() };
-        let Some(path) = path else { return };
-        let mut ok = self.inner.file_ok.lock().unwrap();
-        if !*ok {
-            return;
+fn log_writer_loop(path: PathBuf, rx: mpsc::Receiver<String>) {
+    let mut file_ok = true;
+    for line in rx {
+        eprintln!("{line}");
+        if !file_ok {
+            continue;
         }
         if let Some(dir) = path.parent()
             && let Err(_e) = fs::create_dir_all(dir)
         {
-            *ok = false;
-            return;
+            file_ok = false;
+            continue;
         }
         // Simple rotation when larger than 20 MiB.
         if let Ok(meta) = fs::metadata(&path)
@@ -90,8 +116,11 @@ impl Logger {
                 let _ = writeln!(f, "{line}");
             }
             Err(_) => {
-                *ok = false;
-                let _ = json!({"level": "warn", "event": "log.file_failed"});
+                file_ok = false;
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"level": "warn", "event": "log.file_failed"})
+                );
             }
         }
     }

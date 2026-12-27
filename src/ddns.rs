@@ -529,26 +529,37 @@ impl DdnsService {
             Ok(status) => {
                 let success = (200..300).contains(&status);
                 if success {
-                    let mut inner = self.inner.write().unwrap();
-                    inner.last_reported_ip = Some(ip.clone());
-                    inner.signature = cfg.signature();
-                    inner.status.last_result = Some("updated".into());
-                    inner.status.last_update_at = Some(now_iso());
-                    inner.status.last_http_status = Some(status);
-                    inner.status.last_error = None;
-                    let state = DdnsStateFile {
-                        last_ip: inner.last_reported_ip.clone(),
-                        signature: Some(inner.signature.clone()),
+                    let (state, state_file) = {
+                        let mut inner = self.inner.write().unwrap();
+                        inner.last_reported_ip = Some(ip.clone());
+                        inner.signature = cfg.signature();
+                        inner.status.last_result = Some("updated".into());
+                        inner.status.last_update_at = Some(now_iso());
+                        inner.status.last_http_status = Some(status);
+                        inner.status.last_error = None;
+                        let state = DdnsStateFile {
+                            last_ip: inner.last_reported_ip.clone(),
+                            signature: Some(inner.signature.clone()),
+                        };
+                        (state, inner.config.state_file.clone())
                     };
-                    let state_file = inner.config.state_file.clone();
-                    if let Err(err) = write_json_atomic(&state_file, &state) {
-                        self.logger.warn(
+                    match tokio::task::spawn_blocking(move || {
+                        write_json_atomic(&state_file, &state)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => self.logger.warn(
                             "ddns.state_failed",
                             &format!("Could not persist DDNS state: {err}"),
                             Map::new(),
-                        );
+                        ),
+                        Err(err) => self.logger.warn(
+                            "ddns.state_failed",
+                            &format!("Could not persist DDNS state task: {err}"),
+                            Map::new(),
+                        ),
                     }
-                    drop(inner);
                     self.logger.event(
                         "info",
                         "ddns.updated",
@@ -614,12 +625,14 @@ impl DdnsService {
         let ip_check_url = payload_string(obj, "ipCheckUrl", &current.ip_check_url)?;
         let interval_seconds = payload_number(obj, "intervalSeconds", current.interval_seconds)?;
 
-        let raw = fs::read_to_string(&self.config_path).map_err(|err| {
-            anyhow!(
-                "Configuration not readable ({}): {err}",
-                self.config_path.display()
-            )
-        })?;
+        let raw = tokio::fs::read_to_string(&self.config_path)
+            .await
+            .map_err(|err| {
+                anyhow!(
+                    "Configuration not readable ({}): {err}",
+                    self.config_path.display()
+                )
+            })?;
         let mut root: Value = serde_json::from_str(&raw).map_err(|_| {
             anyhow!(
                 "Configuration is not valid JSON ({})",
@@ -665,44 +678,60 @@ impl DdnsService {
         let new_config = DdnsConfig::from_file(&ddns_file, state_file.clone())?;
 
         root_obj.insert("ddns".into(), Value::Object(ddns_obj));
-        write_json_atomic(&self.config_path, &root)
+        let config_path = self.config_path.clone();
+        tokio::task::spawn_blocking(move || write_json_atomic(&config_path, &root))
+            .await
+            .map_err(|err| anyhow!("Configuration save task failed: {err}"))?
             .map_err(|err| anyhow!("Could not save configuration: {err}"))?;
-        self.apply_config(new_config);
+        self.apply_config(new_config).await;
         Ok(())
     }
 
-    fn apply_config(&self, new_config: DdnsConfig) {
+    async fn apply_config(&self, new_config: DdnsConfig) {
         let new_signature = new_config.signature();
-        let mut inner = self.inner.write().unwrap();
-        let signature_changed = inner.signature != new_signature;
-        if signature_changed {
-            inner.last_reported_ip = None;
-            let state = DdnsStateFile {
-                last_ip: None,
-                signature: Some(new_signature.clone()),
+        let state_file = new_config.state_file.clone();
+        let state_to_write = {
+            let mut inner = self.inner.write().unwrap();
+            let signature_changed = inner.signature != new_signature;
+            let state = if signature_changed {
+                inner.last_reported_ip = None;
+                Some(DdnsStateFile {
+                    last_ip: None,
+                    signature: Some(new_signature.clone()),
+                })
+            } else {
+                None
             };
-            let state_file = new_config.state_file.clone();
-            if let Err(err) = write_json_atomic(&state_file, &state) {
-                self.logger.warn(
+            inner.config = new_config;
+            inner.signature = new_signature;
+            inner.status.last_error = None;
+            inner.status.last_http_status = None;
+            inner.status.last_result = Some(
+                if inner.config.enabled {
+                    "idle"
+                } else {
+                    "disabled"
+                }
+                .into(),
+            );
+            state
+        };
+        if let Some(state) = state_to_write {
+            match tokio::task::spawn_blocking(move || write_json_atomic(&state_file, &state)).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => self.logger.warn(
                     "ddns.state_failed",
                     &format!("Could not persist DDNS state: {err}"),
                     Map::new(),
-                );
+                ),
+                Err(err) => self.logger.warn(
+                    "ddns.state_failed",
+                    &format!("Could not persist DDNS state task: {err}"),
+                    Map::new(),
+                ),
             }
         }
-        inner.config = new_config;
-        inner.signature = new_signature;
-        inner.status.last_error = None;
-        inner.status.last_http_status = None;
-        inner.status.last_result = Some(
-            if inner.config.enabled {
-                "idle"
-            } else {
-                "disabled"
-            }
-            .into(),
-        );
-        drop(inner);
         self.wake.notify_one();
     }
 

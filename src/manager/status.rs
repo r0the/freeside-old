@@ -528,6 +528,10 @@ impl Manager {
                 .current_model()
                 .map(|k| self.cfg.models[k].name.clone())
         };
+        let host = tokio::task::spawn_blocking(sample_host_memory)
+            .await
+            .ok()
+            .flatten();
         let sample = json!({
             "ts": now_iso(),
             "model": model,
@@ -540,7 +544,7 @@ impl Manager {
             "recommendedMaxBytes": u.pointer("/memory_plan/device/recommended_max_working_set_bytes").and_then(|v| v.as_f64()),
             "memoryPressure": u.get("memory_pressure").and_then(|v| v.as_str()),
             "splashFootprintBytes": u.pointer("/memory_governor/host_telemetry/phys_footprint_bytes").and_then(|v| v.as_f64()),
-            "host": sample_host_memory(),
+            "host": host,
         });
         let mut inner = self.inner.lock().await;
         inner.memory_samples.push_back(sample);

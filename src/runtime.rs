@@ -521,11 +521,7 @@ pub struct SplashReport {
 /// `configured` is the operator's `splash.command`, `base` the payload
 /// directory. A missing Splash is reported, not an error: the server
 /// reports it through `doctor` and the status page.
-pub fn report(
-    base: &Path,
-    configured: Option<&str>,
-    search_paths: &[PathBuf],
-) -> DependencyReport {
+pub fn report(base: &Path, configured: Option<&str>, search_paths: &[PathBuf]) -> DependencyReport {
     let payload = locate(base, configured, search_paths);
     let splash = match payload {
         Some(payload) => {

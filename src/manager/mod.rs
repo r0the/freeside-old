@@ -56,16 +56,19 @@ impl Manager {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("http client");
-        let stats = Arc::new(StatsEngine::load(
-            Some(cfg.splash.stats_file.clone()),
-            logger.clone(),
-        ));
+        let stats_file = cfg.splash.stats_file.clone();
+        let stats_logger = logger.clone();
+        let stats = Arc::new(
+            tokio::task::spawn_blocking(move || StatsEngine::load(Some(stats_file), stats_logger))
+                .await
+                .expect("stats load task"),
+        );
         // Hintergrund-Writer für stats.jsonl + periodische Retention-Wartung;
         // der Request-Pfad macht keine Dateisystem-I/O mehr unter dem Lock.
         start_persistence(&stats);
         let state = RouterState::new(cfg.models.len());
         let (shutdown, shutdown_keepalive) = watch::channel(ShutdownPhase::Running);
-        crate::body::cleanup_stale_spools();
+        let _ = tokio::task::spawn_blocking(crate::body::cleanup_stale_spools).await;
         let mgr = Arc::new(Self {
             cfg,
             logger,
@@ -227,7 +230,7 @@ impl Manager {
             };
         self.stop_current().await;
         drop(lock_guard);
-        let _ = fs::remove_file(&self.cfg.splash.state_file);
+        let _ = tokio::fs::remove_file(&self.cfg.splash.state_file).await;
         self.logger.info("proxy.stop", "Freeside gestoppt");
     }
 
@@ -255,12 +258,19 @@ impl Manager {
 
 /// Resolves the configured Splash command, preferring an installed
 /// bundled payload.
-pub(super) fn resolved_splash_command(cfg: &Config) -> Option<crate::runtime::SplashCommand> {
-    crate::runtime::resolve_splash_command(
-        &cfg.dependencies.splash_dir,
-        &cfg.splash.command,
-        &crate::runtime::search_paths(),
-    )
+pub(super) async fn resolved_splash_command(
+    cfg: Arc<Config>,
+) -> Option<crate::runtime::SplashCommand> {
+    tokio::task::spawn_blocking(move || {
+        crate::runtime::resolve_splash_command(
+            &cfg.dependencies.splash_dir,
+            &cfg.splash.command,
+            &crate::runtime::search_paths(),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Builds the command that spawns Splash for `args`, applying the
@@ -288,14 +298,18 @@ pub(super) fn splash_process_command(
 }
 
 /// Directories where Splash stores its `serve-<port>.json` records.
-pub(super) fn splash_record_dirs(
-    cfg: &Config,
-    resolved: Option<&crate::runtime::SplashCommand>,
+pub(super) async fn splash_record_dirs(
+    cfg: Arc<Config>,
+    resolved: Option<crate::runtime::SplashCommand>,
 ) -> Vec<std::path::PathBuf> {
-    let command = resolved
-        .map(|command| command.program.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cfg.splash.command.clone());
-    crate::splash_output::serve_record_runtime_dirs(&command)
+    tokio::task::spawn_blocking(move || {
+        let command = resolved
+            .map(|command| command.program.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cfg.splash.command.clone());
+        crate::splash_output::serve_record_runtime_dirs(&command)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn kill_process_group(pid: i32) {

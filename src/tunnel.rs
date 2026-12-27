@@ -678,12 +678,28 @@ impl WireguardService {
     }
 
     pub async fn create_peer(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         note: Option<&str>,
         preshared_key: Option<bool>,
     ) -> Result<PeerEnrollment, PeerError> {
         let _guard = self.write_lock.lock().await;
+        let service = self.clone();
+        let name = name.to_string();
+        let note = note.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            service.create_peer_blocking(&name, note.as_deref(), preshared_key)
+        })
+        .await
+        .map_err(|err| PeerError::Internal(format!("peer creation task failed: {err}")))?
+    }
+
+    fn create_peer_blocking(
+        &self,
+        name: &str,
+        note: Option<&str>,
+        preshared_key: Option<bool>,
+    ) -> Result<PeerEnrollment, PeerError> {
         let name = name.trim();
         if !is_valid_peer_name(name) {
             return Err(PeerError::Invalid(
@@ -757,8 +773,16 @@ impl WireguardService {
         })
     }
 
-    pub async fn rotate_peer(&self, name: &str) -> Result<PeerEnrollment, PeerError> {
+    pub async fn rotate_peer(self: &Arc<Self>, name: &str) -> Result<PeerEnrollment, PeerError> {
         let _guard = self.write_lock.lock().await;
+        let service = self.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || service.rotate_peer_blocking(&name))
+            .await
+            .map_err(|err| PeerError::Internal(format!("peer rotation task failed: {err}")))?
+    }
+
+    fn rotate_peer_blocking(&self, name: &str) -> Result<PeerEnrollment, PeerError> {
         let name = name.trim();
         let mut inner = self.inner.write().unwrap();
         let index = inner
@@ -811,8 +835,16 @@ impl WireguardService {
         })
     }
 
-    pub async fn remove_peer(&self, name: &str) -> Result<(), PeerError> {
+    pub async fn remove_peer(self: &Arc<Self>, name: &str) -> Result<(), PeerError> {
         let _guard = self.write_lock.lock().await;
+        let service = self.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || service.remove_peer_blocking(&name))
+            .await
+            .map_err(|err| PeerError::Internal(format!("peer removal task failed: {err}")))?
+    }
+
+    fn remove_peer_blocking(&self, name: &str) -> Result<(), PeerError> {
         let name = name.trim();
         let mut inner = self.inner.write().unwrap();
         let index = inner
@@ -844,11 +876,10 @@ impl WireguardService {
         Ok(())
     }
 
-    async fn profile_with_private(
+    fn profile_with_private_blocking(
         &self,
         name: &str,
     ) -> Result<(TunnelProfile, PeerPublic), PeerError> {
-        let _guard = self.write_lock.lock().await;
         let mut inner = self.inner.write().unwrap();
         let peer = inner
             .config
@@ -869,21 +900,43 @@ impl WireguardService {
         Ok((profile, public))
     }
 
-    pub async fn peer_conf(&self, name: &str) -> Result<String, PeerError> {
-        let (profile, _) = self.profile_with_private(name).await?;
-        Ok(profile.to_wireguard_conf())
+    pub async fn peer_conf(self: &Arc<Self>, name: &str) -> Result<String, PeerError> {
+        let _guard = self.write_lock.lock().await;
+        let service = self.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            service
+                .profile_with_private_blocking(&name)
+                .map(|(profile, _)| profile.to_wireguard_conf())
+        })
+        .await
+        .map_err(|err| PeerError::Internal(format!("peer configuration task failed: {err}")))?
     }
 
-    pub async fn peer_qr_png(&self, name: &str) -> Result<Vec<u8>, PeerError> {
-        let profile = self.profile_with_private(name).await?.0;
-        profile
-            .to_qr_png()
-            .map_err(|err| PeerError::Internal(err.to_string()))
+    pub async fn peer_qr_png(self: &Arc<Self>, name: &str) -> Result<Vec<u8>, PeerError> {
+        let _guard = self.write_lock.lock().await;
+        let service = self.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let (profile, _) = service.profile_with_private_blocking(&name)?;
+            profile
+                .to_qr_png()
+                .map_err(|err| PeerError::Internal(err.to_string()))
+        })
+        .await
+        .map_err(|err| PeerError::Internal(format!("peer QR task failed: {err}")))?
     }
 
     /// Server `wg setconf` configuration including all configured peers.
-    pub async fn server_config(&self) -> Result<String, PeerError> {
+    pub async fn server_config(self: &Arc<Self>) -> Result<String, PeerError> {
         let _guard = self.write_lock.lock().await;
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || service.server_config_blocking())
+            .await
+            .map_err(|err| PeerError::Internal(format!("server config task failed: {err}")))?
+    }
+
+    fn server_config_blocking(&self) -> Result<String, PeerError> {
         let mut inner = self.inner.write().unwrap();
         self.ensure_server_key(&mut inner)?;
         let private_key = inner
@@ -920,7 +973,19 @@ impl WireguardService {
     /// helper. When remote access is disabled the helper is asked to stop
     /// the tunnel. A missing helper is reported to the caller and stored for
     /// the Remote-Zugang status, but never changes peer/state behaviour.
-    pub async fn sync_helper(&self) -> Result<(), String> {
+    pub async fn sync_helper(self: &Arc<Self>) -> Result<(), String> {
+        let _guard = self.write_lock.lock().await;
+        let service = self.clone();
+        let result = tokio::task::spawn_blocking(move || service.sync_helper_blocking())
+            .await
+            .map_err(|err| format!("WireGuard helper sync task failed: {err}"))?;
+        if let Err(ref err) = result {
+            self.set_helper_error(Some(err.clone()));
+        }
+        result
+    }
+
+    fn sync_helper_blocking(&self) -> Result<(), String> {
         let (enabled, interface, address) = {
             let inner = self.inner.read().unwrap();
             (
@@ -937,25 +1002,22 @@ impl WireguardService {
             self.set_helper_error(None);
             return result;
         }
-        let result = async {
-            let conf = self
-                .server_config()
-                .await
-                .map_err(|err| format!("could not generate WireGuard server config: {err}"))?;
-            let listen_port = self.inner.read().unwrap().config.listen_port;
-            let active_interface = {
-                let guard = self.helper_interface.lock().unwrap();
-                guard
-                    .clone()
-                    .unwrap_or_else(|| crate::wireguard_helper::choose_free_interface(&interface))
-            };
+        let conf = self
+            .server_config_blocking()
+            .map_err(|err| format!("could not generate WireGuard server config: {err}"))?;
+        let listen_port = self.inner.read().unwrap().config.listen_port;
+        let active_interface = {
+            let guard = self.helper_interface.lock().unwrap();
+            guard
+                .clone()
+                .unwrap_or_else(|| crate::wireguard_helper::choose_free_interface(&interface))
+        };
+        let result =
             crate::wireguard_helper::apply_tunnel(&active_interface, &address, listen_port, &conf)
                 .map(|_| {
                     *self.helper_interface.lock().unwrap() = Some(active_interface);
                 })
-                .map_err(|err| format!("{err}"))
-        }
-        .await;
+                .map_err(|err| format!("{err}"));
         match &result {
             Ok(()) => self.set_helper_error(None),
             Err(err) => self.set_helper_error(Some(err.clone())),

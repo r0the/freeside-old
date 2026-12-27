@@ -461,7 +461,10 @@ pub async fn read_request_body(
         } else if inline.len() + chunk.len() <= INLINE_BODY_LIMIT {
             inline.extend_from_slice(&chunk);
         } else {
-            let (mut file, path) = create_spool().map_err(spool_io_error)?;
+            let (mut file, path) = tokio::task::spawn_blocking(create_spool)
+                .await
+                .map_err(|err| spool_io_error(std::io::Error::other(err)))?
+                .map_err(spool_io_error)?;
             if !inline.is_empty() {
                 file.write_all(&inline).await.map_err(spool_io_error)?;
                 inline.clear();

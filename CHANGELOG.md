@@ -27,6 +27,11 @@ The versioning and release rules are described in
 
 ### Changed
 
+- Blocking filesystem operations, process probes (`ps`, `vm_stat`) and
+  process spawns were moved off the async request, scheduler and preparation
+  paths into `spawn_blocking` tasks or background writers (including log
+  file writes). Router state locks are no longer held across blocking state
+  writes.
 - The legacy ignored config keys `dependencies.useBundled` and
   `wireguardAdmin.wgCommand` were removed; both are now rejected as unknown
   fields by strict config validation. The `wgCommand` field was also removed

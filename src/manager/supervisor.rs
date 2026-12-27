@@ -26,62 +26,92 @@ pub(super) enum StartFailure {
 
 impl Manager {
     pub(super) async fn cleanup_stale(&self) {
-        let sf = &self.cfg.splash.state_file;
-        let Ok(raw) = fs::read_to_string(sf) else {
-            return;
-        };
-        let Ok(info) = serde_json::from_str::<Value>(&raw) else {
-            let _ = fs::remove_file(sf);
-            return;
-        };
-        let pid = info.get("pid").and_then(|v| v.as_i64()).unwrap_or(-1);
-        if pid <= 1 || !is_alive(pid as i32) {
-            let _ = fs::remove_file(sf);
-            return;
+        enum StaleCheck {
+            Nothing,
+            NotOurs {
+                pid: i64,
+            },
+            Orphan {
+                pid: i32,
+                port: u16,
+                pgid: Option<i32>,
+            },
         }
-        let cmd = process_command_line(pid as i32).unwrap_or_default();
-        let port = self.cfg.splash.port.to_string();
-        let looks_ours = cmd.to_lowercase().contains("splash")
-            && cmd.split_whitespace().any(|w| w == "serve")
-            && (cmd.contains(&format!("--port {port}")) || cmd.contains(&format!("--port={port}")));
-        if !looks_ours {
-            self.logger.warn(
-                "cleanup.orphan_skipped",
-                &format!("State file references PID {pid}, but it is not our Splash instance; leaving it untouched"),
-                Map::new(),
-            );
-            let _ = fs::remove_file(sf);
-            return;
-        }
-        self.logger.warn(
-            "cleanup.orphan",
-            &format!("found orphaned Splash instance (PID {pid}, port {port}); terminating it"),
-            Logger::with_fields(vec![
-                ("pid", json!(pid)),
-                ("port", json!(self.cfg.splash.port)),
-            ]),
-        );
-        let pgid = process_group_id(pid as i32);
-        let signal = |sig: i32| unsafe {
-            if pgid == Some(pid as i32) {
-                libc::kill(-(pid as i32), sig);
-            } else {
-                libc::kill(pid as i32, sig);
+        let sf = self.cfg.splash.state_file.clone();
+        let port_number = self.cfg.splash.port;
+        let check_path = sf.clone();
+        let outcome = tokio::task::spawn_blocking(move || -> StaleCheck {
+            let Ok(raw) = fs::read_to_string(&check_path) else {
+                return StaleCheck::Nothing;
+            };
+            let Ok(info) = serde_json::from_str::<Value>(&raw) else {
+                let _ = fs::remove_file(&check_path);
+                return StaleCheck::Nothing;
+            };
+            let pid = info.get("pid").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if pid <= 1 || !is_alive(pid as i32) {
+                let _ = fs::remove_file(&check_path);
+                return StaleCheck::Nothing;
             }
-        };
-        signal(libc::SIGTERM);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && is_alive(pid as i32) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        if is_alive(pid as i32) {
-            signal(libc::SIGKILL);
-            let deadline2 = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline2 && is_alive(pid as i32) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            let cmd = process_command_line(pid as i32).unwrap_or_default();
+            let port = port_number.to_string();
+            let looks_ours = cmd.to_lowercase().contains("splash")
+                && cmd.split_whitespace().any(|w| w == "serve")
+                && (cmd.contains(&format!("--port {port}"))
+                    || cmd.contains(&format!("--port={port}")));
+            if !looks_ours {
+                let _ = fs::remove_file(&check_path);
+                return StaleCheck::NotOurs { pid };
+            }
+            let pgid = process_group_id(pid as i32);
+            StaleCheck::Orphan {
+                pid: pid as i32,
+                port: port_number,
+                pgid,
+            }
+        })
+        .await
+        .unwrap_or(StaleCheck::Nothing);
+        match outcome {
+            StaleCheck::Nothing => return,
+            StaleCheck::NotOurs { pid } => {
+                self.logger.warn(
+                    "cleanup.orphan_skipped",
+                    &format!("State file references PID {pid}, but it is not our Splash instance; leaving it untouched"),
+                    Map::new(),
+                );
+                return;
+            }
+            StaleCheck::Orphan { pid, port, pgid } => {
+                self.logger.warn(
+                    "cleanup.orphan",
+                    &format!(
+                        "found orphaned Splash instance (PID {pid}, port {port}); terminating it"
+                    ),
+                    Logger::with_fields(vec![("pid", json!(pid)), ("port", json!(port))]),
+                );
+                let signal = |sig: i32| unsafe {
+                    if pgid == Some(pid) {
+                        libc::kill(-pid, sig);
+                    } else {
+                        libc::kill(pid, sig);
+                    }
+                };
+                signal(libc::SIGTERM);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline && is_alive(pid) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if is_alive(pid) {
+                    signal(libc::SIGKILL);
+                    let deadline2 = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline2 && is_alive(pid) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                let _ = tokio::fs::remove_file(&sf).await;
             }
         }
-        let _ = fs::remove_file(sf);
     }
 
     pub(super) async fn stop_current(&self) {
@@ -117,7 +147,7 @@ impl Manager {
             let mut inner = self.inner.lock().await;
             inner.mark_stopped();
         }
-        let _ = fs::remove_file(&self.cfg.splash.state_file);
+        let _ = tokio::fs::remove_file(&self.cfg.splash.state_file).await;
         self.logger.info("model.stop", "Splash instance stopped");
     }
 
@@ -153,7 +183,7 @@ impl Manager {
         // A bundled Splash payload is started through its own interpreter
         // and needs its environment; a system installation is spawned
         // directly.
-        let splash_command = super::resolved_splash_command(&self.cfg);
+        let splash_command = super::resolved_splash_command(self.cfg.clone()).await;
         let mut cmd = super::splash_process_command(&self.cfg, splash_command.as_ref(), &args);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
@@ -169,46 +199,49 @@ impl Manager {
             });
         }
 
-        let mut stdout_pipe;
-        let mut stderr_pipe;
-        let (instance_id, started, started_at, pid) = {
-            // Lock order child -> inner matches stop_current and the child
-            // monitor. Holding both across the spawn guarantees no new Splash
-            // child is spawned once shutdown has set the lifecycle, and the
-            // child cannot be missed by shutdown cleanup.
-            let mut child_guard = self.child.lock().await;
+        let (instance_id, started, started_at) = {
             let mut inner = self.inner.lock().await;
             if inner.lifecycle.is_shutting_down() || self.shutdown_phase().is_shutting_down() {
                 return Err(StartFailure::Shutdown);
             }
-            let (instance_id, started, started_at) =
-                inner.begin_serving(model_key, &model.name, &model.id);
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(e) => {
-                    let msg = format!("Splash could not be started: {e}");
-                    let elapsed = started.elapsed().as_millis() as u64;
-                    let missing =
-                        inner.mark_start_failed(model_key, &msg, elapsed, &started_at, false);
-                    drop(inner);
-                    drop(child_guard);
-                    self.log_start_failure(model_key, &msg, elapsed, missing);
-                    return Err(StartFailure::Message(msg));
-                }
-            };
-            let pid = child.id();
-            stdout_pipe = child.stdout.take();
-            stderr_pipe = child.stderr.take();
-            inner.set_starting_pid(pid);
-            if let Some(pid) = pid {
-                self.serving_pid.store(pid as i32, Ordering::Release);
-            }
-            *child_guard = Some(child);
-            if let Some(pid) = pid {
-                self.write_state_file(pid, &model.name, &model.id);
-            }
-            (instance_id, started, started_at, pid)
+            inner.begin_serving(model_key, &model.name, &model.id)
         };
+        let spawned = tokio::task::spawn_blocking(move || cmd.spawn())
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result);
+        let mut child_guard = self.child.lock().await;
+        let mut inner = self.inner.lock().await;
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                let msg = format!("Splash could not be started: {e}");
+                let elapsed = started.elapsed().as_millis() as u64;
+                let missing = inner.mark_start_failed(model_key, &msg, elapsed, &started_at, false);
+                drop(inner);
+                drop(child_guard);
+                self.log_start_failure(model_key, &msg, elapsed, missing);
+                return Err(StartFailure::Message(msg));
+            }
+        };
+        let pid = child.id();
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        inner.set_starting_pid(pid);
+        if let Some(pid) = pid {
+            self.serving_pid.store(pid as i32, Ordering::Release);
+        }
+        *child_guard = Some(child);
+        let shutting_down =
+            inner.lifecycle.is_shutting_down() || self.shutdown_phase().is_shutting_down();
+        drop(inner);
+        drop(child_guard);
+        if let Some(pid) = pid {
+            self.write_state_file(pid, &model.name, &model.id).await;
+        }
+        if shutting_down {
+            return Err(self.abort_start_for_shutdown().await);
+        }
         self.logger.event(
             "info",
             "model.start",
@@ -220,7 +253,7 @@ impl Manager {
         );
         let diagnostics =
             splash_output::new_diagnostics_handle(format!("start:{}", model.name), Instant::now());
-        let record_dirs = super::splash_record_dirs(&self.cfg, splash_command.as_ref());
+        let record_dirs = super::splash_record_dirs(self.cfg.clone(), splash_command.clone()).await;
         if let Some(stdout) = stdout_pipe.take() {
             self.spawn_log_reader(stdout, false, diagnostics.clone());
         }
@@ -235,9 +268,17 @@ impl Manager {
             if self.shutdown_phase().is_shutting_down() {
                 return Err(self.abort_start_for_shutdown().await);
             }
-            let serve_record = pid.and_then(|pid| {
-                splash_output::read_serve_record_in_dirs(&record_dirs, self.cfg.splash.port, pid)
-            });
+            let serve_record = match pid {
+                Some(pid) => {
+                    splash_output::read_serve_record_in_dirs_async(
+                        &record_dirs,
+                        self.cfg.splash.port,
+                        pid,
+                    )
+                    .await
+                }
+                None => None,
+            };
             if let Some(record) = &serve_record {
                 splash_output::record_structured_signal(&diagnostics);
                 if record.is_missing_model() {
@@ -260,13 +301,17 @@ impl Manager {
                             drop(guard);
                             // The server may write its final failure record just
                             // before exiting; re-read it now that the child is gone.
-                            let exit_record = pid.and_then(|pid| {
-                                splash_output::read_serve_record_in_dirs(
-                                    &record_dirs,
-                                    self.cfg.splash.port,
-                                    pid,
-                                )
-                            });
+                            let exit_record = match pid {
+                                Some(pid) => {
+                                    splash_output::read_serve_record_in_dirs_async(
+                                        &record_dirs,
+                                        self.cfg.splash.port,
+                                        pid,
+                                    )
+                                    .await
+                                }
+                                None => None,
+                            };
                             if exit_record
                                 .as_ref()
                                 .is_some_and(|record| record.is_missing_model())
@@ -449,7 +494,8 @@ impl Manager {
                 inner.model_history.pop_front();
             }
         }
-        self.write_state_file_ready(pid, &model.name, &model.id);
+        self.write_state_file_ready(pid, &model.name, &model.id)
+            .await;
         self.logger.event(
             "info",
             "model.ready",
@@ -544,7 +590,7 @@ impl Manager {
                 self.cfg.models[current].id.clone(),
             )
         };
-        let _ = fs::remove_file(&self.cfg.splash.state_file);
+        let _ = tokio::fs::remove_file(&self.cfg.splash.state_file).await;
         self.logger.error(
             "model.crashed",
             &format!(
@@ -665,32 +711,30 @@ impl Manager {
         lines.join(" / ")
     }
 
-    fn write_state_file(&self, pid: u32, model_name: &str, model_id: &str) {
-        let _ = write_state(
-            &self.cfg.splash.state_file,
-            json!({
-                "pid": pid,
-                "port": self.cfg.splash.port,
-                "model": model_name,
-                "upstreamModel": model_id,
-                "phase": "starting",
-                "startedAt": now_iso(),
-            }),
-        );
+    async fn write_state_file(&self, pid: u32, model_name: &str, model_id: &str) {
+        let path = self.cfg.splash.state_file.clone();
+        let value = json!({
+            "pid": pid,
+            "port": self.cfg.splash.port,
+            "model": model_name,
+            "upstreamModel": model_id,
+            "phase": "starting",
+            "startedAt": now_iso(),
+        });
+        let _ = tokio::task::spawn_blocking(move || write_state(&path, value)).await;
     }
 
-    fn write_state_file_ready(&self, pid: u32, model_name: &str, model_id: &str) {
-        let _ = write_state(
-            &self.cfg.splash.state_file,
-            json!({
-                "pid": pid,
-                "port": self.cfg.splash.port,
-                "model": model_name,
-                "upstreamModel": model_id,
-                "phase": "ready",
-                "readyAt": now_iso(),
-            }),
-        );
+    async fn write_state_file_ready(&self, pid: u32, model_name: &str, model_id: &str) {
+        let path = self.cfg.splash.state_file.clone();
+        let value = json!({
+            "pid": pid,
+            "port": self.cfg.splash.port,
+            "model": model_name,
+            "upstreamModel": model_id,
+            "phase": "ready",
+            "readyAt": now_iso(),
+        });
+        let _ = tokio::task::spawn_blocking(move || write_state(&path, value)).await;
     }
 }
 

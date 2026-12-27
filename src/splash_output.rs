@@ -260,6 +260,18 @@ pub(crate) fn read_serve_record_in_dirs(
     None
 }
 
+pub(crate) async fn read_serve_record_in_dirs_async(
+    dirs: &[PathBuf],
+    port: u16,
+    expected_pid: u32,
+) -> Option<ServeRecord> {
+    let dirs = dirs.to_vec();
+    tokio::task::spawn_blocking(move || read_serve_record_in_dirs(&dirs, port, expected_pid))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Runtime directories where Splash 1.9+ stores `serve-<port>.json`.
 ///
 /// `FREESIDE_SPLASH_RUNTIME_DIR` overrides discovery (used by tests and

@@ -296,9 +296,22 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     );
 
     let manager = Manager::new(cfg.clone(), logger.clone()).await;
-    let ddns = ddns::DdnsService::new(cfg.ddns.clone(), cfg.config_path.clone(), logger.clone());
+    let ddns_cfg = cfg.ddns.clone();
+    let ddns_path = cfg.config_path.clone();
+    let ddns_logger = logger.clone();
+    let ddns = tokio::task::spawn_blocking(move || {
+        ddns::DdnsService::new(ddns_cfg, ddns_path, ddns_logger)
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("DDNS initialization task failed: {err}"))?;
     ddns.spawn(manager.subscribe_shutdown());
-    let wireguard_service = tunnel::WireguardService::from_config(&cfg, logger.clone());
+    let wg_cfg = cfg.clone();
+    let wg_logger = logger.clone();
+    let wireguard_service = tokio::task::spawn_blocking(move || {
+        tunnel::WireguardService::from_config(&wg_cfg, wg_logger)
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("WireGuard initialization task failed: {err}"))?;
     if let Err(err) = wireguard_service.sync_helper().await {
         logger.warn(
             "wireguard.helper_sync",
