@@ -21,8 +21,9 @@ final class LocalServerViewModel: ObservableObject {
     private var autoUpdateAttempted: String?
 
     var configURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/freeside/config.json")
+        FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Freeside/config.json")
     }
 
     init() {

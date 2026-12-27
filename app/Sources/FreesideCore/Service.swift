@@ -201,8 +201,8 @@ public actor LocalService {
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Freeside/freeside")
         self.configURL = configURL ?? FileManager.default
-            .homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/freeside/config.json")
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Freeside/config.json")
         self.payloadURL = payloadURL ?? BundledPayload.resolve(binary: binary)
     }
 

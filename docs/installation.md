@@ -8,7 +8,8 @@ are managed, and what to observe when running the server.
 ```
 ~/Library/Application Support/Freeside/
 ├── freeside                       # the Rust core (installed copy)
-├── runtime/
+├── config.json                    # configuration (0600)
+└── runtime/
 │   └── splash/
 │       └── <version>/             # versioned payload
 │           ├── python/            # Python environment for Splash
@@ -17,7 +18,6 @@ are managed, and what to observe when running the server.
 │           ├── install/           # launcher and helpers
 │           ├── release.json       # version information
 │           └── THIRD_PARTY_NOTICES
-└── config.json → ~/.config/freeside/config.json
 
 ~/Library/Application Support/Splash/   # Splash's own store (metadata)
 │   ├── models/                        # selections + resolved + metadata
@@ -27,7 +27,6 @@ are managed, and what to observe when running the server.
 
 ~/.cache/huggingface/hub/           # the model weights (size depends on installed models)
 
-~/.config/freeside/config.json      # configuration (0600)
 ~/.local/state/freeside/            # state.json, stats.jsonl, ddns.json, wireguard.json (0600)
 ~/Library/Logs/Freeside/            # JSON Lines logs
 ~/Library/LaunchAgents/dev.freeside.plist
@@ -55,8 +54,8 @@ logged-in user from its **Lokaler Server** panel:
 1. Copy the core to `~/Library/Application Support/Freeside/freeside`.
 2. Install or update the bundled Splash payload to
    `~/Library/Application Support/Freeside/runtime/splash/<version>/`.
-3. Write `~/.config/freeside/config.json` from the bundled template,
-   mode `0600`.
+3. Write `~/Library/Application Support/Freeside/config.json` from the
+   bundled template, mode `0600`.
 4. Generate the LaunchAgent plist and register it.
 5. Start the server.
 
@@ -143,7 +142,7 @@ enable auto-login for the operator account.
 
 ```sh
 cargo build --release
-./target/release/freeside --config ~/.config/freeside/config.json service install
+./target/release/freeside --config "$HOME/Library/Application Support/Freeside/config.json" service install
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.freeside.plist
 ```
 

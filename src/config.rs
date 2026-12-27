@@ -421,7 +421,7 @@ fn default_config_path() -> PathBuf {
     {
         return expand_home(&p);
     }
-    expand_home("~/.config/freeside/config.json")
+    expand_home("~/Library/Application Support/Freeside/config.json")
 }
 
 pub fn resolve_config_path(arg: Option<&Path>) -> PathBuf {
@@ -436,7 +436,7 @@ impl Config {
         let config_path = path.to_path_buf();
         let raw = std::fs::read_to_string(path).with_context(|| {
             format!(
-                "Configuration not readable ({}): please create it, e.g. cp config.example.json ~/.config/freeside/config.json",
+                "Configuration not readable ({}): please create it from config.example.json at \"$HOME/Library/Application Support/Freeside/config.json\"",
                 path.display()
             )
         })?;

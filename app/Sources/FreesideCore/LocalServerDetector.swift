@@ -19,6 +19,10 @@ public struct LocalServerProcess: Equatable, Sendable {
 }
 
 public enum LocalServerDetector {
+    private static let subcommands: Set<String> = [
+        "serve", "doctor", "ddns", "deps", "wireguard", "service",
+    ]
+
     public static func currentUserName() -> String {
         if let passwd = getpwuid(geteuid()), let name = passwd.pointee.pw_name {
             return String(cString: name)
@@ -71,9 +75,25 @@ public enum LocalServerDetector {
         guard tokens.contains("serve") else { return nil }
         var configPath: String?
         if let index = tokens.firstIndex(of: "--config"), index + 1 < tokens.count {
-            configPath = tokens[index + 1]
-        } else if let arg = tokens.first(where: { $0.hasPrefix("--config=") }) {
-            configPath = String(arg.dropFirst("--config=".count))
+            // `ps` joins arguments with spaces and does not quote them, so a
+            // config path containing spaces (the default lives under
+            // "Application Support") spans multiple tokens. `serve` ends it
+            // when the option precedes the subcommand.
+            let remaining = tokens[(index + 1)...]
+            let end = remaining.firstIndex(of: "serve")
+                ?? remaining.firstIndex(where: { Self.subcommands.contains($0) })
+                ?? remaining.endIndex
+            let pathTokens = remaining[..<end]
+            if !pathTokens.isEmpty {
+                configPath = pathTokens.joined(separator: " ")
+            }
+        } else if let argIndex = tokens.firstIndex(where: { $0.hasPrefix("--config=") }) {
+            let first = String(tokens[argIndex].dropFirst("--config=".count))
+            let remaining = tokens[(argIndex + 1)...]
+            let end = remaining.firstIndex(of: "serve")
+                ?? remaining.firstIndex(where: { Self.subcommands.contains($0) })
+                ?? remaining.endIndex
+            configPath = ([first] + remaining[..<end]).joined(separator: " ")
         }
         return LocalServerProcess(
             pid: candidate.pid,

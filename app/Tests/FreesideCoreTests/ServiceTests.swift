@@ -17,12 +17,12 @@ import Testing
     #expect(candidate.executablePath == "/Users/alice/Library/Application Support/Freeside/freeside")
 
     let server = LocalServerDetector.parseServerArguments(
-        "/Users/alice/Library/Application Support/Freeside/freeside --config /Users/alice/.config/freeside/config.json serve",
+        "/Users/alice/Library/Application Support/Freeside/freeside --config /Users/alice/Library/Application Support/Freeside/config.json serve",
         candidate: candidate
     )
     #expect(server?.pid == 72410)
     #expect(server?.user == "alice")
-    #expect(server?.configPath == "/Users/alice/.config/freeside/config.json")
+    #expect(server?.configPath == "/Users/alice/Library/Application Support/Freeside/config.json")
 }
 
 @Test func ignoresOwnAndNonServeFreesideProcesses() {
@@ -54,7 +54,7 @@ import Testing
 
 @Test func parsesServiceStatusLoaded() {
     let status = ServiceStatus.parse(
-        "Configuration: /Users/x/.config/freeside/config.json\n" +
+        "Configuration: /Users/x/Library/Application Support/Freeside/config.json\n" +
         "Plist:         /Users/x/Library/LaunchAgents/dev.freeside.plist\n" +
         "Plist exists:  yes\n" +
         "Loaded:        yes (pid 4242)\nStatus:        running\n")

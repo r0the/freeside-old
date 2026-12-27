@@ -1,6 +1,6 @@
 # Configuration
 
-Path: `~/.config/freeside/config.json` (or `--config PATH` /
+Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 `$FREESIDE_CONFIG`). Template: [config.example.json](../config.example.json).
 
 | Field | Default | Meaning |
