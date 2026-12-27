@@ -89,21 +89,41 @@ the product name, bundle id, or logo. We say "WireGuard-compatible tunnel".
 
 ### D4 — The server's own tunnel needs no Apple entitlement
 
-The server host runs `wireguard-go` (MIT) as its own process; the core only
-reads status and supplies peer configuration. Interface address and routes
-are set up once with `sudo`. A narrowly scoped `sudoers` entry may let the
-LaunchAgent do it, but this is explicitly not a dependency of the core.
+The server host runs the bundled `wireguard-go` (MIT) as a separate process
+under the privileged LaunchDaemon helper (`src/wireguard_helper.rs`). The
+core generates peer configuration and reads status read-only via the bundled
+`wg` (`src/wireguard_admin.rs`). The helper installs copies of the bundled
+tools under `/Library/PrivilegedHelperTools/freeside-tools/`, starts
+`wireguard-go` as root and configures the interface address, routes and
+server configuration. It accepts only a UID-checked local socket with a
+narrow command set, not arbitrary commands or paths. A manual `sudo` setup
+remains possible for development; a `sudoers` entry is not a core dependency.
 
-### D5 — Runtime dependencies are managed by the core, never by Homebrew
+### D5 — Runtime dependencies are bundled and managed without Homebrew
 
-`src/runtime.rs` manages heavy dependencies (Splash, `wg` helper) with:
+`src/runtime.rs` manages the **Splash payload** and the Splash model
+inventory:
 
 - a versioned, self-contained **bundled payload** for Splash, installed to
   `~/Library/Application Support/Freeside/runtime/splash/<version>/`,
 - a **minimum-version check** between bundled Splash version and the
   `splash_output` adapter (the adapter accepts Splash 1.9 and newer),
-- `freeside deps list|doctor|install|update` and `freeside models list|remove`,
+- CLI `freeside deps list|doctor|splash-dir|install [ARCHIVE]|update
+  [ARCHIVE]|remove VERSION` and `freeside deps models [remove ID]`,
 - `/v1/proxy/deps` endpoints and a "Dependencies" tab in the app.
+
+The WireGuard tools are a separate, fixed bundle rather than part of the
+Splash runtime manager:
+
+- `wg` (wireguard-tools, GPL-2.0) and `wireguard-go` (MIT) ship in
+  `Resources/tools` in the app bundle and in a sibling `tools/` directory in
+  CLI releases, with versions and licenses in `VERSIONS`.
+- `src/wireguard_admin.rs` resolves only these bundled tools (no `PATH`,
+  system-package or legacy `wireguardAdmin.wgCommand` fallback) for read-only
+  `wg show all dump` status and for the `wg`/`wireguard-go` checks in
+  `freeside doctor`.
+- `src/wireguard_helper.rs` installs copies of the bundled tools for the
+  privileged helper and starts the server tunnel with them.
 
 Homebrew is **never** invoked by the core and is not a fallback. Runtime
 tools (Splash, `wireguard-go`, `wg`) are bundled with the release. Rationale:
@@ -112,6 +132,11 @@ background service would produce unattended sudo prompts and is untestable.
 Splash is checked against the output adapter's minimum supported version
 (1.9), so a bundled payload keeps that pair controlled. (0.5.0 removed the
 earlier system-path fallback.)
+
+`doctor` does **not** detect or report Homebrew installations, and there is
+no versioned `wg`/`wireguard-go` payload manager analogous to Splash. Any
+such diagnostics or management would be a follow-up; it would not introduce a
+runtime fallback to Homebrew.
 
 ### D6 — The tunnel profile format is the contract between server and clients
 
@@ -153,14 +178,24 @@ apps), and to a QR payload.
 - SSH tunnelling is a power-user fallback only, not a product feature.
 - HTTPS/TLS complements but does not replace WireGuard.
 
-## Follow-ups
+## Implementation status and follow-ups
+
+Implemented:
 
 1. `src/tunnel.rs` — profile format, key generation, `.conf`/QR export.
 2. `src/wireguard_admin.rs` — read-only status, `doctor` integration.
 3. `wireguard.peers[]` config section + `/v1/proxy/wireguard/*` endpoints.
 4. `docs/tunnel-profile.md` — the profile format, versioned.
-5. `src/runtime.rs` — runtime dependency manager.
-6. `deny_unknown_fields` on the config — a misspelled key must not be
-   silently ignored.
+5. `src/runtime.rs` — bundled Splash payload manager and model inventory.
+6. `deny_unknown_fields` on the config — a misspelled key is not silently
+   ignored.
 7. Single-instance lock.
-8. Windows client in a separate repository.
+8. Bundled WireGuard tools plus privileged helper.
+
+Still open / planned:
+
+1. Windows client in a separate repository.
+2. Optional read-only Homebrew diagnostics in `doctor` (never a runtime
+   fallback), if needed.
+3. Versioned management of the WireGuard tools analogous to the Splash
+   payload, if needed; today they are a fixed bundled set.
