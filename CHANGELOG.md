@@ -1,0 +1,206 @@
+# Changelog
+
+All notable changes to Freeside are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The versioning and release rules are described in
+[docs/versioning.md](docs/versioning.md).
+
+## [0.4.0] - 2026-12-27
+
+### Added
+
+- Tunnel core (ADR 0002): `freeside-tunnel` v1 profile format, X25519 key
+  generation with `x25519-dalek`, `.conf` and QR export
+  (`docs/tunnel-profile.md`). Peers are configured in `wireguard.peers[]`
+  with per-peer `/32` allowed IPs; private keys live only in
+  `~/.local/state/freeside/wireguard.json` (mode `0600`).
+- WireGuard peer management: `/v1/proxy/wireguard/peers`, `.../{name}/qr`
+  (PNG), `.../{name}/rotate` and `DELETE .../{name}` with
+  `X-Freeside-Action`; enrolment endpoints are local-listener only. CLI
+  `freeside wireguard status|peer|server-config`.
+- Read-only tunnel status: `GET /wireguard/status` parses `wg show all dump`
+  via `spawn_blocking` without exposing private/preshared keys and degrades
+  gracefully; `freeside doctor` probes `wg` and `wireguard-go` when
+  `wireguardAdmin.enabled`.
+- macOS app: **WireGuard** tab to create peers, show the profile QR code,
+  rotate and delete peers.
+- Server tunnel setup: generated `wg setconf` config plus documented
+  `wireguard-go` start and one-time `sudo` interface address/route step
+  (`docs/wireguard-server.md`).
+
+### Changed
+
+- macOS distribution: the app is packaged as `Freeside-<version>.pkg`
+  (`app/scripts/make-pkg.sh`) instead of a DMG. The package is installed via
+  the native macOS Installer wizard (German welcome and conclusion pages) to
+  `/Applications`; drag & drop is no longer needed.
+
+## [0.3.3] - 2026-12-27
+
+### Added
+
+- macOS app: automatically updates an installed local server when its version
+  differs from the app's bundled server version. The app shows the installed
+  server version, replaces the server binary and bundled Splash payload, and
+  restarts a running LaunchAgent. A manual "Aktualisieren" action remains
+  available if the automatic update fails.
+
+## [0.3.2] - 2026-12-27
+
+### Fixed
+
+- Local availability checks and model preparation (downloads) now start Splash
+  through the same bundled-payload resolution as the serving supervisor
+  (payload interpreter, launcher argument and `PYTHONPATH`). Previously they
+  spawned the bare `splash.command`, so they failed with
+  `No such file or directory` when no system `splash` was on `PATH` even
+  though the bundled payload was installed.
+
+## [0.3.1] - 2026-12-27
+
+### Added
+
+- Model deletion: `freeside deps models remove <id>` removes the model's store
+  selection first, then its `pin-owners` record and cache references, and only
+  the cache snapshots/blobs no other selection still pins. Models currently
+  held by a running Splash server are refused.
+- `freeside deps update [ARCHIVE]` installs a new Splash payload, verifies it
+  is complete and then removes the superseded payload versions. If the new
+  payload is incomplete, the existing versions are kept.
+- Bundled Splash payload: `deps install` and `deps update` fall back to a
+  shipped `splash-payload.tar.gz` (next to the binary, in the macOS app bundle
+  or via `FREESIDE_SPLASH_PAYLOAD`). The app bundle script and both release
+  paths include the pinned Splash payload (`splash-payload.version`, downloaded
+  and checksum-verified by `scripts/fetch-splash-payload.sh`), and the macOS
+  app installs/updates the payload before registering the LaunchAgent.
+- Single-instance lock: `serve` holds an advisory lock
+  (`freeside.lock` in the state directory) for its lifetime; a second core
+  started with the same configuration exits cleanly with the running PID in
+  the error message without touching the existing instance or Splash.
+
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- macOS app (SwiftUI, macOS 26): profiles for local and remote servers,
+  dashboard with the full status page (also for remote profiles), menu-bar
+  extra, **Abhängigkeiten** and **DynDNS** tabs per Anbieter, sidebar with
+  icons, add and delete actions, and an app icon generated from
+  `app-icon.svg` (liquid-glass «F» on red). Local server management covers
+  binary resolution, installation, config seeding, LaunchAgent service
+  control (install, start, stop, restart, uninstall) and `doctor`.
+- Service management CLI: `freeside service start|stop|restart|status|uninstall`
+  and machine-readable `freeside doctor --format json`.
+- Startup checks complete before the server reports ready; check errors are
+  reported instead of silently ignored, and the manual check/prepare action
+  was removed.
+- Prefill progress estimation for active streaming requests in the status
+  page and statistics.
+- Runtime dependency manager (`src/runtime.rs`): Splash is discovered as a
+  bundled payload, a configured path or a system installation (Homebrew is
+  only detected read-only), its `release.json` version is checked against
+  the output adapter, and a payload can be installed atomically from a
+  `.tar.gz` or removed; the data directory holding the model store is
+  kept. The supervisor starts a bundled payload through its own interpreter.
+  Local model inventory maps the Splash model store to the per-user
+  HuggingFace cache and reports each model's size and availability.
+  CLI `freeside deps list|doctor|splash-dir|models|install|remove`,
+  `GET /v1/proxy/deps`, a `dependencies` section in `/status`, a "Runtime"
+  panel on the status page, `doctor` checks `splash-version` and
+  `splash-payload`, and an "Abhängigkeiten" tab in the macOS app.
+- Strict configuration validation (`deny_unknown_fields` on all config
+  structs): an unknown or misspelled key is rejected with an error naming
+  the field instead of being silently ignored. New `dependencies.splashDir`
+  and `dependencies.useBundled` settings.
+- Installation and service-account architecture: [ADR 0003](docs/adr/0003-installation-and-service-account.md)
+  and [docs/installation.md](docs/installation.md). Splash is bundled as a
+  versioned, self-contained payload (the upstream layout with `python/`,
+  `engine/`, `server/`, `install/` and `release.json`) instead of a
+  Homebrew formula; the payload version is pinned against the output
+  adapter in `src/splash_output.rs`. The bundled payload is started with
+  only `PYTHONPATH`, so it uses Splash's standard model store
+  (`~/Library/Application Support/Splash/models`) and existing models
+  stay visible; the GGUF weights stay in the per-user HuggingFace cache.
+  The server runs as the logged-in user (LaunchAgent, `gui/<uid>`); a
+  dedicated system account with a LaunchDaemon is documented as the escape
+  hatch for headless or isolated operation.
+- Remote-access architecture: [ADR 0002](docs/adr/0002-remote-access-architecture.md).
+  The core generates all
+  WireGuard peer configuration and clients only apply it; the Apple Network
+  Extension is an optimisation, not a prerequisite. Covers the tunnel core
+  (`src/tunnel.rs`), the management/tunnel client split (macOS + iOS
+  management, macOS + iOS + Windows tunnel clients, the Windows client in a
+  separate repository), the runtime dependency manager (`src/runtime.rs`),
+  and the Apple signing requirements.
+- DynDNS client (`ddns` config section + `src/ddns.rs`): generic HTTPS update
+  URL with URL-encoded `{ip}`, `{domain}` and `{token}` placeholders, separate
+  IP check URL, change detection with atomically persisted last IP, token
+  override via `FREESIDE_DDNS_TOKEN`, safe logging (no token or substituted
+  URL), background task in `serve`, CLI `freeside ddns check|update [--force]`,
+  status in `GET /status` and `doctor`, and configuration/control endpoints
+  (`/v1/proxy/ddns`, `/ddns/check`, `/ddns/update`) with action-header
+  protection.
+- macOS app: new **DynDNS** tab per Anbieter for viewing status, checking the
+  IP, triggering updates, and editing the server-side DynDNS configuration.
+
+### Changed
+
+- Statistics redesign: request statistics are now aggregated
+  incrementally by a dedicated stats engine instead of rescanning all stored
+  records on every status poll; `/status` and `/v1/proxy/stats` snapshots no
+  longer scale with total request volume (memory is bounded by per-model
+  daily rollups plus the 90-day retention window). The 90-day retention is
+  enforced continuously — in-memory buckets are pruned and `stats.jsonl` is
+  compacted atomically — and JSONL persistence runs through a bounded
+  background writer, so request completion never waits on disk I/O under the
+  router lock. Public JSON shapes are unchanged, except that the
+  `succeeded`/`failed`/`aborted` outcome counters were removed from the
+  statistics JSON (`/status`, `/v1/proxy/stats`).
+- macOS app UI redesigned around Liquid Glass panels, a simplified
+  provider list and aligned installation/operation sections.
+
+### Fixed
+
+- Service installation works without an existing config (template is seeded),
+  reports actual LaunchAgent plist existence, and finds Splash without
+  Homebrew in `PATH` (fallback locations and `PATH` in the plist).
+- Service start reports success only once the process stays alive;
+  `doctor` recognises its own running server on occupied ports.
+- macOS app: process timeouts and idempotent install prevent dead buttons,
+  context-sensitive service buttons, reopening the main window from the menu
+  bar works again, and long paths are truncated.
+
+## [0.2.0] - 2026-12-25
+
+First feature-complete development release.
+
+### Added
+
+- OpenAI-compatible router for Splash with `/v1/chat/completions`,
+  `/v1/completions`, `/v1/responses`, and `/v1/models` (including SSE
+  streaming, aliases, and model-name rewriting).
+- On-demand Splash supervision: one model at a time, FIFO request queue,
+  draining before model switches, crash handling, and orphan cleanup.
+- Offline availability checks and cancellable model downloads/preparation
+  from the status page and control endpoints.
+- Status page with models, active requests, download progress, memory usage,
+  statistics, recent model starts, Splash output, and the running Freeside
+  version; JSON status and statistics endpoints.
+- Separate WireGuard listener with CIDR allowlist and action-header
+  protection for control routes.
+- Bounded request/response streaming, bounded shutdown with grace period,
+  and cleanup of in-flight work on `SIGINT`/`SIGTERM`.
+- Allowlisted client-header forwarding toward Splash.
+- `doctor` diagnostics and macOS LaunchAgent generation via
+  `service install`.
+- Structured JSON Lines logging and persistent request statistics.
+
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/r0the/freeside/compare/v0.3.3...v0.4.0
+[0.3.3]: https://github.com/r0the/freeside/releases/tag/v0.3.3
+[0.3.2]: https://github.com/r0the/freeside/releases/tag/v0.3.2
+[0.3.1]: https://github.com/r0the/freeside/releases/tag/v0.3.1
+[0.3.0]: https://github.com/r0the/freeside/releases/tag/v0.3.0
+[0.2.0]: https://github.com/r0the/freeside/releases/tag/v0.2.0
