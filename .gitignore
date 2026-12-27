@@ -2,7 +2,3 @@
 /freeside
 *.swp
 .DS_Store
-
-
-# local planning notes (not published)
-/PLAN.md
