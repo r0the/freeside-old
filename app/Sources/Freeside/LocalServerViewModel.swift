@@ -26,6 +26,9 @@ final class LocalServerViewModel: ObservableObject {
     @Published var ddnsStatus: DdnsStatus?
     @Published var ddnsError: String?
     @Published var ddnsBusy = false
+    @Published var publicIP: String?
+    @Published var publicIPError: String?
+    @Published var publicIPBusy = false
 
     private let client = FreesideClient()
     private var service: LocalService?
@@ -227,7 +230,10 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     @discardableResult
-    func saveWireguardConfig(_ update: WireguardConfigUpdate) async -> Bool {
+    func saveWireguardConfig(
+        _ update: WireguardConfigUpdate,
+        successMessage: String = "Remote-Zugang gespeichert und Server neu gestartet."
+    ) async -> Bool {
         guard canManage, isRunning else {
             wireguardError = "Der lokale Server muss laufen, um die Konfiguration zu ändern."
             return false
@@ -248,7 +254,7 @@ final class LocalServerViewModel: ObservableObject {
             _ = try await service.restart()
             await loadState()
             if isRunning { await reloadWireguardConfig() }
-            wireguardMessage = "Remote-Zugang gespeichert und Server neu gestartet."
+            wireguardMessage = successMessage
             return true
         } catch {
             wireguardError = error.localizedDescription
@@ -365,6 +371,76 @@ final class LocalServerViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Public endpoint (derived from public IP)
+
+    /// `<public-ip>:<listenPort>` shown in the app and written to
+    /// `wireguard.endpoint` for generated peer profiles.
+    var publicEndpoint: String? {
+        guard let ip = publicIP ?? ddnsStatus?.currentIp, !ip.isEmpty,
+              let port = wireguardConfig?.listenPort
+        else { return nil }
+        return PublicEndpoint.hostPort(ip: ip, port: port)
+    }
+
+    /// Detects the public IP through the configured `ddns.ipCheckUrl` (via the
+    /// local server's check endpoint) without changing the configuration.
+    @discardableResult
+    func detectPublicIP() async -> String? {
+        let profile = localServerProfile
+        if ddnsInfo == nil {
+            await loadDdnsInfo()
+        }
+        do {
+            let info = try await client.ddnsCheck(for: profile)
+            guard !Task.isCancelled else { return nil }
+            ddnsInfo = info
+            ddnsStatus = info.status ?? ddnsStatus
+            ddnsError = nil
+            if let ip = ddnsStatus?.currentIp?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !ip.isEmpty {
+                publicIP = ip
+                publicIPError = nil
+                return ip
+            }
+            publicIPError = "Öffentliche IP konnte nicht ermittelt werden."
+            return nil
+        } catch {
+            guard !Task.isCancelled else { return nil }
+            publicIPError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Detects the public IP and adopts it as `wireguard.endpoint` so peer
+    /// profiles are generated with the public address. Saves only when the
+    /// endpoint actually changes.
+    func refreshPublicEndpoint() async {
+        guard canManage, isRunning, !wireguardBusy, !isBusy, !publicIPBusy else { return }
+        publicIPBusy = true
+        defer { publicIPBusy = false }
+        guard await detectPublicIP() != nil else { return }
+        guard let config = wireguardConfig,
+              let endpoint = publicEndpoint,
+              config.endpoint != endpoint
+        else { return }
+        let update = WireguardConfigUpdate(
+            enabled: config.enabled,
+            bind: config.bind,
+            port: config.port,
+            allowedCidrs: config.allowedCidrs,
+            interface: config.interface,
+            listenPort: config.listenPort,
+            serverAddress: config.serverAddress,
+            endpoint: endpoint,
+            presharedKey: config.presharedKey,
+            wireguardAdminEnabled: config.wireguardAdminEnabled
+        )
+        _ = await saveWireguardConfig(
+            update,
+            successMessage: "Endpoint auf öffentliche IP \(endpoint) gesetzt – Server neu gestartet."
+        )
+    }
+
     /// Toggles remote access as one user action: enabling installs or updates
     /// the helper and tools when needed, starts the server and applies the
     /// remote-access configuration; disabling stops the tunnel and listener.
@@ -428,8 +504,12 @@ final class LocalServerViewModel: ObservableObject {
         if wireguardConfig == nil {
             throw FreesideError.unreachable(wireguardError ?? "WireGuard-Konfiguration nicht verfügbar.")
         }
+        let detectedIP = await detectPublicIP()
+        let endpoint = detectedIP.map {
+            PublicEndpoint.hostPort(ip: $0, port: wireguardConfig?.listenPort ?? 51820)
+        }
         wireguardMessage = "Remote-Zugang wird aktiviert …"
-        _ = try await service.saveWireguardConfig(wireguardUpdate(enabled: true))
+        _ = try await service.saveWireguardConfig(wireguardUpdate(enabled: true, endpoint: endpoint))
         _ = try await service.restart()
         await loadState()
         if isRunning { await reloadWireguardConfig() }
@@ -471,7 +551,7 @@ final class LocalServerViewModel: ObservableObject {
         return true
     }
 
-    private func wireguardUpdate(enabled: Bool) -> WireguardConfigUpdate {
+    private func wireguardUpdate(enabled: Bool, endpoint: String? = nil) -> WireguardConfigUpdate {
         if let config = wireguardConfig {
             return WireguardConfigUpdate(
                 enabled: enabled,
@@ -481,7 +561,7 @@ final class LocalServerViewModel: ObservableObject {
                 interface: config.interface,
                 listenPort: config.listenPort,
                 serverAddress: config.serverAddress,
-                endpoint: config.endpoint,
+                endpoint: endpoint ?? config.endpoint,
                 presharedKey: config.presharedKey,
                 wireguardAdminEnabled: config.wireguardAdminEnabled
             )
@@ -494,7 +574,7 @@ final class LocalServerViewModel: ObservableObject {
             interface: "utun7",
             listenPort: 51820,
             serverAddress: "10.77.0.1/24",
-            endpoint: nil,
+            endpoint: endpoint,
             presharedKey: true,
             wireguardAdminEnabled: true
         )

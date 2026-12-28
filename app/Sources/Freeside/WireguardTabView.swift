@@ -14,6 +14,7 @@ private struct QRSheetItem: Identifiable {
 /// available on the local listener.
 struct WireguardTabView: View {
     @EnvironmentObject private var viewModel: AppViewModel
+    @EnvironmentObject private var localServer: LocalServerViewModel
     let profile: ServerProfile?
 
     @State private var name = ""
@@ -91,6 +92,10 @@ struct WireguardTabView: View {
             )
             .font(.caption)
             .foregroundStyle(.secondary)
+            Text("Endpoint im Peer-Profil: \(peerEndpoint)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
             field("Name", text: $name, prompt: "iphone")
             field("Notiz (optional)", text: $note, prompt: "Beispielgerät")
             Toggle("Preshared Key verwenden", isOn: $presharedKey)
@@ -286,9 +291,16 @@ struct WireguardTabView: View {
 
     // MARK: - Actions
 
+    private var peerEndpoint: String {
+        localServer.publicEndpoint
+            ?? localServer.wireguardConfig?.effectiveEndpoint
+            ?? "–"
+    }
+
     private func addPeer() async {
         localError = nil
         notice = nil
+        await localServer.refreshPublicEndpoint()
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let peer = await viewModel.createWireguardPeer(

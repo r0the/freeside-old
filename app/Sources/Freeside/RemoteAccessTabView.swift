@@ -26,11 +26,14 @@ struct RemoteAccessTabView: View {
 
     private var config: WireguardServerConfig? { localServer.wireguardConfig }
 
-    private var serverURL: String {
-        let address = config?.serverAddress ?? "10.77.0.1/24"
-        let port = config?.port ?? 8080
-        let host = address.split(separator: "/").first.map(String.init) ?? address
-        return "http://\(host):\(port)"
+    private var endpoint: String {
+        if let publicEndpoint = localServer.publicEndpoint {
+            return publicEndpoint
+        }
+        if let effective = config?.effectiveEndpoint, !effective.isEmpty {
+            return effective
+        }
+        return "–"
     }
 
     private var selectedClientProfile: ServerProfile? {
@@ -73,10 +76,16 @@ struct RemoteAccessTabView: View {
             await localServer.refresh()
             await localServer.refreshHelperTunnelStatus()
             syncMode()
+            if mode == .server {
+                await localServer.refreshPublicEndpoint()
+            }
         }
         .task(id: localServer.isRunning) {
             await localServer.reloadWireguardConfig()
             syncMode()
+            if mode == .server {
+                await localServer.refreshPublicEndpoint()
+            }
         }
         .onChange(of: localServer.wireguardConfig?.enabled) { _, _ in
             guard !isBusy else { return }
@@ -235,10 +244,20 @@ struct RemoteAccessTabView: View {
     private var serverPanel: some View {
         GlassPanel(title: "Server") {
             HStack(spacing: 12) {
-                Text("Server-URL: \(serverURL)")
+                Text("Endpoint: \(endpoint)")
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
                 Spacer()
+                Button {
+                    Task { await localServer.refreshPublicEndpoint() }
+                } label: {
+                    Label("IP aktualisieren", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.glass)
+                .disabled(
+                    isBusy || localServer.publicIPBusy || !localServer.canManage
+                        || !localServer.isRunning
+                )
                 Button {
                     showingConfig = true
                 } label: {
@@ -249,6 +268,12 @@ struct RemoteAccessTabView: View {
                     isBusy || !localServer.canManage
                         || localServer.wireguardConfig == nil
                 )
+            }
+            if let error = localServer.publicIPError, !error.isEmpty {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
             }
             if let tunnelError = config?.helperError, !tunnelError.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {

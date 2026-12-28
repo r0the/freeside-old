@@ -86,6 +86,12 @@ effect after a server restart.
 `endpoint` is what clients use to reach the Mac's UDP port (public
 IP/DDNS hostname + port). If omitted, `ddns.domain` + `listenPort` is used.
 Peer creation fails with `409 endpoint_not_configured` while neither is set.
+The macOS app shows the detected public IP as the endpoint and stores
+`<public-ip>:<listenPort>` in `wireguard.endpoint` (detected through
+`ddns.ipCheckUrl` via the local DDNS check endpoint), so generated peer
+profiles use the public IP. If detection fails, the existing `endpoint` /
+DDNS fallback stays in effect. Changing the endpoint affects only profiles
+exported afterwards; already imported client profiles keep the old address.
 `wireguard.interface` is only a preferred name: the bundled helper asks
 `wireguard-go` for a free `utunN` to avoid colliding with existing
 VPN/Apple interfaces; the name matters for the manual fallback below.

@@ -26,11 +26,14 @@ server installation, service control, model control and a menu-bar extra.
   WireGuard role for this machine explicitly: **Aus**, **Server** or
   **Client**. **Server** installs or updates the privileged helper and
   bundled tools when needed (one admin prompt), starts the local server,
-  applies the remote-access configuration, shows the tunnel server URL
-  (`http://<server-address>:<port>`), opens the WireGuard configuration in a
-  dialog (Zurücksetzen / Speichern / Abbrechen, saving restarts the server)
-  and offers peer management (`WireguardTabView`: create a peer, show its QR
-  code, copy its `freeside-tunnel` JSON profile, rotate/delete). **Client**
+  applies the remote-access configuration, shows the public IP as endpoint
+  (`<public-ip>:<listenPort>`, detected via `ddns.ipCheckUrl`), opens the
+  WireGuard configuration in a dialog (Zurücksetzen / Speichern / Abbrechen,
+  saving restarts the server) and offers peer management
+  (`WireguardTabView`: create a peer, show its QR code, copy its
+  `freeside-tunnel` JSON profile, rotate/delete). The app stores the detected
+  public IP as `wireguard.endpoint` when remote access is enabled or the
+  Remote-Zugang view is opened, so generated peer profiles use it. **Client**
   disables the local WireGuard listener, picks one of the stored WireGuard
   remote profiles and applies that peer profile as a client tunnel through
   the same helper. Adding a remote provider never switches the role.

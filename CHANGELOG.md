@@ -9,6 +9,15 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-28
+
+### Changed
+
+- The macOS app's Remote-Zugang server view shows the public IP address as
+  the WireGuard endpoint and stores `<public-ip>:<listenPort>` in
+  `wireguard.endpoint` for generated peer profiles (detected via
+  `ddns.ipCheckUrl`).
+
 ### Fixed
 
 - `freeside service start`/`restart` validate the configuration first and
@@ -397,7 +406,8 @@ First feature-complete development release.
   `service install`.
 - Structured JSON Lines logging and persistent request statistics.
 
-[Unreleased]: https://github.com/r0the/freeside/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/r0the/freeside/compare/v0.7.0...v0.7.2
 [0.7.0]: https://github.com/r0the/freeside/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/r0the/freeside/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/r0the/freeside/compare/v0.5.4...v0.5.5
