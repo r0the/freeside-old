@@ -1030,7 +1030,7 @@ impl WireguardService {
             *self.helper_interface.lock().unwrap() = None;
             let result = crate::wireguard_helper::stop_tunnel()
                 .map(|_| ())
-                .or_else(|_| Ok(()));
+                .or(Ok(()));
             self.set_helper_error(None);
             return result;
         }

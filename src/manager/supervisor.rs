@@ -73,14 +73,13 @@ impl Manager {
         .await
         .unwrap_or(StaleCheck::Nothing);
         match outcome {
-            StaleCheck::Nothing => return,
+            StaleCheck::Nothing => (),
             StaleCheck::NotOurs { pid } => {
                 self.logger.warn(
                     "cleanup.orphan_skipped",
                     &format!("State file references PID {pid}, but it is not our Splash instance; leaving it untouched"),
                     Map::new(),
                 );
-                return;
             }
             StaleCheck::Orphan { pid, port, pgid } => {
                 self.logger.warn(

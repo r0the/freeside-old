@@ -520,7 +520,7 @@ async fn drain_waits_for_running_request() {
 async fn failed_start_returns_engine_failed_and_recovers() {
     let opts = Options {
         models: json!([
-            {"name": "Bad", "id": "owner/Bad", "args": ["--fake-fail-start"]},
+            {"name": "Bad", "id": "owner/Bad", "args": ["--fake-fail-serve-start"]},
             {"name": "Good", "id": "owner/Good"}
         ]),
         default_model: Some("Good".into()),

@@ -1749,15 +1749,14 @@ fn service_stop() -> Result<()> {
 fn service_restart() -> Result<()> {
     let domain = launch_domain()?;
     let plist_path = ensure_plist()?;
-    if loaded_pid()?.is_some() {
-        if let Ok(out) =
+    if loaded_pid()?.is_some()
+        && let Ok(out) =
             run_launchctl(&["kickstart", "-k", &format!("{domain}/{LAUNCH_AGENT_LABEL}")])
-            && out.status.success()
-            && wait_for_stable_pid(std::time::Duration::from_secs(6)).is_some()
-        {
-            println!("Freeside service restarted ({LAUNCH_AGENT_LABEL})");
-            return Ok(());
-        }
+        && out.status.success()
+        && wait_for_stable_pid(std::time::Duration::from_secs(6)).is_some()
+    {
+        println!("Freeside service restarted ({LAUNCH_AGENT_LABEL})");
+        return Ok(());
     }
     // Replacing the unsigned server binary invalidates launchd's cached
     // LWCR/code requirement. A bootout + bootstrap re-registers the job.

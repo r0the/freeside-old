@@ -196,16 +196,13 @@ pub fn bundled_tools_dir() -> Option<PathBuf> {
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    for candidate in [
+    [
         dir.join("tools"),
         dir.parent()
             .map(|parent| parent.join("Resources").join("tools"))?,
-    ] {
-        if candidate.is_dir() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_dir())
 }
 
 pub fn resolve_bundled_tool(name: &str) -> Option<PathBuf> {
@@ -507,7 +504,7 @@ mod tests {
         assert!(parse_dump("").unwrap().interfaces.is_empty());
     }
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn fake_wg(dir: &Path, dump: &str) -> PathBuf {
         let dump_path = dir.join("dump.txt");
@@ -527,7 +524,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_reads_dump_and_merges_configured_peers() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let dump = sample_dump();
         let script = fake_wg(dir.path(), &dump);
@@ -580,7 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_degrades_gracefully_when_wg_is_unavailable() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("FREESIDE_TOOLS_DIR", dir.path()) };
         let admin = WireguardAdminConfig { enabled: true };

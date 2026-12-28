@@ -108,7 +108,9 @@ fn parse_args() -> Args {
         download_delay_ms: number("--fake-download-delay-ms", 0),
         warmup_steps: number("--fake-warmup-steps", 0),
         warmup_delay_ms: number("--fake-warmup-delay-ms", 50),
-        fail_start: args.iter().any(|a| a == "--fake-fail-start"),
+        fail_start: args.iter().any(|a| a == "--fake-fail-start")
+            || (args.iter().any(|a| a == "--fake-fail-serve-start")
+                && !args.iter().any(|a| a == "--no-webui")),
         offline: args.iter().any(|a| a == "--offline"),
         json_events: args.iter().any(|a| a == "--fake-json-events"),
         unrecognized_startup: args.iter().any(|a| a == "--fake-unrecognized-startup"),
