@@ -147,6 +147,34 @@ public actor FreesideClient {
         )
     }
 
+    public func downloadModel(
+        for profile: ServerProfile, model: String
+    ) async throws -> ModelDownloadResponse {
+        let body = try JSONEncoder().encode(["model": model])
+        return try await request(
+            profile,
+            path: "/v1/proxy/download",
+            method: "POST",
+            body: body,
+            headers: ["X-Freeside-Action": "download"],
+            type: ModelDownloadResponse.self
+        )
+    }
+
+    public func cancelModelDownload(
+        for profile: ServerProfile, model: String
+    ) async throws -> ModelDownloadResponse {
+        let body = try JSONEncoder().encode(["model": model])
+        return try await request(
+            profile,
+            path: "/v1/proxy/download/cancel",
+            method: "POST",
+            body: body,
+            headers: ["X-Freeside-Action": "cancel"],
+            type: ModelDownloadResponse.self
+        )
+    }
+
     // MARK: - WireGuard server configuration (local listener only)
 
     public func wireguardConfig(for profile: ServerProfile) async throws -> WireguardServerConfig {

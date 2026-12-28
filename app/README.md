@@ -22,7 +22,8 @@ server installation, service control, model control and a menu-bar extra.
   model catalog (`models.json`): add models (id, name, aliases, args, env,
   default), rename, set default, remove from the catalog (weights are kept)
   and delete weights of removed entries after explicit confirmation by
-  entering the model key. Mutation controls are disabled when the local
+  entering the model key. Active models show availability/progress and offer
+  download/cancel controls. Mutation controls are disabled when the local
   server is not running or belongs to another user.
   Selecting **Server** opens the local server view with installation and
   service control (**Server-Management**) and a combined **Doctor** panel

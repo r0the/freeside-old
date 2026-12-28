@@ -46,6 +46,11 @@ struct ModelsView: View {
         .navigationTitle("Modelle")
         .task {
             await localServer.loadModelCatalog()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { break }
+                await localServer.loadModelCatalog(clearError: false)
+            }
         }
         .onAppear {
             localServer.clearModelCatalogFeedback()
@@ -142,9 +147,10 @@ struct ModelsView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
+                let anyPreparing = models.contains { isPreparing($0.availability?.state) }
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(models) { model in
-                        modelRow(model, total: models.count)
+                        modelRow(model, total: models.count, anyPreparing: anyPreparing)
                         if model.key != models.last?.key {
                             Divider()
                         }
@@ -154,7 +160,38 @@ struct ModelsView: View {
         }
     }
 
-    private func modelRow(_ model: CatalogModel, total: Int) -> some View {
+    private func isPreparing(_ state: String?) -> Bool {
+        switch state {
+        case "checking", "downloading", "finalizing", "cancelling": return true
+        default: return false
+        }
+    }
+
+    private func availabilityText(_ state: String?) -> String {
+        switch state {
+        case "available": return "Verfügbar"
+        case "missing": return "Nicht heruntergeladen"
+        case "checking": return "Prüft …"
+        case "downloading": return "Lädt herunter"
+        case "finalizing": return "Wird vorbereitet"
+        case "cancelling": return "Wird abgebrochen"
+        case "failed": return "Fehler"
+        case "unknown": return "Ungeprüft"
+        case .some(let other) where !other.isEmpty: return other
+        default: return "Unbekannt"
+        }
+    }
+
+    private func availabilityTone(_ state: String?) -> BadgeTone {
+        switch state {
+        case "available": return .ok
+        case "checking", "downloading", "finalizing", "cancelling": return .warn
+        case "missing", "failed": return .err
+        default: return .neutral
+        }
+    }
+
+    private func modelRow(_ model: CatalogModel, total: Int, anyPreparing: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(model.name)
@@ -192,7 +229,26 @@ struct ModelsView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
+            HStack(spacing: 6) {
+                StatusBadge(
+                    text: availabilityText(model.availability?.state),
+                    tone: availabilityTone(model.availability?.state)
+                )
+                if let error = model.availability?.error, !error.isEmpty {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
+            }
+            if let download = model.availability?.download,
+               model.availability?.state == "downloading"
+                    || model.availability?.state == "finalizing" {
+                DownloadProgressView(download: download)
+            }
             HStack(spacing: 8) {
+                downloadControl(model, anyPreparing: anyPreparing)
                 if !model.isDefault {
                     Button {
                         localServer.clearModelCatalogFeedback()
@@ -235,6 +291,48 @@ struct ModelsView: View {
                 Spacer(minLength: 0)
             }
             .controlSize(.small)
+        }
+    }
+
+    @ViewBuilder
+    private func downloadControl(_ model: CatalogModel, anyPreparing: Bool) -> some View {
+        let state = model.availability?.state
+        let unavailable = !localServer.canManage
+            || !localServer.isRunning
+            || localServer.modelCatalogBusy
+        if state == "downloading" || state == "checking" {
+            Button(role: .destructive) {
+                localServer.clearModelCatalogFeedback()
+                Task { await localServer.cancelModelDownload(name: model.name) }
+            } label: {
+                Label("Abbrechen", systemImage: "xmark.circle")
+            }
+            .buttonStyle(.glass)
+            .disabled(unavailable)
+        } else if state == "finalizing" || state == "cancelling" {
+            ProgressView()
+                .controlSize(.small)
+        } else if state == "available" {
+            Label("Heruntergeladen", systemImage: "checkmark.circle")
+                .font(.caption)
+                .foregroundStyle(.green)
+        } else {
+            Button {
+                localServer.clearModelCatalogFeedback()
+                Task { await localServer.downloadModel(name: model.name) }
+            } label: {
+                Label(
+                    state == "failed" ? "Erneut herunterladen" : "Herunterladen",
+                    systemImage: "arrow.down.circle"
+                )
+            }
+            .buttonStyle(.glass)
+            .disabled(unavailable || anyPreparing)
+            .help(
+                anyPreparing
+                    ? "Es läuft bereits eine Vorbereitung für ein anderes Modell."
+                    : "Modellgewichte herunterladen und lokal verfügbar machen."
+            )
         }
     }
 

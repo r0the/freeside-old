@@ -9,7 +9,7 @@
 | `GET /v1/models/{id}` | Single configured model entry by name, upstream ID or alias (URL-encoded); live unconfigured entries are only listed by `GET /v1/models`. |
 | `POST /v1/proxy/switch` | Requires header `X-Freeside-Action: switch` (local listener and allowed WireGuard sources); body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): preload/switch the model. |
 | `POST /v1/proxy/download` | Requires header `X-Freeside-Action: download` (local listener and allowed WireGuard sources); body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): starts a separate Splash preparation process and returns `202 Accepted`. |
-| `GET /v1/proxy/models` | Model catalog (`models.json`): active models with their stable `key` and `default` flag and removed-entry tombstones. |
+| `GET /v1/proxy/models` | Model catalog (`models.json`): active models with their stable `key`, `default` flag, current `availability` and removed-entry tombstones. |
 | `POST /v1/proxy/models` | Local listener only; requires `X-Freeside-Action: model-add`; body `{"id":"…","name":"…","aliases":[…],"args":[…],"env":{…},"default":false}`; adds a model and returns `201 Created` with its generated `key`. |
 | `POST /v1/proxy/models/{key}/default` | Local listener only; requires `X-Freeside-Action: model-default`; sets the default model. |
 | `POST /v1/proxy/models/{key}/rename` | Local listener only; requires `X-Freeside-Action: model-rename`; body `{"name":"…","aliases":[…]}`; renames a model without changing its `key`. |

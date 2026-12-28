@@ -31,6 +31,7 @@ public struct CatalogModel: Decodable, Identifiable, Sendable {
     public var env: [String: String]
     public var created: Double?
     public var isDefault: Bool
+    public var availability: Availability?
 
     public var id: String { key }
 
@@ -45,10 +46,11 @@ public struct CatalogModel: Decodable, Identifiable, Sendable {
         env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
         created = try c.decodeIfPresent(Double.self, forKey: .created)
         isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        availability = try c.decodeIfPresent(Availability.self, forKey: .availability)
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, slot, name, aliases, args, env, created
+        case key, slot, name, aliases, args, env, created, availability
         case modelID = "id"
         case isDefault = "default"
     }
@@ -156,4 +158,11 @@ public struct ModelWeightsDeletion: Decodable, Sendable {
         blobsRemoved = try c.decodeIfPresent(Int.self, forKey: .blobsRemoved)
         resolvedRemoved = try c.decodeIfPresent(Bool.self, forKey: .resolvedRemoved)
     }
+}
+
+public struct ModelDownloadResponse: Decodable, Sendable {
+    public var object: String?
+    public var model: String?
+    public var status: String?
+    public var availability: Availability?
 }

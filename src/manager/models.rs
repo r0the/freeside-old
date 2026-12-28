@@ -30,11 +30,21 @@ impl Manager {
     }
 
     pub async fn catalog_models_json(&self) -> Value {
+        let inner = self.inner.lock().await;
         let models: Vec<Value> = self
             .cfg
             .models()
             .iter()
-            .map(|m| self.model_json(m))
+            .map(|m| {
+                let mut value = self.model_json(m);
+                if let Some(obj) = value.as_object_mut() {
+                    let availability = inner.model_availability_json(m.slot);
+                    if !availability.is_null() {
+                        obj.insert("availability".into(), availability);
+                    }
+                }
+                value
+            })
             .collect();
         json!({
             "object": "model.catalog",

@@ -368,6 +368,26 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     @discardableResult
+    func downloadModel(name: String) async -> Bool {
+        let profile = localServerProfile
+        return await performModelChange {
+            let response = try await self.client.downloadModel(for: profile, model: name)
+            let label = response.model ?? name
+            return "Download für \(label) gestartet."
+        }
+    }
+
+    @discardableResult
+    func cancelModelDownload(name: String) async -> Bool {
+        let profile = localServerProfile
+        return await performModelChange {
+            let response = try await self.client.cancelModelDownload(for: profile, model: name)
+            let label = response.model ?? name
+            return "Download für \(label) wird abgebrochen."
+        }
+    }
+
+    @discardableResult
     func deleteModelWeights(key: String) async -> Bool {
         let profile = localServerProfile
         return await performModelChange {

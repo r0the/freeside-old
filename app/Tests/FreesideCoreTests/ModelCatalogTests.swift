@@ -17,7 +17,8 @@ import Testing
           "args": ["--lora", "~/loras/de"],
           "env": {"HF_HOME": "/tmp/hf"},
           "created": 123,
-          "default": true
+          "default": true,
+          "availability": {"state": "missing", "localAvailable": false}
         }
       ],
       "removed": [
@@ -43,6 +44,7 @@ import Testing
     #expect(model.args == ["--lora", "~/loras/de"])
     #expect(model.env["HF_HOME"] == "/tmp/hf")
     #expect(model.isDefault)
+    #expect(model.availability?.state == "missing")
     #expect(catalog.removed.count == 1)
     #expect(catalog.removed[0].key == "model-b-9z8y")
     #expect(catalog.removed[0].modelID == "owner/Model-B")
@@ -106,4 +108,14 @@ import Testing
     let model = try JSONDecoder().decode(StatusModel.self, from: json)
     #expect(model.modelKey == "model-a-1a2b")
     #expect(model.isDefault == true)
+}
+
+@Test func decodesModelDownloadResponse() throws {
+    let json = """
+    {"object": "proxy.download", "model": "Model-A",
+     "availability": {"state": "downloading", "localAvailable": false}}
+    """.data(using: .utf8)!
+    let response = try JSONDecoder().decode(ModelDownloadResponse.self, from: json)
+    #expect(response.model == "Model-A")
+    #expect(response.availability?.state == "downloading")
 }
