@@ -36,10 +36,9 @@ All runtime output derives from Cargo's `CARGO_PKG_VERSION`:
 - `GET /status` JSON (`proxy.version`) and the HTML status page header
 - release artifacts created from the matching tag
 
-The release workflow and the local fallback script verify that the current
-commit is tagged with the version in `Cargo.toml` before they build or
-publish anything. The workflow additionally rejects lightweight tags and
-tags whose commit is not reachable from `origin/main`.
+The local release script verifies that the current commit is tagged with the
+version in `Cargo.toml` before it builds or publishes anything, and rejects
+lightweight tags.
 
 ## Changelog
 
@@ -68,19 +67,15 @@ User-visible changes are collected under `## [Unreleased]` in
    ```sh
    git push origin main vX.Y.Z
    ```
-   The `Release` GitHub Actions workflow verifies that the tag is annotated,
-   points to a commit reachable from `origin/main`, and matches
-   `Cargo.toml`, runs formatting, Clippy, and tests, builds the
-   `aarch64-apple-darwin` binary, fetches the pinned Splash payload
+8. Run `./scripts/release.sh` from the tagged `main` commit on an
+   `aarch64-apple-darwin` Mac. It verifies the annotated tag matches
+   `Cargo.toml`, builds the release binary, fetches the pinned Splash payload
    (`splash-payload.version`, checksum-verified), archives it with
    `README.md`, `LICENSE`, `CHANGELOG.md`, `config.example.json`,
    `splash-payload.tar.gz`, and `tools/` (bundled `wg`/`wireguard-go` with
    their license files and `VERSIONS`), generates `SHA256SUMS`, and publishes
    the GitHub Release with the matching changelog section.
-8. Verify the release and its checksum file on GitHub.
+9. Verify the release and its checksum file on GitHub.
 
-If GitHub Actions is unavailable, `./scripts/release.sh` performs the same
-packaging and publishing locally from the tagged `main` commit on an
-`aarch64-apple-darwin` Mac. Do not run it after the workflow has already
-published the release. `CI` runs formatting, Clippy, and tests for pull
-requests and pushes to `main`.
+Releases are built and published locally, not with GitHub Actions. `CI` runs
+formatting, Clippy, and tests for pull requests and pushes to `main`.
