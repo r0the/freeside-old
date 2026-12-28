@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The versioning and release rules are described in
 [docs/versioning.md](docs/versioning.md).
 
+## [Unreleased]
+
+### Added
+
+- `freeside wireguard peer profile <name>` and
+  `POST /v1/proxy/wireguard/peers/{name}/profile` (local listener,
+  `X-Freeside-Action: wireguard-peer-profile`) export a peer's canonical
+  `freeside-tunnel` JSON profile. The macOS app copies this JSON from the
+  Remote-Zugang peer list.
+- macOS app remote providers can be added as WireGuard profiles by pasting
+  the peer JSON. Secrets are stored in the Keychain; `profiles.json` stores
+  only a non-secret summary.
+- Remote-Zugang now selects the single WireGuard role per machine explicitly:
+  `Aus`, `Server` or `Client`. Client mode applies the imported peer profile
+  as a local `wireguard-go` tunnel through the privileged helper, with one
+  active client profile at a time.
+- The WireGuard helper supports a client tunnel mode with a single `0600`
+  desired state (`mode: server | client`) and scoped server/client stops.
+
+### Changed
+
+- WireGuard helper route setup reports conflicts with existing routes
+  instead of silently replacing them.
+- Adding a remote provider never switches the WireGuard role; role and client
+  profile changes only happen explicitly in Remote-Zugang.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

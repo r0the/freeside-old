@@ -19,6 +19,7 @@
 | `GET /v1/proxy/wireguard/config` | Local listener only: saved WireGuard/remote-access configuration plus helper and tunnel status (read-only). |
 | `GET /v1/proxy/wireguard/peers` | Configured peers and tunnel endpoint without private or preshared keys. |
 | `POST /v1/proxy/wireguard/peers` | Requires `X-Freeside-Action: wireguard-peer-create` (local listener only); body `{"name":"…","note":"…","presharedKey":true}`; creates keys/address and returns `{peer, profile, conf}`. |
+| `POST /v1/proxy/wireguard/peers/{name}/profile` | Requires `X-Freeside-Action: wireguard-peer-profile` (local listener only); returns the peer's canonical `freeside-tunnel` v1 JSON profile (contains the private key). |
 | `POST /v1/proxy/wireguard/peers/{name}/qr` | Requires `X-Freeside-Action: wireguard-peer-qr` (local listener only); returns the peer profile as QR PNG (contains the private key). |
 | `POST /v1/proxy/wireguard/peers/{name}/rotate` | Requires `X-Freeside-Action: wireguard-peer-rotate` (local listener only); new keys/PSK, returns updated `{peer, profile, conf}`. |
 | `DELETE /v1/proxy/wireguard/peers/{name}` | Requires `X-Freeside-Action: wireguard-peer-delete` (local listener only); removes the peer. |

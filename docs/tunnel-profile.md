@@ -182,6 +182,7 @@ listener.
 | `GET /wireguard/status` | – | Read-only `wg show all dump` status merged with configured peers (no secrets). Degrades with `"status":"unavailable"` when `wg` or the interface is unavailable. |
 | `GET /v1/proxy/wireguard/peers` | – | Configured peers, endpoint; no private/preshared keys. |
 | `POST /v1/proxy/wireguard/peers` | `wireguard-peer-create` | Body `{"name":"…","note":"…","presharedKey":true}`; creates keys/address, persists `wireguard-peers.json`/`wireguard.json`, returns `201` with `{peer, profile, conf}`. |
+| `POST /v1/proxy/wireguard/peers/{name}/profile` | `wireguard-peer-profile` | Returns the peer's canonical `freeside-tunnel` v1 JSON profile (contains the private key; local listener only). |
 | `POST /v1/proxy/wireguard/peers/{name}/qr` | `wireguard-peer-qr` | Returns the peer profile as `image/png` QR code. |
 | `POST /v1/proxy/wireguard/peers/{name}/rotate` | `wireguard-peer-rotate` | Generates new private/public key (and new PSK when enabled), updates the managed peer/key files, returns `{peer, profile, conf}`. Old profile stops working. |
 | `DELETE /v1/proxy/wireguard/peers/{name}` | `wireguard-peer-delete` | Removes the peer from the managed peer/key files (local listener only). |
@@ -195,13 +196,44 @@ freeside wireguard peer add <name> [--note TEXT] [--psk|--no-psk]
 freeside wireguard peer rotate <name>
 freeside wireguard peer remove <name>
 freeside wireguard peer conf <name>
+freeside wireguard peer profile <name>
 freeside wireguard peer qr <name> [--output FILE.png]
 freeside wireguard server-config [--output FILE]
 ```
 
-`peer add`, `rotate` and `conf` print `.conf` text (it contains the private
+`peer add`, `rotate`, `conf` and `profile` print secret material (private
 key); treat stdout and any written file as secret. The macOS app's
-**Remote-Zugang** sidebar entry creates peers, shows the QR code, rotates and deletes them.
+**Remote-Zugang** sidebar entry creates peers, shows the QR code, copies the
+canonical profile JSON, rotates and deletes them.
+
+## 7. macOS App: WireGuard Server or Client Mode (Single Interface)
+
+The macOS app manages at most **one** WireGuard tunnel per machine. The
+**Remote-Zugang** view selects the role explicitly: `Aus`, `Server` or
+`Client`.
+
+- **Server** uses the controls described in
+  [wireguard-server.md](wireguard-server.md). It can create peers for new
+  clients.
+- **Client** imports a peer's canonical `freeside-tunnel` v1 JSON (for
+  example copied from the server's Remote-Zugang view) when adding a remote
+  provider in the app. The JSON is validated strictly and stored in the
+  Keychain; only a non-secret summary (endpoint, peer address, AllowedIPs,
+  API URL) is kept in `profiles.json`. The client mode starts `wireguard-go`
+  with the peer address (`/32`), MTU, peer private key, server public key,
+  optional PSK, endpoint, AllowedIPs routes and PersistentKeepalive through
+  the privileged helper.
+- In client mode there is no local WireGuard listener and no peer
+  management. The local Freeside server runs at most on loopback with
+  `wireguard.enabled = false`.
+- Multiple WireGuard remote profiles may be stored; only one is selected in
+  client mode. Changing the mode or the selected client profile is explicit
+  in Remote-Zugang and replaces/stops the previous tunnel. Adding a provider
+  never switches the role.
+- The helper persists one `0600` desired state (mode server or client),
+  restores it on restart/reboot, and rejects cross-role applies until the
+  active role is stopped. See
+  [ADR 0007](adr/0007-single-wireguard-interface-and-client-mode.md).
 
 ## 6. Bootstrap
 
@@ -211,7 +243,7 @@ LAN, nothing to type on the client. `.conf` export is the fallback (and the
 Windows route). Enrolment endpoints are never exposed on the WireGuard
 listener.
 
-## 7. Versioning
+## 8. Versioning
 
 The format is versioned (`version: 1`). Additive optional fields may be
 added within v1 only if old clients can ignore them; strict decoders reject

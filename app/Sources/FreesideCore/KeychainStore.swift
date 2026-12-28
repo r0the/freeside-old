@@ -73,3 +73,27 @@ public struct KeychainSecretStore: SecretStore, Sendable {
         ]
     }
 }
+
+/// Stores canonical `freeside-tunnel` JSON profiles keyed by the remote
+/// profile UUID.
+public struct WireguardProfileStore: Sendable {
+    private let store: any SecretStore
+
+    public init(store: any SecretStore = KeychainSecretStore()) {
+        self.store = store
+    }
+
+    public func save(_ profile: TunnelProfile, for id: UUID) throws {
+        try profile.validate()
+        try store.save(try profile.encodedJSON(), account: id.uuidString)
+    }
+
+    public func load(for id: UUID) throws -> TunnelProfile? {
+        guard let data = try store.load(account: id.uuidString) else { return nil }
+        return try TunnelProfile.decode(fromJSON: String(decoding: data, as: UTF8.self))
+    }
+
+    public func delete(for id: UUID) throws {
+        try store.delete(account: id.uuidString)
+    }
+}

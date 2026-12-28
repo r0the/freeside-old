@@ -1529,7 +1529,10 @@ mod tests {
         let exported = service.peer_profile("iphone").await.unwrap();
         assert_eq!(exported.format, PROFILE_FORMAT);
         assert_eq!(exported.peer.address, "10.77.0.2/32");
-        assert_eq!(exported.peer.private_key, enrollment.profile.peer.private_key);
+        assert_eq!(
+            exported.peer.private_key,
+            enrollment.profile.peer.private_key
+        );
         assert_eq!(
             serde_json::from_str::<TunnelProfile>(&exported.to_json_pretty().unwrap()).unwrap(),
             exported

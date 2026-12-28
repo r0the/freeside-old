@@ -459,6 +459,19 @@ public actor LocalService {
         }
     }
 
+    /// Sets only `wireguard.enabled` in config.json (validated via CLI), used
+    /// when switching the single WireGuard role to client while the local
+    /// server is not running.
+    public func setWireguardEnabledInConfig(_ enabled: Bool) async throws -> String {
+        try await mutateConfig { root in
+            var updated = root
+            var wg = updated["wireguard"] as? [String: Any] ?? [:]
+            wg["enabled"] = enabled
+            updated["wireguard"] = wg
+            return updated
+        }
+    }
+
     /// Saves host-level DDNS settings directly to config.json, then asks the
     /// running server to reload via SIGHUP. The token stays in the file and
     /// never passes through a command line.

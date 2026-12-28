@@ -9,6 +9,13 @@ on a `utun` device with **`wireguard-go`** (MIT) and `wg` from
 separately installed root LaunchDaemon helper starts and configures the
 tunnel. Nothing depends on Homebrew.
 
+The macOS app manages exactly **one** WireGuard interface per machine, with
+an explicit role chosen in **Remote-Zugang**: `Server` (this document) or
+`Client`. A client imports a peer's `freeside-tunnel` JSON profile from a
+remote Freeside server and cannot start a local server listener or manage
+peers at the same time. See
+[tunnel-profile.md](tunnel-profile.md#7-macos-app-wireguard-server-or-client-mode-single-interface).
+
 ## 1. Bundled tools and the privileged helper
 
 `wireguard-go` (MIT) and the `wg` helper from `wireguard-tools` (GPL-2.0) are
@@ -166,8 +173,9 @@ Mac's own `10.77.0.1` address does not need IP forwarding.
 
 ## 5. Manage peers
 
-Create a peer and show its QR code in the macOS app under **Remote-Zugang**,
-or on the CLI:
+Create a peer and show its QR code or copy its canonical `freeside-tunnel`
+JSON profile in the macOS app under **Remote-Zugang** (Server mode), or on
+the CLI (`freeside wireguard peer profile <name>`):
 
 ```sh
 freeside wireguard peer add iphone --note "Beispielgerät"

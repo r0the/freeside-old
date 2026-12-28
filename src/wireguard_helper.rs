@@ -617,13 +617,7 @@ impl HelperState {
             let _ = active.child.wait();
             for route in &active.routes {
                 let _ = Command::new("/sbin/route")
-                    .args([
-                        "delete",
-                        "-inet",
-                        route,
-                        "-interface",
-                        &active.interface,
-                    ])
+                    .args(["delete", "-inet", route, "-interface", &active.interface])
                     .output();
             }
         }
@@ -673,7 +667,11 @@ fn persist_desired_state(desired: &DesiredState) -> Result<()> {
 fn read_desired_state() -> Option<DesiredState> {
     let raw = fs::read_to_string(DESIRED_STATE_PATH).ok()?;
     let value = serde_json::from_str::<Value>(&raw).ok()?;
-    match value.get("mode").and_then(Value::as_str).unwrap_or("server") {
+    match value
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("server")
+    {
         "server" => {
             let interface = value.get("interface").and_then(Value::as_str)?;
             let address = value.get("address").and_then(Value::as_str)?;
@@ -751,7 +749,9 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
                         guard.stop_active();
                     }
                     if guard.active.is_none() {
-                        clear_desired_matching(|desired| matches!(desired, DesiredState::Server { .. }));
+                        clear_desired_matching(|desired| {
+                            matches!(desired, DesiredState::Server { .. })
+                        });
                     }
                     Ok(json!({"ok": true, "stopped": was_server}))
                 }
@@ -761,9 +761,8 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
                         .as_ref()
                         .map(|active| {
                             active.mode == TunnelMode::Client
-                                && requested_id.is_none_or(|id| {
-                                    active.client_id.as_deref() == Some(id)
-                                })
+                                && requested_id
+                                    .is_none_or(|id| active.client_id.as_deref() == Some(id))
                         })
                         .unwrap_or(false);
                     if was_match {
@@ -771,8 +770,9 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
                     }
                     if guard.active.is_none() {
                         clear_desired_matching(|desired| match desired {
-                            DesiredState::Client(request) => requested_id
-                                .is_none_or(|id| request.id == id),
+                            DesiredState::Client(request) => {
+                                requested_id.is_none_or(|id| request.id == id)
+                            }
                             _ => false,
                         });
                     }
@@ -817,8 +817,8 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
                 .get("request")
                 .cloned()
                 .ok_or_else(|| anyhow!("request is required"))?;
-            let request: ClientTunnelRequest = serde_json::from_value(request_value)
-                .context("invalid client tunnel request")?;
+            let request: ClientTunnelRequest =
+                serde_json::from_value(request_value).context("invalid client tunnel request")?;
             request.validate()?;
             let mut guard = state.lock().unwrap();
             if guard
@@ -834,7 +834,7 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
                 "ok": true,
                 "running": true,
                 "mode": "client",
-                "id": request.id,
+                "clientId": request.id,
             }))
         }
         "status" => handle_status(state, value, false),
@@ -1149,13 +1149,7 @@ impl HelperState {
             if !active.interface.is_empty() {
                 for route in &active.routes {
                     let _ = Command::new("/sbin/route")
-                        .args([
-                            "delete",
-                            "-inet",
-                            route,
-                            "-interface",
-                            &active.interface,
-                        ])
+                        .args(["delete", "-inet", route, "-interface", &active.interface])
                         .output();
                 }
             }

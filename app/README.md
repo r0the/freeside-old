@@ -10,22 +10,33 @@ server installation, service control, model control and a menu-bar extra.
 
 - `Sources/FreesideCore/` – platform-independent core: models, async HTTP
   client (`FreesideClient`), DynDNS, dependency and WireGuard peer models
-  (`Ddns.swift`, `Dependencies.swift`, `Wireguard.swift`), profile
-  persistence (`ProfileStore`). Tested without Xcode.
+  (`Ddns.swift`, `Dependencies.swift`, `Wireguard.swift`), `freeside-tunnel`
+  JSON profiles (`TunnelProfile.swift`), Keychain profile storage
+  (`KeychainStore.swift`), profile persistence (`ProfileStore`). Tested
+  without Xcode.
 - `Sources/Freeside/` – SwiftUI app shell: `AppViewModel` (2 s polling),
   `ContentView` with a sidebar for the local section (**Splash** and
   **Remote-Zugang**) and the configured provider profiles. Selecting
   **Splash** opens the local server view with the Splash check section at the
   top (version and required Splash checks), installation and service control.
-  Selecting **Remote-Zugang** (`RemoteAccessTabView`) shows a top
-  **Remote-Zugang aktivieren** toggle. Enabling it installs or updates the
-  privileged helper and bundled tools when needed (one admin prompt), starts
-  the local server and applies the remote-access configuration; disabling it
-  stops the tunnel. The view shows the tunnel server URL
+  Selecting **Remote-Zugang** (`RemoteAccessTabView`) selects the single
+  WireGuard role for this machine explicitly: **Aus**, **Server** or
+  **Client**. **Server** installs or updates the privileged helper and
+  bundled tools when needed (one admin prompt), starts the local server,
+  applies the remote-access configuration, shows the tunnel server URL
   (`http://<server-address>:<port>`), opens the WireGuard configuration in a
   dialog (Zurücksetzen / Speichern / Abbrechen, saving restarts the server)
   and offers peer management (`WireguardTabView`: create a peer, show its QR
-  code, rotate/delete).
+  code, copy its `freeside-tunnel` JSON profile, rotate/delete). **Client**
+  disables the local WireGuard listener, picks one of the stored WireGuard
+  remote profiles and applies that peer profile as a client tunnel through
+  the same helper. Adding a remote provider never switches the role.
+  Provider profiles created with **„Über WireGuard erreichbar“** import the
+  peer's canonical JSON; only a non-secret summary is written to
+  `profiles.json`, the full profile with keys lives in the Keychain.
+  The helper stores a single `0600` desired state (`mode` server or client)
+  and restores it after restart/reboot. Route conflicts with foreign
+  interfaces are reported instead of taking over the route.
   Selecting a provider profile opens `DashboardView` with **Status**,
   **Abhängigkeiten** (`DependenciesTabView`: Splash version/source and the
   model inventory) and **DynDNS** tabs, plus a `MenuBarExtra`. The DynDNS
@@ -75,6 +86,8 @@ swift test
 
 - Profiles live in `~/Library/Application Support/Freeside/profiles.json`
   (atomic writes). Default profile: `http://127.0.0.1:8000` (local).
+  WireGuard profile secrets are stored in the Keychain, keyed by profile
+  UUID; never in `profiles.json`.
 - Remote profiles use plain HTTP (HTTPS is not yet implemented); they belong
   on the WireGuard network. WireGuard configuration and all peer writes
   (create, QR, rotate, delete) are local-listener only and get `403` on the

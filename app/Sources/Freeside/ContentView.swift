@@ -323,6 +323,7 @@ private struct SidebarProfileRow: View {
 
 struct DashboardView: View {
     @EnvironmentObject private var viewModel: AppViewModel
+    @EnvironmentObject private var localServer: LocalServerViewModel
 
     var body: some View {
         TabView {
@@ -365,6 +366,14 @@ struct DashboardView: View {
             if let profile = viewModel.selectedProfile {
                 Text(profile.baseURL).font(.caption.monospaced()).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
+                if profile.usesWireguard {
+                    let active = localServer.clientModeActive
+                        && localServer.activeClientProfileID == profile.id
+                    StatusBadge(
+                        text: active ? "WireGuard aktiv" : "WireGuard getrennt",
+                        tone: active ? .ok : .warn
+                    )
+                }
             }
             Spacer()
             if let updated = viewModel.statusUpdatedAt {

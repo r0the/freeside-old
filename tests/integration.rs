@@ -2301,6 +2301,32 @@ async fn wireguard_peer_api_creates_rotates_shows_qr_and_removes_peers() {
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(png.len() > 500);
 
+    let profile_without_action = srv
+        .client()
+        .post(format!(
+            "{}/v1/proxy/wireguard/peers/iphone/profile",
+            srv.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(profile_without_action.status(), 403);
+    let profile = srv
+        .client()
+        .post(format!(
+            "{}/v1/proxy/wireguard/peers/iphone/profile",
+            srv.base
+        ))
+        .header("x-freeside-action", "wireguard-peer-profile")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(profile.status(), 200);
+    let profile: Value = profile.json().await.unwrap();
+    assert_eq!(profile["format"], "freeside-tunnel");
+    assert_eq!(profile["peer"]["privateKey"], private_key);
+    assert_eq!(profile["peer"]["address"], "10.77.0.2/32");
+
     let rotated = srv
         .client()
         .post(format!(

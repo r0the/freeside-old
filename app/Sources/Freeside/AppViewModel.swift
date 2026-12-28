@@ -27,7 +27,7 @@ final class AppViewModel: ObservableObject {
     let localServer = LocalServerViewModel()
     private let client = FreesideClient()
     private let storeURL: URL
-    private let secretStore: any SecretStore
+    private let profileSecrets: WireguardProfileStore
     private var pollTask: Task<Void, Never>?
     private var logInstanceId: Int?
     private var logLastSeq: Int64 = 0
@@ -39,7 +39,7 @@ final class AppViewModel: ObservableObject {
         userDefaults: UserDefaults = .standard
     ) {
         self.storeURL = storeURL
-        self.secretStore = secretStore
+        self.profileSecrets = WireguardProfileStore(store: secretStore)
         let loaded = (try? ProfileStore.load(from: storeURL)) ?? [.localDefault]
         profiles = loaded
         selectedProfileID = loaded.first?.id
@@ -67,11 +67,11 @@ final class AppViewModel: ObservableObject {
     }
 
     func loadWireguardTunnelProfile(for profileID: UUID) throws -> TunnelProfile {
-        guard let data = try secretStore.load(account: profileID.uuidString) else {
+        guard let profile = try profileSecrets.load(for: profileID) else {
             throw FreesideError.configuration(
                 "Das WireGuard-Profil für diesen Anbieter fehlt in der Keychain.")
         }
-        return try TunnelProfile.decode(fromJSON: String(decoding: data, as: UTF8.self))
+        return profile
     }
 
     var selectedProfile: ServerProfile? {
@@ -437,7 +437,7 @@ final class AppViewModel: ObservableObject {
         }
         if let tunnelProfile {
             do {
-                try secretStore.save(try tunnelProfile.encodedJSON(), account: profile.id.uuidString)
+                try profileSecrets.save(tunnelProfile, for: profile.id)
             } catch {
                 profileError = "WireGuard-Profil konnte nicht in der Keychain gespeichert werden: \(error.localizedDescription)"
                 return false
@@ -455,7 +455,7 @@ final class AppViewModel: ObservableObject {
     func deleteProfile(_ id: UUID) {
         let wasWireguard = profiles.first(where: { $0.id == id })?.usesWireguard ?? false
         if wasWireguard {
-            try? secretStore.delete(account: id.uuidString)
+            try? profileSecrets.delete(for: id)
             Task { await localServer.stopClientTunnel(id: id) }
         }
         profiles.removeAll { $0.id == id }

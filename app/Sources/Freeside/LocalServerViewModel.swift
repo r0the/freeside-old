@@ -96,8 +96,8 @@ final class LocalServerViewModel: ObservableObject {
         } else {
             wireguardConfig = nil
         }
-        if canManage, let service {
-            helperTunnel = try? await service.helperTunnelStatus()
+        if canManage, let helperService = self.service {
+            helperTunnel = try? await helperService.helperTunnelStatus()
         } else {
             helperTunnel = nil
         }
@@ -527,6 +527,15 @@ final class LocalServerViewModel: ObservableObject {
         }
     }
 
+    private var configFileWireguardEnabled: Bool {
+        guard let data = try? Data(contentsOf: configURL),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let root = object as? [String: Any],
+              let wg = root["wireguard"] as? [String: Any]
+        else { return false }
+        return wg["enabled"] as? Bool == true
+    }
+
     /// Stops the server tunnel/listener and clears `wireguard.enabled` when
     /// needed. Used by the explicit Server -> Client/Aus role switches.
     @discardableResult
@@ -535,6 +544,18 @@ final class LocalServerViewModel: ObservableObject {
             return await setRemoteAccess(false)
         }
         guard let service else { return true }
+        if configFileWireguardEnabled {
+            do {
+                _ = try await service.setWireguardEnabledInConfig(false)
+                if isRunning {
+                    _ = try await service.restart()
+                    await loadState()
+                }
+            } catch {
+                wireguardError = error.localizedDescription
+                return false
+            }
+        }
         if helperTunnel?.mode == "server" && helperTunnel?.running == true {
             do {
                 _ = try await service.helperStopServerTunnel()

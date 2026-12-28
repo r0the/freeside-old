@@ -733,7 +733,10 @@ async fn handle_inner(
             ));
         }
         let name = percent_decode(raw_name);
-        let profile = wireguard.peer_profile(&name).await.map_err(peer_api_error)?;
+        let profile = wireguard
+            .peer_profile(&name)
+            .await
+            .map_err(peer_api_error)?;
         return Ok(json_response(
             StatusCode::OK,
             serde_json::to_value(&profile).unwrap_or(Value::Null),
