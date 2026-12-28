@@ -9,6 +9,12 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-28
+
+### Changed
+
+- Bundled Splash runtime payload updated to 1.9.3.
+
 ## [0.8.0] - 2026-12-28
 
 ### Added
@@ -429,7 +435,8 @@ First feature-complete development release.
   `service install`.
 - Structured JSON Lines logging and persistent request statistics.
 
-[Unreleased]: https://github.com/r0the/freeside/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/r0the/freeside/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/r0the/freeside/compare/v0.7.2...v0.8.0
 [0.7.2]: https://github.com/r0the/freeside/compare/v0.7.0...v0.7.2
 [0.7.0]: https://github.com/r0the/freeside/compare/v0.6.0...v0.7.0
