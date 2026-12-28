@@ -106,6 +106,22 @@ enum WireguardHelperCommand {
         #[arg(long)]
         tools_dir: PathBuf,
     },
+    /// Read the helper's current tunnel status as JSON (internal)
+    Status,
+    /// Stop only the server tunnel (internal)
+    StopServer,
+    /// Apply a client tunnel request from JSON on stdin (internal)
+    ClientApply,
+    /// Stop a client tunnel (internal)
+    ClientStop {
+        #[arg(long)]
+        id: String,
+    },
+    /// Show a client tunnel's status as JSON (internal)
+    ClientStatus {
+        #[arg(long)]
+        id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -153,6 +169,8 @@ enum WireguardPeerCommand {
     Remove { name: String },
     /// Show a peer's `.conf` (contains the private key)
     Conf { name: String },
+    /// Show a peer's canonical `freeside-tunnel` JSON profile (contains the private key)
+    Profile { name: String },
     /// Show a peer's profile as a QR code (PNG with --output, terminal otherwise)
     Qr {
         name: String,
@@ -277,6 +295,35 @@ fn main() {
                 allowed_uid,
                 tools_dir,
             } => wireguard_helper::run_helper(socket, allowed_uid, tools_dir),
+            WireguardHelperCommand::Status => (|| -> Result<()> {
+                let value = wireguard_helper::helper_overall_status()?;
+                println!("{}", serde_json::to_string(&value)?);
+                Ok(())
+            })(),
+            WireguardHelperCommand::StopServer => (|| -> Result<()> {
+                let value = wireguard_helper::stop_tunnel()?;
+                println!("{}", serde_json::to_string(&value)?);
+                Ok(())
+            })(),
+            WireguardHelperCommand::ClientApply => (|| -> Result<()> {
+                let mut input = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+                let request: wireguard_helper::ClientTunnelRequest =
+                    serde_json::from_str(&input).context("invalid client tunnel JSON")?;
+                let value = wireguard_helper::client_apply(&request)?;
+                println!("{}", serde_json::to_string(&value)?);
+                Ok(())
+            })(),
+            WireguardHelperCommand::ClientStop { id } => (|| -> Result<()> {
+                let value = wireguard_helper::client_stop(&id)?;
+                println!("{}", serde_json::to_string(&value)?);
+                Ok(())
+            })(),
+            WireguardHelperCommand::ClientStatus { id } => (|| -> Result<()> {
+                let value = wireguard_helper::client_status(&id)?;
+                println!("{}", serde_json::to_string(&value)?);
+                Ok(())
+            })(),
         },
     };
     if let Err(err) = result {
@@ -799,6 +846,11 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
             WireguardPeerCommand::Conf { name } => {
                 let conf = service.peer_conf(&name).await.map_err(peer_err)?;
                 print!("{conf}");
+                Ok(())
+            }
+            WireguardPeerCommand::Profile { name } => {
+                let profile = service.peer_profile(&name).await.map_err(peer_err)?;
+                println!("{}", serde_json::to_string_pretty(&profile)?);
                 Ok(())
             }
             WireguardPeerCommand::Qr { name, output } => {

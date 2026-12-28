@@ -36,13 +36,17 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingAddProfile) {
-            AddProfileView { name, baseURL in
-                if viewModel.addProfile(name: name, baseURL: baseURL) {
+            AddProfileView { name, baseURL, tunnelProfile in
+                if viewModel.addProfile(
+                    name: name, baseURL: baseURL, tunnelProfile: tunnelProfile
+                ) {
                     showingAddProfile = false
                     if let id = viewModel.selectedProfileID {
                         selection = .profile(id)
                     }
+                    return nil
                 }
+                return viewModel.profileError ?? "Anbieter konnte nicht gespeichert werden."
             }
         }
         .alert(
@@ -377,26 +381,118 @@ struct AddProfileView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var baseURL = ""
-    let onAdd: (String, String) -> Void
+    @State private var wireguardEnabled = false
+    @State private var wireguardJSON = ""
+    @State private var parsedTunnel: TunnelProfile?
+    @State private var wireguardError: String?
+    @State private var formError: String?
+    let onAdd: (String, String, TunnelProfile?) -> String?
+
+    private var canAdd: Bool {
+        let hasName = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if wireguardEnabled {
+            return hasName && parsedTunnel != nil
+        }
+        return hasName && !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
-        Form {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Anbieter hinzufügen")
+                .font(.headline)
             TextField("Name", text: $name)
-            TextField("Basis-URL", text: $baseURL)
                 .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
+            Toggle("Über WireGuard erreichbar", isOn: $wireguardEnabled)
+                .toggleStyle(.switch)
+            if wireguardEnabled {
+                Text("WireGuard-JSON des Server-Peers einfügen. Die Basis-URL wird aus dem Profil übernommen.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $wireguardJSON)
+                    .font(.caption.monospaced())
+                    .frame(height: 140)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(.secondary.opacity(0.3))
+                    )
+                    .onChange(of: wireguardJSON) { _, newValue in
+                        parseWireguardJSON(newValue)
+                    }
+                if let parsedTunnel, let summary = parsedTunnel.summary {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("Profil übernommen", systemImage: "checkmark.circle")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.green)
+                        Text("Endpoint: \(summary.endpoint)")
+                        Text("Peer-Adresse: \(summary.peerAddress)")
+                        Text("AllowedIPs: \(summary.allowedIps.joined(separator: ", "))")
+                        Text("Server-URL: \(summary.apiBaseURL)")
+                    }
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                }
+                if let wireguardError {
+                    Label(wireguardError, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                }
+                Text("Das Profil wird erst nach Auswahl des Client-Modus im Bereich Remote-Zugang aktiv.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                TextField("Basis-URL", text: $baseURL)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+            }
+            if let formError {
+                Label(formError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                Button("Abbrechen") { dismiss() }
+                    .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Hinzufügen") {
+                    formError = nil
+                    if let error = onAdd(
+                        name,
+                        wireguardEnabled ? (parsedTunnel?.summary?.apiBaseURL ?? "") : baseURL,
+                        wireguardEnabled ? parsedTunnel : nil
+                    ) {
+                        formError = error
+                    } else {
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.glassProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canAdd)
+            }
         }
         .padding()
-        .frame(width: 420)
-        .navigationTitle("Anbieter hinzufügen")
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Hinzufügen") { onAdd(name, baseURL) }
-                    .disabled(name.isEmpty || baseURL.isEmpty)
+        .frame(width: 460)
+    }
+
+    private func parseWireguardJSON(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            let profile = try TunnelProfile.decode(fromJSON: trimmed)
+            parsedTunnel = profile
+            wireguardError = nil
+            if let base = profile.summary?.apiBaseURL {
+                baseURL = base
             }
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Abbrechen") { dismiss() }
-            }
+            // Clear the field after parsing so raw keys are not left visible.
+            wireguardJSON = ""
+        } catch {
+            parsedTunnel = nil
+            wireguardError = error.localizedDescription
         }
     }
 }

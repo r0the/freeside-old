@@ -921,6 +921,21 @@ impl WireguardService {
         .map_err(|err| PeerError::Internal(format!("peer configuration task failed: {err}")))?
     }
 
+    /// Canonical `freeside-tunnel` v1 profile for a peer, including its
+    /// private key. Only for explicit local-listener export.
+    pub async fn peer_profile(self: &Arc<Self>, name: &str) -> Result<TunnelProfile, PeerError> {
+        let _guard = self.write_lock.lock().await;
+        let service = self.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            service
+                .profile_with_private_blocking(&name)
+                .map(|(profile, _)| profile)
+        })
+        .await
+        .map_err(|err| PeerError::Internal(format!("peer profile task failed: {err}")))?
+    }
+
     pub async fn peer_qr_png(self: &Arc<Self>, name: &str) -> Result<Vec<u8>, PeerError> {
         let _guard = self.write_lock.lock().await;
         let service = self.clone();
@@ -1510,6 +1525,14 @@ mod tests {
                 .await
                 .unwrap()
                 .contains("[Interface]")
+        );
+        let exported = service.peer_profile("iphone").await.unwrap();
+        assert_eq!(exported.format, PROFILE_FORMAT);
+        assert_eq!(exported.peer.address, "10.77.0.2/32");
+        assert_eq!(exported.peer.private_key, enrollment.profile.peer.private_key);
+        assert_eq!(
+            serde_json::from_str::<TunnelProfile>(&exported.to_json_pretty().unwrap()).unwrap(),
+            exported
         );
 
         // Duplicate names are rejected, the next free address is allocated.

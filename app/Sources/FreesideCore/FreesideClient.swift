@@ -142,6 +142,23 @@ public actor FreesideClient {
         )
     }
 
+    /// Returns the peer's canonical `freeside-tunnel` JSON profile (contains
+    /// the private key). Local-listener only.
+    public func wireguardPeerProfile(
+        for profile: ServerProfile, name: String
+    ) async throws -> TunnelProfile {
+        let encoded = Self.pathComponent(name)
+        let data = try await send(
+            profile,
+            path: "/v1/proxy/wireguard/peers/\(encoded)/profile",
+            method: "POST",
+            body: nil,
+            headers: ["X-Freeside-Action": "wireguard-peer-profile"]
+        )
+        let text = String(decoding: data, as: UTF8.self)
+        return try TunnelProfile.decode(fromJSON: text)
+    }
+
     private static func pathComponent(_ value: String) -> String {
         value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
     }

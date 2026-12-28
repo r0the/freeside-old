@@ -19,6 +19,9 @@ final class LocalServerViewModel: ObservableObject {
     @Published var wireguardError: String?
     @Published var wireguardMessage: String?
     @Published var wireguardBusy = false
+    @Published var helperTunnel: HelperTunnelStatus?
+    @Published var clientTunnelError: String?
+    @Published var clientTunnelMessage: String?
 
     private let client = FreesideClient()
     private var service: LocalService?
@@ -92,6 +95,11 @@ final class LocalServerViewModel: ObservableObject {
             await reloadWireguardConfig()
         } else {
             wireguardConfig = nil
+        }
+        if canManage, let service {
+            helperTunnel = try? await service.helperTunnelStatus()
+        } else {
+            helperTunnel = nil
         }
     }
 
@@ -428,6 +436,164 @@ final class LocalServerViewModel: ObservableObject {
             wireguardError = error.localizedDescription
             wireguardMessage = nil
         }
+    }
+
+    // MARK: - WireGuard client mode
+
+    var clientModeActive: Bool {
+        helperTunnel?.mode == "client" && helperTunnel?.running == true
+    }
+
+    var activeClientProfileID: UUID? {
+        guard clientModeActive, let raw = helperTunnel?.clientId else { return nil }
+        return UUID(uuidString: raw)
+    }
+
+    var helperInstalled: Bool {
+        guard let binary else { return false }
+        return !WireguardHelperInstallation.needsInstall(binary: binary)
+    }
+
+    func refreshHelperTunnelStatus() async {
+        guard let service, canManage else {
+            helperTunnel = nil
+            return
+        }
+        helperTunnel = try? await service.helperTunnelStatus()
+    }
+
+    private func ensureHelperReady(_ service: LocalService) async throws {
+        guard let binary else {
+            throw FreesideError.unreachable("Kein freeside-Binary gefunden.")
+        }
+        var ready = !WireguardHelperInstallation.needsInstall(binary: binary)
+        if ready {
+            do {
+                _ = try await service.helperTunnelStatus()
+            } catch {
+                ready = false
+            }
+        }
+        if !ready {
+            _ = try await service.installWireguardHelper()
+        }
+    }
+
+    @discardableResult
+    func applyClientTunnel(profileID: UUID, request: WireguardClientTunnelRequest) async -> Bool {
+        guard canManage, let service else {
+            clientTunnelError = "Die WireGuard-Konfiguration kann nicht verwaltet werden."
+            return false
+        }
+        wireguardBusy = true
+        defer { wireguardBusy = false }
+        clientTunnelError = nil
+        clientTunnelMessage = nil
+        do {
+            try await ensureHelperReady(service)
+            _ = try await service.applyClientTunnel(request)
+            await refreshHelperTunnelStatus()
+            if clientModeActive && activeClientProfileID == profileID {
+                clientTunnelMessage = "WireGuard-Client-Tunnel ist aktiv."
+                return true
+            }
+            clientTunnelError = "Der WireGuard-Client-Tunnel wurde nicht aktiv."
+            return false
+        } catch {
+            clientTunnelError = error.localizedDescription
+            await refreshHelperTunnelStatus()
+            return false
+        }
+    }
+
+    @discardableResult
+    func stopClientTunnel(id: UUID) async -> Bool {
+        guard let service else { return false }
+        wireguardBusy = true
+        defer { wireguardBusy = false }
+        clientTunnelError = nil
+        do {
+            _ = try await service.stopClientTunnel(id: id)
+            await refreshHelperTunnelStatus()
+            clientTunnelMessage = nil
+            return true
+        } catch {
+            // A helper that is not installed has no active client tunnel.
+            if clientModeActive {
+                clientTunnelError = error.localizedDescription
+            }
+            await refreshHelperTunnelStatus()
+            return !clientModeActive
+        }
+    }
+
+    /// Stops the server tunnel/listener and clears `wireguard.enabled` when
+    /// needed. Used by the explicit Server -> Client/Aus role switches.
+    @discardableResult
+    func deactivateServerMode() async -> Bool {
+        if wireguardConfig?.enabled == true {
+            return await setRemoteAccess(false)
+        }
+        guard let service else { return true }
+        if helperTunnel?.mode == "server" && helperTunnel?.running == true {
+            do {
+                _ = try await service.helperStopServerTunnel()
+                await refreshHelperTunnelStatus()
+            } catch {
+                wireguardError = error.localizedDescription
+                return false
+            }
+        }
+        return true
+    }
+
+    private func stopServerTunnelForClient() async -> Bool {
+        await deactivateServerMode()
+    }
+
+    /// Explicit role switch to client mode: disable a running server tunnel
+    /// (and local WireGuard listener config) first, then apply the client.
+    @discardableResult
+    func activateClientMode(profileID: UUID, request: WireguardClientTunnelRequest) async -> Bool {
+        guard canManage else {
+            clientTunnelError = "Der lokale Server läuft unter einem anderen Benutzer."
+            return false
+        }
+        await refreshHelperTunnelStatus()
+        guard await stopServerTunnelForClient() else {
+            if clientTunnelError == nil {
+                clientTunnelError = wireguardError ?? "Server-Tunnel konnte nicht beendet werden."
+            }
+            return false
+        }
+        return await applyClientTunnel(profileID: profileID, request: request)
+    }
+
+    /// Explicit role switch back to server mode: stop any client tunnel, then
+    /// enable the existing server remote access.
+    @discardableResult
+    func activateServerMode() async -> Bool {
+        if let active = activeClientProfileID {
+            guard await stopClientTunnel(id: active) else { return false }
+        } else if helperTunnel?.mode == "client", let service {
+            // Stop a client tunnel even if its status was stale/mismatched.
+            if let raw = helperTunnel?.clientId, let id = UUID(uuidString: raw) {
+                _ = try? await service.stopClientTunnel(id: id)
+            }
+            await refreshHelperTunnelStatus()
+        }
+        clientTunnelError = nil
+        clientTunnelMessage = nil
+        return await setRemoteAccess(true)
+    }
+
+    @discardableResult
+    func deactivateClientMode() async -> Bool {
+        guard let active = activeClientProfileID else {
+            await refreshHelperTunnelStatus()
+            return true
+        }
+        return await stopClientTunnel(id: active)
     }
 
     private func templateURL() -> URL? {

@@ -232,6 +232,31 @@ public enum WireguardHelperInstallation {
     }
 }
 
+/// Status returned by the WireGuard helper socket (`mode` is `server`,
+/// `client` or `none`).
+public struct HelperTunnelStatus: Decodable, Sendable, Equatable {
+    public var running: Bool
+    public var mode: String?
+    public var clientId: String?
+    public var interface: String?
+    public var status: String?
+    public var error: String?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        clientId = try c.decodeIfPresent(String.self, forKey: .clientId)
+        interface = try c.decodeIfPresent(String.self, forKey: .interface)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case running, mode, clientId, interface, status, error
+    }
+}
+
 /// Compares the app's bundled server version with the installed server copy
 /// so the app can replace an outdated or missing installation automatically.
 public enum LocalServerVersion {
@@ -373,6 +398,58 @@ public actor LocalService {
         return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    public func helperTunnelStatus() async throws -> HelperTunnelStatus {
+        let result = try await run(
+            binary.url, arguments: ["wireguard-helper", "status"], timeout: 10)
+        return try decodeHelperStatus(result)
+    }
+
+    public func helperStopServerTunnel() async throws -> HelperTunnelStatus {
+        let result = try await run(
+            binary.url, arguments: ["wireguard-helper", "stop-server"], timeout: 10)
+        return try decodeHelperStatus(result)
+    }
+
+    /// Applies a WireGuard client tunnel. The profile (including keys) is
+    /// passed via stdin, never as a command-line argument.
+    public func applyClientTunnel(_ request: WireguardClientTunnelRequest) async throws
+        -> HelperTunnelStatus
+    {
+        let encoder = JSONEncoder()
+        let payload = try encoder.encode(request)
+        let result = try await run(
+            binary.url, arguments: ["wireguard-helper", "client-apply"],
+            stdin: payload, timeout: 30)
+        return try decodeHelperStatus(result)
+    }
+
+    public func stopClientTunnel(id: UUID) async throws -> HelperTunnelStatus {
+        let result = try await run(
+            binary.url,
+            arguments: ["wireguard-helper", "client-stop", "--id", id.uuidString],
+            timeout: 15)
+        return try decodeHelperStatus(result)
+    }
+
+    public func clientTunnelStatus(id: UUID) async throws -> HelperTunnelStatus {
+        let result = try await run(
+            binary.url,
+            arguments: ["wireguard-helper", "client-status", "--id", id.uuidString],
+            timeout: 10)
+        return try decodeHelperStatus(result)
+    }
+
+    private func decodeHelperStatus(_ result: ProcessResult) throws -> HelperTunnelStatus {
+        guard result.exitCode == 0 else {
+            throw FreesideError.unreachable(Self.cliMessage(result))
+        }
+        do {
+            return try JSONDecoder().decode(HelperTunnelStatus.self, from: Data(result.stdout.utf8))
+        } catch {
+            throw FreesideError.decoding(error.localizedDescription)
+        }
+    }
+
     /// Saves host-level WireGuard settings directly to config.json after the
     /// CLI validated the temporary file. Listener changes take effect after a
     /// server restart (the caller restarts the service).
@@ -484,6 +561,7 @@ public actor LocalService {
         _ executable: URL,
         arguments: [String],
         environment: [String: String] = [:],
+        stdin: Data? = nil,
         timeout: TimeInterval = 15
     ) async throws -> ProcessResult {
         try await withCheckedThrowingContinuation { continuation in
@@ -499,7 +577,15 @@ public actor LocalService {
             let stderrPipe = Pipe()
             process.standardOutput = stdoutPipe
             process.standardError = stderrPipe
-            process.standardInput = FileHandle.nullDevice
+            let stdinPipe: Pipe?
+            if stdin != nil {
+                let pipe = Pipe()
+                process.standardInput = pipe
+                stdinPipe = pipe
+            } else {
+                process.standardInput = FileHandle.nullDevice
+                stdinPipe = nil
+            }
             // A hung helper process must not wedge the UI (buttons stay
             // enabled via isBusy only while an action actually runs).
             let timer = DispatchSource.makeTimerSource(queue: .global())
@@ -519,6 +605,11 @@ public actor LocalService {
             }
             do {
                 try process.run()
+                if let stdin, let pipe = stdinPipe {
+                    let handle = pipe.fileHandleForWriting
+                    try handle.write(contentsOf: stdin)
+                    try handle.close()
+                }
             } catch {
                 timer.cancel()
                 continuation.resume(throwing: FreesideError.unreachable(error.localizedDescription))

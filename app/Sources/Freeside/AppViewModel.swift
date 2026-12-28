@@ -21,20 +21,57 @@ final class AppViewModel: ObservableObject {
     @Published var wireguardPeers: [WireguardPeer] = []
     @Published var wireguardError: String?
     @Published var wireguardBusy = false
+    @Published var profileError: String?
+    @Published var wireguardClientProfileID: UUID?
 
     let localServer = LocalServerViewModel()
     private let client = FreesideClient()
     private let storeURL: URL
+    private let secretStore: any SecretStore
     private var pollTask: Task<Void, Never>?
     private var logInstanceId: Int?
     private var logLastSeq: Int64 = 0
+    private static let clientProfileDefaultsKey = "wireguardClientProfileID"
 
-    init(storeURL: URL = ProfileStore.defaultFileURL) {
+    init(
+        storeURL: URL = ProfileStore.defaultFileURL,
+        secretStore: any SecretStore = KeychainSecretStore(),
+        userDefaults: UserDefaults = .standard
+    ) {
         self.storeURL = storeURL
+        self.secretStore = secretStore
         let loaded = (try? ProfileStore.load(from: storeURL)) ?? [.localDefault]
         profiles = loaded
         selectedProfileID = loaded.first?.id
+        let saved = userDefaults.string(forKey: Self.clientProfileDefaultsKey)
+            .flatMap(UUID.init(uuidString:))
+        wireguardClientProfileID = loaded.first(where: { $0.id == saved && $0.usesWireguard })?.id
+            ?? loaded.first(where: { $0.usesWireguard })?.id
+        self.userDefaults = userDefaults
         startPolling()
+    }
+
+    private let userDefaults: UserDefaults
+
+    var wireguardProfiles: [ServerProfile] {
+        profiles.filter { $0.usesWireguard }
+    }
+
+    func selectWireguardClientProfile(_ id: UUID?) {
+        wireguardClientProfileID = id
+        if let id {
+            userDefaults.set(id.uuidString, forKey: Self.clientProfileDefaultsKey)
+        } else {
+            userDefaults.removeObject(forKey: Self.clientProfileDefaultsKey)
+        }
+    }
+
+    func loadWireguardTunnelProfile(for profileID: UUID) throws -> TunnelProfile {
+        guard let data = try secretStore.load(account: profileID.uuidString) else {
+            throw FreesideError.configuration(
+                "Das WireGuard-Profil für diesen Anbieter fehlt in der Keychain.")
+        }
+        return try TunnelProfile.decode(fromJSON: String(decoding: data, as: UTF8.self))
     }
 
     var selectedProfile: ServerProfile? {
@@ -358,21 +395,74 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    func loadWireguardPeerProfileJSON(
+        for profile: ServerProfile?, name: String
+    ) async -> String? {
+        guard let profile else { return nil }
+        do {
+            let tunnel = try await client.wireguardPeerProfile(for: profile, name: name)
+            let data = try tunnel.encodedJSON()
+            wireguardError = nil
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            wireguardError = error.localizedDescription
+            return nil
+        }
+    }
+
     @discardableResult
-    func addProfile(name: String, baseURL: String) -> Bool {
+    func addProfile(name: String, baseURL: String, tunnelProfile: TunnelProfile? = nil) -> Bool {
+        profileError = nil
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let profile = ServerProfile(name: trimmedName, baseURL: trimmedURL, kind: .remote)
-        guard !trimmedName.isEmpty, profile.normalizedBaseURL != nil else { return false }
+        var trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        var info: WireguardProfileInfo?
+        if let tunnelProfile {
+            do {
+                try tunnelProfile.validate()
+                guard let summary = tunnelProfile.summary else {
+                    throw FreesideError.configuration("WireGuard-Profil enthält keine gültige API-URL.")
+                }
+                info = summary
+                trimmedURL = summary.apiBaseURL
+            } catch {
+                profileError = error.localizedDescription
+                return false
+            }
+        }
+        let profile = ServerProfile(
+            name: trimmedName, baseURL: trimmedURL, kind: .remote, wireguard: info)
+        guard !trimmedName.isEmpty, profile.normalizedBaseURL != nil else {
+            profileError = "Name oder Basis-URL ist ungültig."
+            return false
+        }
+        if let tunnelProfile {
+            do {
+                try secretStore.save(try tunnelProfile.encodedJSON(), account: profile.id.uuidString)
+            } catch {
+                profileError = "WireGuard-Profil konnte nicht in der Keychain gespeichert werden: \(error.localizedDescription)"
+                return false
+            }
+        }
         profiles.append(profile)
+        if tunnelProfile != nil && wireguardClientProfileID == nil {
+            selectWireguardClientProfile(profile.id)
+        }
         persist()
         selectProfile(profile.id)
         return true
     }
 
     func deleteProfile(_ id: UUID) {
+        let wasWireguard = profiles.first(where: { $0.id == id })?.usesWireguard ?? false
+        if wasWireguard {
+            try? secretStore.delete(account: id.uuidString)
+            Task { await localServer.stopClientTunnel(id: id) }
+        }
         profiles.removeAll { $0.id == id }
         if profiles.isEmpty { profiles = [.localDefault] }
+        if wireguardClientProfileID == id {
+            selectWireguardClientProfile(profiles.first(where: { $0.usesWireguard })?.id)
+        }
         persist()
         if selectedProfileID == id, let next = profiles.first {
             selectProfile(next.id)

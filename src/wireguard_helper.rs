@@ -8,6 +8,7 @@
 
 use crate::wireguard_admin::{WgDump, parse_dump};
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -163,11 +164,27 @@ pub fn apply_tunnel(
 }
 
 pub fn stop_tunnel() -> Result<Value> {
-    send_command(json!({"command": "stop"}))
+    send_command(json!({"command": "stop", "mode": "server"}))
 }
 
 pub fn helper_status(interface: &str) -> Result<Value> {
-    send_command(json!({"command": "status", "interface": interface}))
+    send_command(json!({"command": "status", "interface": interface, "mode": "server"}))
+}
+
+pub fn helper_overall_status() -> Result<Value> {
+    send_command(json!({"command": "status"}))
+}
+
+pub fn client_apply(request: &ClientTunnelRequest) -> Result<Value> {
+    send_command(json!({"command": "client-apply", "request": request}))
+}
+
+pub fn client_stop(id: &str) -> Result<Value> {
+    send_command(json!({"command": "stop", "mode": "client", "id": id}))
+}
+
+pub fn client_status(id: &str) -> Result<Value> {
+    send_command(json!({"command": "client-status", "id": id}))
 }
 
 fn osascript_quote(value: &str) -> String {
@@ -437,15 +454,153 @@ pub fn run_helper(socket: PathBuf, allowed_uid: u32, tools_dir: PathBuf) -> Resu
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunnelMode {
+    Server,
+    Client,
+}
+
+impl TunnelMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            TunnelMode::Server => "server",
+            TunnelMode::Client => "client",
+        }
+    }
+}
+
+/// Structured request for a client tunnel (`mode = client`). The helper
+/// validates every field and renders the WireGuard configuration itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClientTunnelRequest {
+    pub id: String,
+    pub address: String,
+    pub mtu: u16,
+    pub private_key: String,
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
+    pub endpoint: String,
+    pub allowed_ips: Vec<String>,
+    pub keepalive: u16,
+}
+
+impl ClientTunnelRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.id.is_empty()
+            || self.id.len() > 64
+            || !self
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            bail!("invalid client tunnel id");
+        }
+        parse_client_address(&self.address)?;
+        if self.mtu < 576 {
+            bail!("client MTU must be at least 576");
+        }
+        crate::tunnel::decode_key(&self.private_key, "privateKey")?;
+        crate::tunnel::decode_key(&self.public_key, "publicKey")?;
+        if let Some(psk) = &self.preshared_key {
+            crate::tunnel::decode_key(psk, "presharedKey")?;
+        }
+        validate_endpoint(&self.endpoint)?;
+        if self.allowed_ips.is_empty() {
+            bail!("allowedIps must not be empty");
+        }
+        for cidr in &self.allowed_ips {
+            crate::config::Cidr4::parse(cidr)?;
+        }
+        Ok(())
+    }
+
+    fn routes(&self) -> Result<Vec<String>> {
+        self.allowed_ips
+            .iter()
+            .map(|cidr| {
+                let parsed = crate::config::Cidr4::parse(cidr)?;
+                Ok(format!(
+                    "{}/{}",
+                    Ipv4Addr::from(parsed.network),
+                    parsed.prefix
+                ))
+            })
+            .collect()
+    }
+
+    fn render_config(&self) -> String {
+        let mut out = String::new();
+        out.push_str("[Interface]\n");
+        out.push_str(&format!("PrivateKey = {}\n", self.private_key));
+        out.push_str("\n[Peer]\n");
+        out.push_str(&format!("PublicKey = {}\n", self.public_key));
+        if let Some(psk) = &self.preshared_key {
+            out.push_str(&format!("PresharedKey = {psk}\n"));
+        }
+        out.push_str(&format!("Endpoint = {}\n", self.endpoint));
+        out.push_str(&format!("AllowedIPs = {}\n", self.allowed_ips.join(", ")));
+        out.push_str(&format!("PersistentKeepalive = {}\n", self.keepalive));
+        out
+    }
+}
+
+fn validate_endpoint(value: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        bail!("endpoint must be a non-empty host:port without whitespace");
+    }
+    let (host, port) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("endpoint must be in host:port form"))?;
+    if host.trim_matches(['[', ']']).is_empty() {
+        bail!("endpoint has no host");
+    }
+    let port: u16 = port
+        .parse()
+        .with_context(|| format!("endpoint port is invalid: {value}"))?;
+    if port == 0 {
+        bail!("endpoint port must be between 1 and 65535");
+    }
+    Ok(())
+}
+
+fn parse_client_address(address: &str) -> Result<Ipv4Addr> {
+    let (ip_s, prefix_s) = address
+        .trim()
+        .split_once('/')
+        .ok_or_else(|| anyhow!("address must be an IPv4 CIDR"))?;
+    let ip: Ipv4Addr = ip_s.parse().context("invalid IPv4 address")?;
+    let prefix: u8 = prefix_s.parse().context("invalid prefix")?;
+    if prefix != 32 {
+        bail!("client address must use /32");
+    }
+    Ok(ip)
+}
+
 struct HelperState {
     tools_dir: PathBuf,
     active: Option<ActiveTunnel>,
 }
 
 struct ActiveTunnel {
+    mode: TunnelMode,
+    client_id: Option<String>,
     interface: String,
     address: String,
+    mtu: Option<u16>,
+    routes: Vec<String>,
     child: Child,
+}
+
+struct ApplySpec {
+    mode: TunnelMode,
+    client_id: Option<String>,
+    address: String,
+    mtu: Option<u16>,
+    routes: Vec<String>,
+    config: String,
 }
 
 impl HelperState {
@@ -460,35 +615,54 @@ impl HelperState {
         if let Some(mut active) = self.active.take() {
             let _ = active.child.kill();
             let _ = active.child.wait();
-            let _ = Command::new("/sbin/route")
-                .args([
-                    "delete",
-                    "-inet",
-                    &route_network(&active.address),
-                    "-interface",
-                    &active.interface,
-                ])
-                .output();
+            for route in &active.routes {
+                let _ = Command::new("/sbin/route")
+                    .args([
+                        "delete",
+                        "-inet",
+                        route,
+                        "-interface",
+                        &active.interface,
+                    ])
+                    .output();
+            }
         }
     }
 }
 
-fn persist_desired_state(
-    interface: &str,
-    address: &str,
-    listen_port: u16,
-    config: &str,
-) -> Result<()> {
+enum DesiredState {
+    Server {
+        interface: String,
+        address: String,
+        listen_port: u16,
+        config: String,
+    },
+    Client(ClientTunnelRequest),
+}
+
+fn persist_desired_state(desired: &DesiredState) -> Result<()> {
     let path = Path::new(DESIRED_STATE_PATH);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let value = json!({
-        "interface": interface,
-        "address": address,
-        "listenPort": listen_port,
-        "config": config,
-    });
+    let value = match desired {
+        DesiredState::Server {
+            interface,
+            address,
+            listen_port,
+            config,
+        } => json!({
+            "mode": "server",
+            "interface": interface,
+            "address": address,
+            "listenPort": listen_port,
+            "config": config,
+        }),
+        DesiredState::Client(request) => json!({
+            "mode": "client",
+            "request": request,
+        }),
+    };
     let temp_path = path.with_extension("json.tmp");
     fs::write(&temp_path, serde_json::to_vec_pretty(&value)?)?;
     fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
@@ -496,26 +670,59 @@ fn persist_desired_state(
     Ok(())
 }
 
-fn restore_desired_state(state: &Arc<Mutex<HelperState>>) {
-    let Ok(raw) = fs::read_to_string(DESIRED_STATE_PATH) else {
-        return;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
-    let (Some(interface), Some(address), Some(listen_port), Some(config)) = (
-        value.get("interface").and_then(Value::as_str),
-        value.get("address").and_then(Value::as_str),
-        value.get("listenPort").and_then(Value::as_u64),
-        value.get("config").and_then(Value::as_str),
-    ) else {
-        return;
-    };
-    if validate_apply(interface, address, listen_port, config).is_err() {
-        return;
+fn read_desired_state() -> Option<DesiredState> {
+    let raw = fs::read_to_string(DESIRED_STATE_PATH).ok()?;
+    let value = serde_json::from_str::<Value>(&raw).ok()?;
+    match value.get("mode").and_then(Value::as_str).unwrap_or("server") {
+        "server" => {
+            let interface = value.get("interface").and_then(Value::as_str)?;
+            let address = value.get("address").and_then(Value::as_str)?;
+            let listen_port = value.get("listenPort").and_then(Value::as_u64)?;
+            let config = value.get("config").and_then(Value::as_str)?;
+            validate_apply(interface, address, listen_port, config).ok()?;
+            Some(DesiredState::Server {
+                interface: interface.to_string(),
+                address: address.to_string(),
+                listen_port: listen_port as u16,
+                config: config.to_string(),
+            })
+        }
+        "client" => {
+            let request = value.get("request")?.clone();
+            let request: ClientTunnelRequest = serde_json::from_value(request).ok()?;
+            request.validate().ok()?;
+            Some(DesiredState::Client(request))
+        }
+        _ => None,
     }
+}
+
+fn restore_desired_state(state: &Arc<Mutex<HelperState>>) {
+    let Some(desired) = read_desired_state() else {
+        return;
+    };
     let mut guard = state.lock().unwrap();
-    let _ = guard.apply(interface, address, listen_port as u16, config);
+    match desired {
+        DesiredState::Server {
+            interface,
+            address,
+            listen_port,
+            config,
+        } => {
+            let _ = guard.apply_server(interface, address, listen_port, config);
+        }
+        DesiredState::Client(request) => {
+            let _ = guard.apply_client(&request);
+        }
+    }
+}
+
+fn clear_desired_matching(matches: impl Fn(&DesiredState) -> bool) {
+    if let Some(desired) = read_desired_state()
+        && matches(&desired)
+    {
+        let _ = fs::remove_file(DESIRED_STATE_PATH);
+    }
 }
 
 fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Value> {
@@ -525,42 +732,54 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
         .ok_or_else(|| anyhow!("command is required"))?;
     match command {
         "stop" => {
+            let requested_mode = value.get("mode").and_then(Value::as_str);
+            let requested_id = value.get("id").and_then(Value::as_str);
             let mut guard = state.lock().unwrap();
-            guard.stop_active();
-            let _ = fs::remove_file(DESIRED_STATE_PATH);
-            Ok(json!({"ok": true, "running": false}))
-        }
-        "status" => {
-            let requested = value
-                .get("interface")
-                .and_then(Value::as_str)
-                .unwrap_or("utun7");
-            let (tools_dir, running, active_interface) = {
-                let mut guard = state.lock().unwrap();
-                let tools_dir = guard.tools_dir.clone();
-                let running = match guard.active.as_mut() {
-                    Some(active) => active.child.try_wait().ok().flatten().is_none(),
-                    None => false,
-                };
-                let active_interface = guard
-                    .active
-                    .as_ref()
-                    .map(|active| active.interface.clone())
-                    .unwrap_or_else(|| requested.to_string());
-                (tools_dir, running, active_interface)
-            };
-            let dump = if running {
-                run_wg_dump(&tools_dir).ok()
-            } else {
-                None
-            };
-            Ok(json!({
-                "ok": true,
-                "running": running && dump.is_some(),
-                "interface": active_interface,
-                "dump": dump,
-                "status": if running && dump.is_none() { "unavailable" } else if running { "ok" } else { "stopped" },
-            }))
+            match requested_mode {
+                None => {
+                    guard.stop_active();
+                    let _ = fs::remove_file(DESIRED_STATE_PATH);
+                    Ok(json!({"ok": true, "running": false}))
+                }
+                Some("server") => {
+                    let was_server = guard
+                        .active
+                        .as_ref()
+                        .map(|active| active.mode == TunnelMode::Server)
+                        .unwrap_or(false);
+                    if was_server {
+                        guard.stop_active();
+                    }
+                    if guard.active.is_none() {
+                        clear_desired_matching(|desired| matches!(desired, DesiredState::Server { .. }));
+                    }
+                    Ok(json!({"ok": true, "stopped": was_server}))
+                }
+                Some("client") => {
+                    let was_match = guard
+                        .active
+                        .as_ref()
+                        .map(|active| {
+                            active.mode == TunnelMode::Client
+                                && requested_id.is_none_or(|id| {
+                                    active.client_id.as_deref() == Some(id)
+                                })
+                        })
+                        .unwrap_or(false);
+                    if was_match {
+                        guard.stop_active();
+                    }
+                    if guard.active.is_none() {
+                        clear_desired_matching(|desired| match desired {
+                            DesiredState::Client(request) => requested_id
+                                .is_none_or(|id| request.id == id),
+                            _ => false,
+                        });
+                    }
+                    Ok(json!({"ok": true, "stopped": was_match}))
+                }
+                Some(other) => bail!("unknown tunnel mode '{other}'"),
+            }
         }
         "apply" => {
             let interface = required_string(value, "interface")?;
@@ -572,12 +791,113 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
             let config = required_string(value, "config")?;
             validate_apply(interface, address, listen_port, config)?;
             let mut guard = state.lock().unwrap();
-            guard.apply(interface, address, listen_port as u16, config)?;
-            persist_desired_state(interface, address, listen_port as u16, config)?;
-            Ok(json!({"ok": true, "running": true, "interface": interface}))
+            if guard
+                .active
+                .as_ref()
+                .is_some_and(|active| active.mode == TunnelMode::Client)
+            {
+                bail!("WireGuard helper is in client mode; stop the client tunnel first");
+            }
+            guard.apply_server(
+                interface.to_string(),
+                address.to_string(),
+                listen_port as u16,
+                config.to_string(),
+            )?;
+            persist_desired_state(&DesiredState::Server {
+                interface: interface.to_string(),
+                address: address.to_string(),
+                listen_port: listen_port as u16,
+                config: config.to_string(),
+            })?;
+            Ok(json!({"ok": true, "running": true, "mode": "server", "interface": interface}))
         }
+        "client-apply" => {
+            let request_value = value
+                .get("request")
+                .cloned()
+                .ok_or_else(|| anyhow!("request is required"))?;
+            let request: ClientTunnelRequest = serde_json::from_value(request_value)
+                .context("invalid client tunnel request")?;
+            request.validate()?;
+            let mut guard = state.lock().unwrap();
+            if guard
+                .active
+                .as_ref()
+                .is_some_and(|active| active.mode == TunnelMode::Server)
+            {
+                bail!("WireGuard helper is in server mode; disable Remote-Zugang first");
+            }
+            guard.apply_client(&request)?;
+            persist_desired_state(&DesiredState::Client(request.clone()))?;
+            Ok(json!({
+                "ok": true,
+                "running": true,
+                "mode": "client",
+                "id": request.id,
+            }))
+        }
+        "status" => handle_status(state, value, false),
+        "client-status" => handle_status(state, value, true),
         _ => bail!("unknown helper command"),
     }
+}
+
+fn handle_status(
+    state: &Arc<Mutex<HelperState>>,
+    value: &Value,
+    client_only: bool,
+) -> Result<Value> {
+    let requested_interface = value
+        .get("interface")
+        .and_then(Value::as_str)
+        .unwrap_or("utun7");
+    let requested_mode = if client_only {
+        Some("client")
+    } else {
+        value.get("mode").and_then(Value::as_str)
+    };
+    let requested_id = value.get("id").and_then(Value::as_str);
+    let (tools_dir, running, active_interface, active_mode, active_id) = {
+        let mut guard = state.lock().unwrap();
+        let tools_dir = guard.tools_dir.clone();
+        let alive = match guard.active.as_mut() {
+            Some(active) => active.child.try_wait().ok().flatten().is_none(),
+            None => false,
+        };
+        let active = guard.active.as_ref();
+        let mode = active.map(|active| active.mode);
+        let id = active.and_then(|active| active.client_id.clone());
+        let interface = active
+            .map(|active| active.interface.clone())
+            .unwrap_or_else(|| requested_interface.to_string());
+        let matches = alive
+            && match requested_mode {
+                Some("server") => mode == Some(TunnelMode::Server),
+                Some("client") => {
+                    mode == Some(TunnelMode::Client)
+                        && requested_id.is_none_or(|id| {
+                            id == active.and_then(|a| a.client_id.as_deref()).unwrap_or("")
+                        })
+                }
+                _ => true,
+            };
+        (tools_dir, matches, interface, mode, id)
+    };
+    let dump = if running {
+        run_wg_dump(&tools_dir).ok()
+    } else {
+        None
+    };
+    Ok(json!({
+        "ok": true,
+        "running": running && dump.is_some(),
+        "mode": active_mode.map(TunnelMode::as_str).unwrap_or("none"),
+        "clientId": active_id,
+        "interface": active_interface,
+        "dump": dump,
+        "status": if running && dump.is_none() { "unavailable" } else if running { "ok" } else { "stopped" },
+    }))
 }
 
 fn required_string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -658,29 +978,61 @@ fn route_network(address: &str) -> String {
 }
 
 impl HelperState {
-    fn apply(
+    fn apply_server(
         &mut self,
-        _preferred_interface: &str,
-        address: &str,
+        _preferred_interface: String,
+        address: String,
         _listen_port: u16,
-        config: &str,
+        config: String,
     ) -> Result<()> {
+        let routes = vec![route_network(&address)];
+        let spec = ApplySpec {
+            mode: TunnelMode::Server,
+            client_id: None,
+            address,
+            mtu: None,
+            routes,
+            config,
+        };
+        self.apply_spec(spec)
+    }
+
+    fn apply_client(&mut self, request: &ClientTunnelRequest) -> Result<()> {
+        let routes = request.routes()?;
+        let spec = ApplySpec {
+            mode: TunnelMode::Client,
+            client_id: Some(request.id.clone()),
+            address: request.address.clone(),
+            mtu: Some(request.mtu),
+            routes,
+            config: request.render_config(),
+        };
+        self.apply_spec(spec)
+    }
+
+    fn apply_spec(&mut self, spec: ApplySpec) -> Result<()> {
         let alive = self
             .active
             .as_mut()
             .map(|active| active.child.try_wait().ok().flatten().is_none())
             .unwrap_or(false);
-        let same_subnet = self
+        let same_tunnel = self
             .active
             .as_ref()
-            .map(|active| active.address == address)
+            .map(|active| {
+                active.mode == spec.mode
+                    && active.client_id == spec.client_id
+                    && active.address == spec.address
+                    && active.mtu == spec.mtu
+                    && active.routes == spec.routes
+            })
             .unwrap_or(false);
-        if alive && same_subnet {
+        if alive && same_tunnel {
             let (iface, tools) = {
                 let active = self.active.as_ref().unwrap();
                 (active.interface.clone(), self.tools_dir.clone())
             };
-            return setconf(&tools, &iface, config);
+            return setconf(&tools, &iface, &spec.config);
         }
         self.stop_active();
         let wireguard_go = self.tools_dir.join("wireguard-go");
@@ -703,8 +1055,12 @@ impl HelperState {
             .spawn()
             .context("start bundled wireguard-go")?;
         let mut active = ActiveTunnel {
+            mode: spec.mode,
+            client_id: spec.client_id.clone(),
             interface: String::new(),
-            address: address.to_string(),
+            address: spec.address.clone(),
+            mtu: spec.mtu,
+            routes: spec.routes.clone(),
             child,
         };
         let setup = (|| -> Result<()> {
@@ -739,9 +1095,19 @@ impl HelperState {
             if !sock.exists() {
                 bail!("wireguard-go did not create {interface}");
             }
-            let (ip, _) = parse_address(address)?;
+            let ip = match spec.mode {
+                TunnelMode::Server => parse_address(&spec.address)?.0,
+                TunnelMode::Client => parse_client_address(&spec.address)?,
+            };
             let output = Command::new("/sbin/ifconfig")
-                .args([interface, "inet", address, &ip.to_string(), "alias", "up"])
+                .args([
+                    interface,
+                    "inet",
+                    &spec.address,
+                    &ip.to_string(),
+                    "alias",
+                    "up",
+                ])
                 .output()
                 .context("run ifconfig")?;
             if !output.status.success() {
@@ -750,26 +1116,49 @@ impl HelperState {
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
-            let network = route_network(address);
-            let _ = Command::new("/sbin/route")
-                .args(["delete", "-inet", &network, "-interface", interface])
-                .output();
-            let output = Command::new("/sbin/route")
-                .args(["add", "-inet", &network, "-interface", interface])
-                .output()
-                .context("run route")?;
-            if !output.status.success() {
-                bail!(
-                    "route failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
+            if let Some(mtu) = spec.mtu {
+                let output = Command::new("/sbin/ifconfig")
+                    .args([interface, "mtu", &mtu.to_string()])
+                    .output()
+                    .context("set interface MTU")?;
+                if !output.status.success() {
+                    bail!(
+                        "ifconfig mtu failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    );
+                }
             }
-            setconf(&self.tools_dir, interface, config)?;
+            for route in &spec.routes {
+                let output = Command::new("/sbin/route")
+                    .args(["add", "-inet", route, "-interface", interface])
+                    .output()
+                    .context("run route add")?;
+                if !output.status.success() {
+                    bail!(
+                        "route {route} could not be added (already in use?): {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    );
+                }
+            }
+            setconf(&self.tools_dir, interface, &spec.config)?;
             Ok(())
         })();
         if let Err(err) = setup {
             let _ = active.child.kill();
             let _ = active.child.wait();
+            if !active.interface.is_empty() {
+                for route in &active.routes {
+                    let _ = Command::new("/sbin/route")
+                        .args([
+                            "delete",
+                            "-inet",
+                            route,
+                            "-interface",
+                            &active.interface,
+                        ])
+                        .output();
+                }
+            }
             let _ = fs::remove_file(&name_file);
             return Err(err);
         }
@@ -840,6 +1229,49 @@ mod tests {
     fn computes_route_network_from_cidr() {
         assert_eq!(route_network("10.77.0.1/24"), "10.77.0.0/24");
         assert_eq!(route_network("10.88.4.1/22"), "10.88.4.0/22");
+    }
+
+    #[test]
+    fn validates_and_renders_client_tunnel_requests() {
+        let keys = crate::tunnel::generate_keypair();
+        let server = crate::tunnel::generate_keypair();
+        let psk = crate::tunnel::generate_preshared_key();
+        let request = ClientTunnelRequest {
+            id: "5d2c4c2e-8f8f-4f3e-9d59-31a1f6f6f6f6".into(),
+            address: "10.77.0.5/32".into(),
+            mtu: 1420,
+            private_key: keys.private_key,
+            public_key: server.public_key,
+            preshared_key: Some(psk),
+            endpoint: "freeside.example.com:51820".into(),
+            allowed_ips: vec!["10.77.0.0/24".into()],
+            keepalive: 25,
+        };
+        request.validate().unwrap();
+        assert_eq!(request.routes().unwrap(), vec!["10.77.0.0/24"]);
+        let config = request.render_config();
+        assert!(config.contains("[Interface]\nPrivateKey = "));
+        assert!(config.contains("[Peer]\nPublicKey = "));
+        assert!(config.contains("Endpoint = freeside.example.com:51820"));
+        assert!(config.contains("AllowedIPs = 10.77.0.0/24"));
+        assert!(config.contains("PersistentKeepalive = 25"));
+
+        let mut bad = request.clone();
+        bad.id = "bad id".into();
+        assert!(bad.validate().is_err());
+        let mut bad = request.clone();
+        bad.address = "10.77.0.5/24".into();
+        assert!(bad.validate().is_err());
+        let mut bad = request.clone();
+        bad.endpoint = "freeside.example.com:51820\nPostUp = x".into();
+        assert!(bad.validate().is_err());
+        let mut bad = request.clone();
+        bad.public_key = "not-a-key".into();
+        assert!(bad.validate().is_err());
+        let mut bad = request.clone();
+        bad.allowed_ips = vec!["10.77.0.0/33".into()];
+        assert!(bad.validate().is_err());
+        assert!(parse_client_address("10.77.0.5/32").is_ok());
     }
 
     #[test]

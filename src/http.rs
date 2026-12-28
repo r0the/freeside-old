@@ -707,6 +707,41 @@ async fn handle_inner(
 
     if let Some(raw) = path.strip_prefix("/v1/proxy/wireguard/peers/")
         && method == Method::POST
+        && let Some(raw_name) = raw.strip_suffix("/profile")
+        && !raw_name.is_empty()
+        && !raw_name.contains('/')
+    {
+        if !allow_control {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "WireGuard peer management is disabled on this listener",
+            ));
+        }
+        if !local_listener {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "WireGuard peer enrolment is only available on the local listener",
+            ));
+        }
+        if !has_action_header(&headers, "wireguard-peer-profile") {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "missing X-Freeside-Action header",
+            ));
+        }
+        let name = percent_decode(raw_name);
+        let profile = wireguard.peer_profile(&name).await.map_err(peer_api_error)?;
+        return Ok(json_response(
+            StatusCode::OK,
+            serde_json::to_value(&profile).unwrap_or(Value::Null),
+        ));
+    }
+
+    if let Some(raw) = path.strip_prefix("/v1/proxy/wireguard/peers/")
+        && method == Method::POST
         && let Some(raw_name) = raw.strip_suffix("/rotate")
         && !raw_name.is_empty()
         && !raw_name.contains('/')

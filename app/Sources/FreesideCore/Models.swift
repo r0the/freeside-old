@@ -13,13 +13,25 @@ public struct ServerProfile: Codable, Identifiable, Hashable, Sendable {
     public var name: String
     public var baseURL: String
     public var kind: ProfileKind
+    /// Present when this remote profile uses a WireGuard client tunnel. The
+    /// actual profile (including keys) lives in the Keychain under `id`.
+    public var wireguard: WireguardProfileInfo?
 
-    public init(id: UUID = UUID(), name: String, baseURL: String, kind: ProfileKind) {
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        baseURL: String,
+        kind: ProfileKind,
+        wireguard: WireguardProfileInfo? = nil
+    ) {
         self.id = id
         self.name = name
         self.baseURL = baseURL
         self.kind = kind
+        self.wireguard = wireguard
     }
+
+    public var usesWireguard: Bool { wireguard != nil }
 
     public static var localDefault: ServerProfile {
         ServerProfile(name: "Lokal", baseURL: "http://127.0.0.1:8000", kind: .local)

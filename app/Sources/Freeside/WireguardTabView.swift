@@ -199,6 +199,14 @@ struct WireguardTabView: View {
                 .disabled(viewModel.wireguardBusy)
 
                 Button {
+                    copyProfile(for: peer.name)
+                } label: {
+                    Label("Konfiguration kopieren", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.glass)
+                .disabled(viewModel.wireguardBusy)
+
+                Button {
                     rotateTarget = peer
                 } label: {
                     Label("Rotieren", systemImage: "arrow.triangle.2.circlepath")
@@ -258,11 +266,19 @@ struct WireguardTabView: View {
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.center)
             .frame(maxWidth: 340)
-            Button("Schließen") {
-                qrItem = nil
+            HStack(spacing: 8) {
+                Button {
+                    copyProfile(for: item.name)
+                } label: {
+                    Label("JSON kopieren", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.glass)
+                Button("Schließen") {
+                    qrItem = nil
+                }
+                .buttonStyle(.glass)
+                .keyboardShortcut(.cancelAction)
             }
-            .buttonStyle(.glass)
-            .keyboardShortcut(.cancelAction)
         }
         .padding(20)
         .frame(width: 420)
@@ -288,6 +304,23 @@ struct WireguardTabView: View {
         note = ""
         notice = "Peer \(peer.name) angelegt (\(peer.allowedIps.joined(separator: ", ")))."
         openQR(for: peer.name)
+    }
+
+    private func copyProfile(for peerName: String) {
+        localError = nil
+        notice = nil
+        Task {
+            guard let json = await viewModel.loadWireguardPeerProfileJSON(
+                for: profile, name: peerName
+            ) else {
+                localError = viewModel.wireguardError
+                return
+            }
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(json, forType: .string)
+            notice = "WireGuard-JSON für \(peerName) kopiert (enthält Schlüssel)."
+        }
     }
 
     private func openQR(for peerName: String) {
