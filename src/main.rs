@@ -18,7 +18,7 @@ mod wireguard_helper;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use config::{Config, resolve_config_path};
+use config::{Config, LOCAL_LISTEN_HOST, resolve_config_path};
 use logger::Logger;
 use manager::Manager;
 use serde_json::json;
@@ -351,7 +351,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
             ("models", json!(cfg.models.len())),
             (
                 "listen",
-                json!(format!("{}:{}", cfg.listen.host, cfg.listen.port)),
+                json!(format!("{LOCAL_LISTEN_HOST}:{}", cfg.listen.port)),
             ),
         ]),
     );
@@ -385,7 +385,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         );
     }
 
-    let local_addr = format!("{}:{}", cfg.listen.host, cfg.listen.port);
+    let local_addr = format!("{LOCAL_LISTEN_HOST}:{}", cfg.listen.port);
     let local_listener = TcpListener::bind(&local_addr)
         .await
         .with_context(|| format!("Could not bind local listener {local_addr}"))?;
@@ -1354,9 +1354,7 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
         }
     }
 
-    let local_addr: SocketAddr = format!("{}:{}", cfg.listen.host, cfg.listen.port)
-        .parse()
-        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], cfg.listen.port)));
+    let local_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], cfg.listen.port));
     match std::net::TcpListener::bind(local_addr) {
         Ok(_) => record(
             "local-port",
@@ -1516,7 +1514,7 @@ fn print_doctor_human(report: &DoctorReport) {
     let cfg = &report.cfg;
     println!("Configuration: {}", cfg.config_path.display());
     println!("Version:       {}", env!("CARGO_PKG_VERSION"));
-    println!("Local listen:  {}:{}", cfg.listen.host, cfg.listen.port);
+    println!("Local listen:  {LOCAL_LISTEN_HOST}:{}", cfg.listen.port);
     if cfg.wireguard.enabled {
         let cidrs: Vec<String> = cfg
             .wireguard
@@ -1605,7 +1603,7 @@ fn doctor_json(report: &DoctorReport) -> serde_json::Value {
         "status": if report.problems.is_empty() { "ok" } else { "problems" },
         "version": env!("CARGO_PKG_VERSION"),
         "configPath": cfg.config_path,
-        "listen": { "host": cfg.listen.host, "port": cfg.listen.port },
+        "listen": { "host": LOCAL_LISTEN_HOST, "port": cfg.listen.port },
         "wireguard": wireguard,
         "wireguardAdmin": {
             "enabled": cfg.wireguard_admin.enabled,

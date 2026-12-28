@@ -8,11 +8,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+/// The local listener is not configurable: it always binds to loopback.
+pub const LOCAL_LISTEN_HOST: &str = "127.0.0.1";
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListenConfig {
-    #[serde(default = "default_listen_host")]
-    pub host: String,
     #[serde(default = "default_listen_port")]
     pub port: u16,
 }
@@ -20,14 +21,9 @@ pub struct ListenConfig {
 impl Default for ListenConfig {
     fn default() -> Self {
         Self {
-            host: default_listen_host(),
             port: default_listen_port(),
         }
     }
-}
-
-fn default_listen_host() -> String {
-    "127.0.0.1".into()
 }
 
 fn default_listen_port() -> u16 {
@@ -473,7 +469,6 @@ impl Config {
             }
         })?;
 
-        validate_listen_host(&cfg.listen.host)?;
         if cfg.listen.port == 0 {
             bail!("listen.port must be between 1 and 65535");
         }
@@ -546,7 +541,7 @@ impl Config {
         if wg_file.enabled && wg_file.port == cfg.listen.port {
             bail!("wireguard.port and listen.port must be different");
         }
-        validate_listen_host(&wg_file.bind)?;
+        validate_bind_host(&wg_file.bind)?;
         let cidrs = wg_file
             .allowed_cidrs
             .clone()
@@ -731,12 +726,10 @@ impl Config {
     }
 }
 
-fn validate_listen_host(host: &str) -> Result<()> {
+fn validate_bind_host(host: &str) -> Result<()> {
     if host.trim().is_empty() {
-        bail!("Listen host must be a non-empty string");
+        bail!("Bind host must be a non-empty string");
     }
-    // Accept IPv4/IPv6 literals or hostnames; resolution happens at bind time.
-    let _ = host.parse::<IpAddr>();
     Ok(())
 }
 
@@ -842,7 +835,7 @@ mod tests {
         let path = dir.path().join("config.json");
         let valid = serde_json::json!({
             "splash": {"command": "splash", "port": 9001},
-            "listen": {"host": "127.0.0.1", "port": 9000},
+            "listen": {"port": 9000},
             "models": [
                 {"name": "A", "id": "owner/A", "aliases": ["a"]},
                 {"name": "B", "id": "owner/B"}
@@ -957,7 +950,7 @@ mod tests {
         let path = dir.path().join("config.json");
         let value = serde_json::json!({
             "splash": {"port": 9001, "command": "splash"},
-            "listen": {"port": 9000, "host": "127.0.0.1"},
+            "listen": {"port": 9000},
             "wireguard": {"enabled": true, "bind": "0.0.0.0", "port": 8080,
                           "allowedCidrs": ["10.77.0.0/24"]},
             "ddns": {"enabled": false},
@@ -972,6 +965,40 @@ mod tests {
         assert_eq!(cfg.dependencies.splash_dir, expand_home("~/tmp/splash"));
         assert_eq!(cfg.max_body_bytes, 64 * 1024 * 1024);
         assert_eq!(cfg.shutdown.grace_ms, 5000);
+    }
+
+    #[test]
+    fn rejects_listen_host_because_the_local_listener_is_always_loopback() {
+        for host in ["127.0.0.1", "0.0.0.0", "::", "localhost"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let value = serde_json::json!({
+                "splash": {"port": 9001},
+                "listen": {"host": host, "port": 9000},
+                "models": [{"name": "A", "id": "owner/A"}]
+            });
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            let err = Config::load(&path)
+                .expect_err("listen.host must be rejected")
+                .to_string();
+            assert!(
+                err.contains("unknown field") && err.contains("host"),
+                "unexpected error for host {host}: {err}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let value = serde_json::json!({
+            "splash": {"port": 9001},
+            "listen": {"port": 9000},
+            "wireguard": {"enabled": false, "bind": "0.0.0.0", "port": 8080},
+            "models": [{"name": "A", "id": "owner/A"}]
+        });
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.listen.port, 9000);
+        assert_eq!(cfg.wireguard.bind, "0.0.0.0");
     }
 
     #[test]
@@ -1175,7 +1202,7 @@ mod tests {
         let base = |shutdown: Option<serde_json::Value>| {
             let mut v = serde_json::json!({
                 "splash": {"command": "splash", "port": 9001},
-                "listen": {"host": "127.0.0.1", "port": 9000},
+                "listen": {"port": 9000},
                 "models": [{"name": "A", "id": "owner/A"}]
             });
             if let Some(shutdown) = shutdown {
@@ -1219,7 +1246,7 @@ mod tests {
         let base = |splash: serde_json::Value| {
             serde_json::json!({
                 "splash": splash,
-                "listen": {"host": "127.0.0.1", "port": 9000},
+                "listen": {"port": 9000},
                 "models": [{"name": "A", "id": "owner/A"}]
             })
         };

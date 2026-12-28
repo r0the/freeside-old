@@ -4,7 +4,7 @@ import Testing
 
 @Test func wireguardConfigEditPreservesOtherSectionsAndClearsEndpoint() throws {
     let root: [String: Any] = [
-        "listen": ["host": "127.0.0.1", "port": 8000],
+        "listen": ["port": 8000],
         "wireguard": [
             "enabled": false,
             "endpoint": "old.example.com:51820",

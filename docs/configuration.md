@@ -5,7 +5,7 @@ Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `listen.host` / `listen.port` | `127.0.0.1` / `8000` | Local listener (loopback only). |
+| `listen.port` | `8000` | Port of the local listener, which always binds to `127.0.0.1` (loopback). `listen.host` is not configurable and is rejected as an unknown field. |
 | `wireguard.enabled` | `false` | Enable the WireGuard listener. |
 | `wireguard.bind` / `wireguard.port` | `0.0.0.0` / `8080` | Bind address and port of the WireGuard listener. |
 | `wireguard.allowedCidrs` | `["10.77.0.0/24"]` | Allowed source networks (socket peer address, not `X-Forwarded-For`). |

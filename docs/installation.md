@@ -158,6 +158,10 @@ The server runs as the **logged-in user**, as a LaunchAgent in the
 `gui/<uid>` domain. It therefore starts after login; for a headless Mac,
 enable auto-login for the operator account.
 
+The local listener always binds to `127.0.0.1` (loopback); `listen.host` is
+not configurable. Remote clients connect through the optional WireGuard
+listener instead.
+
 ### Manual LaunchAgent setup
 
 ```sh

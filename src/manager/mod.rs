@@ -344,10 +344,7 @@ mod tests {
         by_name.insert("Model-A".to_string(), 0usize);
         Arc::new(Config {
             config_path: dir.join("config.json"),
-            listen: ListenConfig {
-                host: "127.0.0.1".into(),
-                port: 0,
-            },
+            listen: ListenConfig { port: 0 },
             wireguard: WireguardConfig {
                 enabled: false,
                 bind: "127.0.0.1".into(),

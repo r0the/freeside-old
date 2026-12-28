@@ -709,7 +709,7 @@ impl Manager {
         let pending_switch_name = pending_switch.map(|k| self.cfg.models[k].name.clone());
         let proxy = json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "listen": format!("{}:{}", self.cfg.listen.host, self.cfg.listen.port),
+            "listen": format!("{}:{}", crate::config::LOCAL_LISTEN_HOST, self.cfg.listen.port),
             "phase": phase.as_str(),
             "model": current_name.clone(),
             "currentModel": current_name,

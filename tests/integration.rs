@@ -100,7 +100,7 @@ impl TestServer {
             wireguard["port"] = json!(wg_port);
         }
         let mut cfg = json!({
-            "listen": {"host": "127.0.0.1", "port": listen_port},
+            "listen": {"port": listen_port},
             "wireguard": wireguard,
             "splash": splash,
             "models": opts.models,
@@ -2748,7 +2748,7 @@ async fn wireguard_status_and_doctor_read_only_probe() {
     std::fs::write(
         &config_path,
         serde_json::to_vec_pretty(&json!({
-            "listen": {"host": "127.0.0.1", "port": free},
+            "listen": {"port": free},
             "splash": {
                 "command": "missing-splash",
                 "port": 1,
@@ -2807,7 +2807,7 @@ async fn doctor_does_not_create_log_directory_when_log_file_is_null() {
     std::fs::write(
         &config_path,
         serde_json::to_vec_pretty(&json!({
-            "listen": {"host": "127.0.0.1", "port": free_port()},
+            "listen": {"port": free_port()},
             "splash": {
                 "command": "missing-splash",
                 "port": 1,
@@ -2849,7 +2849,7 @@ async fn doctor_recommends_valid_deps_install_command_when_splash_missing() {
     std::fs::write(
         &config_path,
         serde_json::to_vec_pretty(&json!({
-            "listen": {"host": "127.0.0.1", "port": free_port()},
+            "listen": {"port": free_port()},
             "splash": {
                 "command": "missing-splash",
                 "port": 1,
