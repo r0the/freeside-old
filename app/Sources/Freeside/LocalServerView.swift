@@ -4,14 +4,6 @@ import SwiftUI
 struct LocalServerView: View {
     @EnvironmentObject private var localServer: LocalServerViewModel
 
-    private var splashChecks: [DoctorCheck] {
-        localServer.doctorReport?.checks.filter { $0.name.hasPrefix("splash") } ?? []
-    }
-
-    private var otherChecks: [DoctorCheck] {
-        localServer.doctorReport?.checks.filter { !$0.name.hasPrefix("splash") } ?? []
-    }
-
     var body: some View {
         ScrollView {
             GlassEffectContainer(spacing: 16) {
@@ -36,33 +28,83 @@ struct LocalServerView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    splashCheckPanel
+                    Text("Server-Management")
+                        .font(.title3.weight(.semibold))
+                        .padding(.horizontal, 2)
                     serviceCard
-                    otherChecksPanel
+                    doctorPanel
                 }
                 .frame(maxWidth: 720, alignment: .leading)
             }
             .padding()
         }
-        .navigationTitle("Splash")
+        .navigationTitle("Server")
         .task { await localServer.refresh() }
     }
 
-    // MARK: - Splash check (top section)
+    // MARK: - Doctor
 
-    private var splashCheckPanel: some View {
+    private var doctorPanel: some View {
         let report = localServer.doctorReport
         let splash = report?.dependencies?.splash
-        let checks = splashChecks
-        let healthy = splash?.supported == true && !checks.isEmpty && checks.allSatisfy(\.ok)
+        let checks = report?.checks ?? []
+        let checkDetails = Set(checks.map(\.detail))
+        let extraProblems = (report?.problems ?? []).filter { !checkDetails.contains($0) }
+        let hasProblems = (report?.hasProblems ?? false) || checks.contains { !$0.ok }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(healthy ? Color.green : Color.secondary.opacity(0.5))
+                    .fill(report == nil ? Color.secondary.opacity(0.5) : (hasProblems ? Color.orange : Color.green))
                     .frame(width: 9, height: 9)
-                Text("Splash").font(.headline)
-                splashBadge(splash, hasReport: report != nil)
+                Text("Doctor").font(.headline)
+                if report != nil {
+                    StatusBadge(
+                        text: hasProblems ? "Probleme gefunden" : "Alles OK",
+                        tone: hasProblems ? .warn : .ok
+                    )
+                } else {
+                    StatusBadge(text: "Nicht geprüft", tone: .neutral)
+                }
+                Spacer()
+            }
+            if localServer.isForeignServer {
+                Text("Die Doctor-Prüfung ist für den Server eines anderen Benutzers nicht verfügbar.")
+                    .foregroundStyle(.secondary)
+            } else if report != nil {
+                splashSummary(splash)
+                if !extraProblems.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(extraProblems, id: \.self) { problem in
+                            Label(problem, systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                Divider()
+                if checks.isEmpty {
+                    Text("Keine Prüfungen im Diagnosebericht enthalten.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    checkList(checks)
+                }
+            } else {
+                Text("Noch keine Doctor-Prüfung gelaufen.").foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func splashSummary(_ splash: DependencyStatus.Splash?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Splash")
+                    .font(.callout.weight(.semibold))
+                splashBadge(splash, hasReport: true)
                 if let version = splash?.version {
                     Text("Version \(version)")
                         .font(.callout)
@@ -80,29 +122,7 @@ struct LocalServerView: View {
                     .foregroundStyle(.orange)
                     .textSelection(.enabled)
             }
-            Divider()
-            if localServer.isForeignServer {
-                Text("Die Splash-Prüfung ist für den Server eines anderen Benutzers nicht verfügbar.")
-                    .foregroundStyle(.secondary)
-            } else if let report {
-                if checks.isEmpty {
-                    Text("Keine Splash-Prüfungen im Diagnosebericht enthalten.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    checkList(checks)
-                }
-                if report.hasProblems && checks.allSatisfy(\.ok) {
-                    Label("Andere Prüfungen melden Probleme (siehe weitere Checks).", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            } else {
-                Text("Noch keine Splash-Prüfung gelaufen.").foregroundStyle(.secondary)
-            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func splashBadge(
@@ -262,31 +282,6 @@ struct LocalServerView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    // MARK: - Other doctor checks
-
-    @ViewBuilder
-    private var otherChecksPanel: some View {
-        if !localServer.isForeignServer, let report = localServer.doctorReport {
-            if !otherChecks.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Label(
-                            report.hasProblems ? "Probleme gefunden" : "Alles OK",
-                            systemImage: report.hasProblems ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
-                        )
-                        .foregroundStyle(report.hasProblems ? .orange : .green)
-                        .font(.headline)
-                        Spacer()
-                    }
-                    checkList(otherChecks)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-        }
     }
 
     // MARK: - Helpers

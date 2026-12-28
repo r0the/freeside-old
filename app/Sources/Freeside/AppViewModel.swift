@@ -13,10 +13,6 @@ final class AppViewModel: ObservableObject {
     @Published var statsRange: String = "session"
     @Published var splashLines: [SplashLogLine] = []
     @Published var splashDroppedLines = 0
-    @Published var ddnsInfo: DdnsInfo?
-    @Published var ddnsStatus: DdnsStatus?
-    @Published var ddnsError: String?
-    @Published var ddnsBusy = false
     @Published var dependencies: DependencyStatus?
     @Published var wireguardPeers: [WireguardPeer] = []
     @Published var wireguardError: String?
@@ -96,10 +92,6 @@ final class AppViewModel: ObservableObject {
         selectedProfileID = id
         health = nil
         status = nil
-        ddnsInfo = nil
-        ddnsStatus = nil
-        ddnsError = nil
-        ddnsBusy = false
         wireguardPeers = []
         wireguardError = nil
         wireguardBusy = false
@@ -136,7 +128,6 @@ final class AppViewModel: ObservableObject {
             guard selectedProfileID == profileID, !Task.isCancelled else { return }
             health = nextHealth
             status = nextStatus
-            ddnsStatus = nextStatus.ddns ?? ddnsStatus
             dependencies = nextStatus.dependencies ?? dependencies
             statusUpdatedAt = Date()
             errorMessage = nil
@@ -204,120 +195,6 @@ final class AppViewModel: ObservableObject {
         } catch {
             guard selectedProfileID == profileID, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
-        }
-    }
-
-    func loadDdnsInfo() async {        guard let profile = selectedProfile else { return }
-        let profileID = profile.id
-        do {
-            let info = try await client.ddns(for: profile)
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
-            ddnsInfo = info
-            ddnsStatus = info.status ?? ddnsStatus
-            ddnsError = nil
-        } catch {
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
-            ddnsError = error.localizedDescription
-        }
-    }
-
-    @discardableResult
-    func saveDdns(_ update: DdnsConfigUpdate) async -> Bool {
-        guard let profile = selectedProfile else { return false }
-        let profileID = profile.id
-        ddnsBusy = true
-        defer {
-            if selectedProfileID == profileID { ddnsBusy = false }
-        }
-        guard profile.kind == .local else {
-            ddnsError = "Die DynDNS-Konfiguration kann nur für den lokalen Server geändert werden."
-            return false
-        }
-        do {
-            _ = try await localServer.saveDdnsConfig(update)
-            var latest: DdnsInfo?
-            for _ in 0..<15 {
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                guard selectedProfileID == profileID, !Task.isCancelled else { return false }
-                if let info = try? await client.ddns(for: profile) {
-                    latest = info
-                    if Self.ddnsInfo(info, matches: update) { break }
-                }
-            }
-            guard selectedProfileID == profileID, !Task.isCancelled else { return false }
-            if let latest {
-                ddnsInfo = latest
-                ddnsStatus = latest.status ?? ddnsStatus
-            }
-            ddnsError = nil
-            return true
-        } catch {
-            guard selectedProfileID == profileID, !Task.isCancelled else { return false }
-            ddnsError = error.localizedDescription
-            return false
-        }
-    }
-
-    private nonisolated static func ddnsInfo(_ info: DdnsInfo, matches update: DdnsConfigUpdate) -> Bool {
-        let tokenMatches: Bool
-        if update.clearToken {
-            tokenMatches = !info.tokenSet
-        } else if let token = update.token, !token.isEmpty {
-            tokenMatches = info.tokenSet
-        } else {
-            tokenMatches = true
-        }
-        return info.enabled == update.enabled
-            && info.updateUrl == update.updateUrl
-            && info.domain == update.domain
-            && info.ipCheckUrl == update.ipCheckUrl
-            && abs(info.intervalSeconds - update.intervalSeconds) < 0.001
-            && tokenMatches
-    }
-
-    func checkDdns() async {
-        guard let profile = selectedProfile else { return }
-        let profileID = profile.id
-        guard profile.kind == .local else {
-            ddnsError = "DDNS-Aktionen sind nur für den lokalen Server verfügbar."
-            return
-        }
-        ddnsBusy = true
-        defer {
-            if selectedProfileID == profileID { ddnsBusy = false }
-        }
-        do {
-            let info = try await client.ddnsCheck(for: profile)
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
-            ddnsInfo = info
-            ddnsStatus = info.status ?? ddnsStatus
-            ddnsError = nil
-        } catch {
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
-            ddnsError = error.localizedDescription
-        }
-    }
-
-    func updateDdnsNow(force: Bool = true) async {
-        guard let profile = selectedProfile else { return }
-        let profileID = profile.id
-        guard profile.kind == .local else {
-            ddnsError = "DDNS-Aktionen sind nur für den lokalen Server verfügbar."
-            return
-        }
-        ddnsBusy = true
-        defer {
-            if selectedProfileID == profileID { ddnsBusy = false }
-        }
-        do {
-            let info = try await client.ddnsUpdate(for: profile, force: force)
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
-            ddnsInfo = info
-            ddnsStatus = info.status ?? ddnsStatus
-            ddnsError = nil
-        } catch {
-            guard selectedProfileID == profileID, !Task.isCancelled else { return }
-            ddnsError = error.localizedDescription
         }
     }
 

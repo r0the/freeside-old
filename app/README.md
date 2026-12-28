@@ -15,10 +15,13 @@ server installation, service control, model control and a menu-bar extra.
   (`KeychainStore.swift`), profile persistence (`ProfileStore`). Tested
   without Xcode.
 - `Sources/Freeside/` – SwiftUI app shell: `AppViewModel` (2 s polling),
-  `ContentView` with a sidebar for the local section (**Splash** and
-  **Remote-Zugang**) and the configured provider profiles. Selecting
-  **Splash** opens the local server view with the Splash check section at the
-  top (version and required Splash checks), installation and service control.
+  `ContentView` with a sidebar for the local section (**Server**,
+  **Remote-Zugang** and **DynDNS**) and the configured provider profiles.
+  Selecting **Server** opens the local server view with installation and
+  service control (**Server-Management**) and a combined **Doctor** panel
+  below it showing all diagnostic checks and the Splash dependency status.
+  Selecting **DynDNS** (`DdnsView`) opens the local DynDNS status and
+  configuration.
   Selecting **Remote-Zugang** (`RemoteAccessTabView`) selects the single
   WireGuard role for this machine explicitly: **Aus**, **Server** or
   **Client**. **Server** installs or updates the privileged helper and
@@ -37,13 +40,12 @@ server installation, service control, model control and a menu-bar extra.
   The helper stores a single `0600` desired state (`mode` server or client)
   and restores it after restart/reboot. Route conflicts with foreign
   interfaces are reported instead of taking over the route.
-  Selecting a provider profile opens `DashboardView` with **Status**,
+  Selecting a provider profile opens `DashboardView` with **Status** and
   **Abhängigkeiten** (`DependenciesTabView`: Splash version/source and the
-  model inventory) and **DynDNS** tabs, plus a `MenuBarExtra`. The DynDNS
-  configuration is edited for the local profile directly in `config.json`
-  (locked, `0600` temp file, CLI-validated, atomically replaced); the app
-  then calls `freeside config reload` (SIGHUP) so the running server applies
-  it live. Remote profiles show the DynDNS state read-only.
+  model inventory) tabs, plus a `MenuBarExtra`. The DynDNS configuration is
+  edited in the local **DynDNS** view directly in `config.json` (locked,
+  `0600` temp file, CLI-validated, atomically replaced); the app then calls
+  `freeside config reload` (SIGHUP) so the running server applies it live.
 - Host-level WireGuard settings are edited the same way by the local
   Remote-Zugang dialog and toggle (`LocalService.saveWireguardConfig`); the
   app validates via the CLI and restarts the local server so the listener

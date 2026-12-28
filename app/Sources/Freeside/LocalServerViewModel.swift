@@ -22,6 +22,10 @@ final class LocalServerViewModel: ObservableObject {
     @Published var helperTunnel: HelperTunnelStatus?
     @Published var clientTunnelError: String?
     @Published var clientTunnelMessage: String?
+    @Published var ddnsInfo: DdnsInfo?
+    @Published var ddnsStatus: DdnsStatus?
+    @Published var ddnsError: String?
+    @Published var ddnsBusy = false
 
     private let client = FreesideClient()
     private var service: LocalService?
@@ -51,7 +55,7 @@ final class LocalServerViewModel: ObservableObject {
         let host = (rawHost.isEmpty || rawHost == "0.0.0.0" || rawHost == "::")
             ? "127.0.0.1" : rawHost
         let port = listen?.port ?? 8000
-        return ServerProfile(name: "Splash", baseURL: "http://\(host):\(port)", kind: .local)
+        return ServerProfile(name: "Server", baseURL: "http://\(host):\(port)", kind: .local)
     }
 
     var isForeignServer: Bool { foreignServer != nil }
@@ -100,6 +104,9 @@ final class LocalServerViewModel: ObservableObject {
             helperTunnel = try? await helperService.helperTunnelStatus()
         } else {
             helperTunnel = nil
+        }
+        if isRunning, canManage {
+            await loadDdnsInfo()
         }
     }
 
@@ -257,6 +264,105 @@ final class LocalServerViewModel: ObservableObject {
             throw FreesideError.unreachable("Kein lokales Binary gefunden.")
         }
         return try await service.saveDdnsConfig(update)
+    }
+
+    // MARK: - DynDNS (local server)
+
+    func loadDdnsInfo() async {
+        let profile = localServerProfile
+        do {
+            let info = try await client.ddns(for: profile)
+            guard !Task.isCancelled else { return }
+            ddnsInfo = info
+            ddnsStatus = info.status ?? ddnsStatus
+            ddnsError = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            ddnsError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func saveDdns(_ update: DdnsConfigUpdate) async -> Bool {
+        guard canManage else {
+            ddnsError = "Die DynDNS-Konfiguration kann nur für den lokalen Server geändert werden."
+            return false
+        }
+        let profile = localServerProfile
+        ddnsBusy = true
+        defer { ddnsBusy = false }
+        do {
+            _ = try await saveDdnsConfig(update)
+            var latest: DdnsInfo?
+            for _ in 0..<15 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return false }
+                if let info = try? await client.ddns(for: profile) {
+                    latest = info
+                    if Self.ddnsInfo(info, matches: update) { break }
+                }
+            }
+            guard !Task.isCancelled else { return false }
+            if let latest {
+                ddnsInfo = latest
+                ddnsStatus = latest.status ?? ddnsStatus
+            }
+            ddnsError = nil
+            return true
+        } catch {
+            guard !Task.isCancelled else { return false }
+            ddnsError = error.localizedDescription
+            return false
+        }
+    }
+
+    private nonisolated static func ddnsInfo(_ info: DdnsInfo, matches update: DdnsConfigUpdate) -> Bool {
+        let tokenMatches: Bool
+        if update.clearToken {
+            tokenMatches = !info.tokenSet
+        } else if let token = update.token, !token.isEmpty {
+            tokenMatches = info.tokenSet
+        } else {
+            tokenMatches = true
+        }
+        return info.enabled == update.enabled
+            && info.updateUrl == update.updateUrl
+            && info.domain == update.domain
+            && info.ipCheckUrl == update.ipCheckUrl
+            && abs(info.intervalSeconds - update.intervalSeconds) < 0.001
+            && tokenMatches
+    }
+
+    func checkDdns() async {
+        let profile = localServerProfile
+        ddnsBusy = true
+        defer { ddnsBusy = false }
+        do {
+            let info = try await client.ddnsCheck(for: profile)
+            guard !Task.isCancelled else { return }
+            ddnsInfo = info
+            ddnsStatus = info.status ?? ddnsStatus
+            ddnsError = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            ddnsError = error.localizedDescription
+        }
+    }
+
+    func updateDdnsNow(force: Bool = true) async {
+        let profile = localServerProfile
+        ddnsBusy = true
+        defer { ddnsBusy = false }
+        do {
+            let info = try await client.ddnsUpdate(for: profile, force: force)
+            guard !Task.isCancelled else { return }
+            ddnsInfo = info
+            ddnsStatus = info.status ?? ddnsStatus
+            ddnsError = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            ddnsError = error.localizedDescription
+        }
     }
 
     /// Toggles remote access as one user action: enabling installs or updates

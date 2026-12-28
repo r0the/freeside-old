@@ -1,8 +1,8 @@
 import FreesideCore
 import SwiftUI
 
-struct DdnsTabView: View {
-    @EnvironmentObject private var viewModel: AppViewModel
+struct DdnsView: View {
+    @EnvironmentObject private var localServer: LocalServerViewModel
 
     @State private var enabled = false
     @State private var updateUrl = ""
@@ -15,15 +15,15 @@ struct DdnsTabView: View {
     @State private var localError: String?
 
     private var status: DdnsStatus? {
-        viewModel.ddnsStatus ?? viewModel.ddnsInfo?.status ?? viewModel.status?.ddns
+        localServer.ddnsStatus ?? localServer.ddnsInfo?.status
     }
 
     private var tokenSet: Bool {
-        viewModel.ddnsInfo?.tokenSet ?? false
+        localServer.ddnsInfo?.tokenSet ?? false
     }
 
     private var errorText: String? {
-        localError ?? viewModel.ddnsError
+        localError ?? localServer.ddnsError
     }
 
     var body: some View {
@@ -37,13 +37,12 @@ struct DdnsTabView: View {
             }
             .padding()
         }
-        .task(id: viewModel.selectedProfileID) {
-            let profileID = viewModel.selectedProfileID
+        .navigationTitle("DynDNS")
+        .task(id: localServer.isRunning) {
             notice = nil
             localError = nil
-            await viewModel.loadDdnsInfo()
-            if viewModel.selectedProfileID == profileID,
-               let info = viewModel.ddnsInfo {
+            await localServer.loadDdnsInfo()
+            if let info = localServer.ddnsInfo {
                 apply(info)
             }
         }
@@ -66,7 +65,7 @@ struct DdnsTabView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if let interval = st?.intervalSeconds ?? viewModel.ddnsInfo?.intervalSeconds {
+                if let interval = st?.intervalSeconds ?? localServer.ddnsInfo?.intervalSeconds {
                     Text("Intervall \(formatInterval(interval)) s")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -81,7 +80,7 @@ struct DdnsTabView: View {
                     label: "HTTP-Status",
                     value: st?.lastHttpStatus.map(String.init) ?? "–"
                 )
-                StatTile(label: "Domain", value: viewModel.ddnsInfo?.domain ?? "–")
+                StatTile(label: "Domain", value: localServer.ddnsInfo?.domain ?? "–")
             }
             if let error = st?.lastError, !error.isEmpty {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -103,8 +102,8 @@ struct DdnsTabView: View {
                     Task {
                         localError = nil
                         notice = nil
-                        await viewModel.checkDdns()
-                        if viewModel.ddnsError == nil {
+                        await localServer.checkDdns()
+                        if localServer.ddnsError == nil {
                             notice = "IP geprüft."
                         }
                     }
@@ -113,16 +112,16 @@ struct DdnsTabView: View {
                 }
                 .buttonStyle(.glass)
                 .disabled(
-                    viewModel.ddnsBusy || !viewModel.isLocalProfile
-                        || (viewModel.ddnsInfo?.ipCheckUrl.isEmpty ?? true)
+                    localServer.ddnsBusy || !localServer.canManage || !localServer.isRunning
+                        || (localServer.ddnsInfo?.ipCheckUrl.isEmpty ?? true)
                 )
 
                 Button {
                     Task {
                         localError = nil
                         notice = nil
-                        await viewModel.updateDdnsNow(force: true)
-                        if viewModel.ddnsError == nil {
+                        await localServer.updateDdnsNow(force: true)
+                        if localServer.ddnsError == nil {
                             notice = "Update ausgeführt."
                         }
                     }
@@ -131,8 +130,8 @@ struct DdnsTabView: View {
                 }
                 .buttonStyle(.glassProminent)
                 .disabled(
-                    viewModel.ddnsBusy || !viewModel.isLocalProfile
-                        || !(st?.enabled ?? viewModel.ddnsInfo?.enabled ?? false)
+                    localServer.ddnsBusy || !localServer.canManage || !localServer.isRunning
+                        || !(st?.enabled ?? localServer.ddnsInfo?.enabled ?? false)
                 )
             }
         }
@@ -142,9 +141,9 @@ struct DdnsTabView: View {
 
     private var settingsPanel: some View {
         GlassPanel(title: "DynDNS-Konfiguration") {
-            if !viewModel.isLocalProfile {
+            if !localServer.canManage {
                 Label(
-                    "Die DynDNS-Konfiguration wird lokal über die App geändert; für Remote-Profile ist sie hier schreibgeschützt.",
+                    "Der lokale Server läuft unter einem anderen Benutzer; die DynDNS-Konfiguration kann hier nicht geändert werden.",
                     systemImage: "lock"
                 )
                 .font(.caption)
@@ -182,7 +181,7 @@ struct DdnsTabView: View {
                 Text(tokenHint)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if tokenSet && token.isEmpty && viewModel.ddnsInfo?.tokenSource != "env" {
+                if tokenSet && token.isEmpty && localServer.ddnsInfo?.tokenSource != "env" {
                     Toggle("Token entfernen", isOn: $clearToken)
                         .toggleStyle(.switch)
                 }
@@ -204,14 +203,14 @@ struct DdnsTabView: View {
                     Text("Speichern")
                 }
                 .buttonStyle(.glassProminent)
-                .disabled(viewModel.ddnsBusy)
+                .disabled(localServer.ddnsBusy)
 
                 Button {
                     Task {
                         localError = nil
                         notice = nil
-                        await viewModel.loadDdnsInfo()
-                        if viewModel.ddnsError == nil, let info = viewModel.ddnsInfo {
+                        await localServer.loadDdnsInfo()
+                        if localServer.ddnsError == nil, let info = localServer.ddnsInfo {
                             apply(info)
                             notice = "Neu geladen."
                         }
@@ -220,10 +219,10 @@ struct DdnsTabView: View {
                     Text("Zurücksetzen")
                 }
                 .buttonStyle(.glass)
-                .disabled(viewModel.ddnsBusy)
+                .disabled(localServer.ddnsBusy)
             }
         }
-        .disabled(!viewModel.isLocalProfile)
+        .disabled(!localServer.canManage)
     }
 
     private var tokenPlaceholder: String {
@@ -234,7 +233,7 @@ struct DdnsTabView: View {
     }
 
     private var tokenHint: String {
-        switch viewModel.ddnsInfo?.tokenSource {
+        switch localServer.ddnsInfo?.tokenSource {
         case "env":
             return "FREESIDE_DDNS_TOKEN ist gesetzt und wird verwendet."
         case "config":
@@ -277,8 +276,8 @@ struct DdnsTabView: View {
             token: token.isEmpty ? nil : token,
             clearToken: clearToken && token.isEmpty
         )
-        if await viewModel.saveDdns(update) {
-            if let info = viewModel.ddnsInfo {
+        if await localServer.saveDdns(update) {
+            if let info = localServer.ddnsInfo {
                 apply(info)
             }
             notice = "Gespeichert."

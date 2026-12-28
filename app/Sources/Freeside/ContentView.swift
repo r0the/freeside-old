@@ -2,15 +2,16 @@ import FreesideCore
 import SwiftUI
 
 enum SidebarSelection: Hashable {
-    case splash
+    case server
     case remoteAccess
+    case ddns
     case profile(UUID)
 }
 
 struct ContentView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @EnvironmentObject private var localServer: LocalServerViewModel
-    @State private var selection: SidebarSelection? = .splash
+    @State private var selection: SidebarSelection? = .server
     @State private var showingAddProfile = false
     @State private var deletingProfile: ServerProfile?
 
@@ -20,10 +21,12 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
         } detail: {
             switch selection {
-            case .splash:
+            case .server:
                 LocalServerView()
             case .remoteAccess:
                 RemoteAccessTabView()
+            case .ddns:
+                DdnsView()
             case .profile(let id):
                 if viewModel.profiles.contains(where: { $0.id == id }) {
                     DashboardView()
@@ -90,11 +93,11 @@ struct ContentView: View {
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
-                        selection == .splash ? Color.accentColor.opacity(0.16) : Color.clear,
+                        selection == .server ? Color.accentColor.opacity(0.16) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .onTapGesture { selection = .splash }
+                    .onTapGesture { selection = .server }
 
                     SidebarRemoteAccessRow(
                         isRunning: localServer.isRunning,
@@ -109,6 +112,21 @@ struct ContentView: View {
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .onTapGesture { selection = .remoteAccess }
+
+                    SidebarDdnsRow(
+                        isRunning: localServer.isRunning,
+                        info: localServer.ddnsInfo,
+                        status: localServer.ddnsStatus
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        selection == .ddns ? Color.accentColor.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onTapGesture { selection = .ddns }
 
                     sidebarHeader("Anbieter", count: viewModel.profiles.count)
                         .padding(.top, 6)
@@ -210,7 +228,7 @@ private struct SidebarServerRow: View {
         HStack(spacing: 10) {
             SidebarIcon(systemImage: "server.rack", tint: .indigo)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Splash")
+                Text("Server")
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                 Text(subtitle)
@@ -249,6 +267,51 @@ private struct SidebarRemoteAccessRow: View {
             SidebarIcon(systemImage: "lock.shield", tint: .teal)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Remote-Zugang")
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Circle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+                .accessibilityLabel(subtitle)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct SidebarDdnsRow: View {
+    let isRunning: Bool
+    let info: DdnsInfo?
+    let status: DdnsStatus?
+
+    private var enabled: Bool? {
+        status?.enabled ?? info?.enabled
+    }
+
+    private var subtitle: String {
+        guard isRunning else { return "Server nicht gestartet" }
+        guard let enabled else { return "Nicht geladen" }
+        guard enabled else { return "Deaktiviert" }
+        if status?.lastResult == "error" { return "Fehler" }
+        return status?.lastResult == "idle" ? "Bereit" : "Aktiv"
+    }
+
+    private var statusColor: Color {
+        guard isRunning, enabled == true else { return .secondary }
+        return status?.lastResult == "error" ? .orange : .green
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            SidebarIcon(systemImage: "network", tint: .orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("DynDNS")
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                 Text(subtitle)
@@ -331,8 +394,6 @@ struct DashboardView: View {
                 .tabItem { Label("Status", systemImage: "waveform.path.ecg") }
             DependenciesTabView()
                 .tabItem { Label("Abhängigkeiten", systemImage: "shippingbox") }
-            DdnsTabView()
-                .tabItem { Label("DynDNS", systemImage: "network") }
         }
         .navigationTitle(viewModel.selectedProfile?.name ?? "Freeside")
     }
