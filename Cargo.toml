@@ -1,6 +1,6 @@
 [package]
 name = "freeside"
-version = "0.5.5"
+version = "0.6.0"
 edition = "2024"
 description = "Model router for Splash with an OpenAI-compatible API"
 license = "MIT"
