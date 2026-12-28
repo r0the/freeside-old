@@ -9,6 +9,8 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-28
+
 ### Added
 
 - `freeside wireguard peer profile <name>` and
@@ -32,6 +34,13 @@ The versioning and release rules are described in
   instead of silently replacing them.
 - Adding a remote provider never switches the WireGuard role; role and client
   profile changes only happen explicitly in Remote-Zugang.
+- The local listener always binds to `127.0.0.1`; `listen.host` was removed
+  from the configuration and is rejected as an unknown field (`wireguard.bind`
+  remains configurable).
+- The macOS app sidebar now has **Server**, **Remote-Zugang** and **DynDNS**
+  entries. The **Server** view combines **Server-Management** with a
+  **Doctor** panel; DynDNS is configured in its own local **DynDNS** view
+  instead of a provider dashboard tab.
 
 ## [0.6.0] - 2026-12-28
 
@@ -382,7 +391,8 @@ First feature-complete development release.
   `service install`.
 - Structured JSON Lines logging and persistent request statistics.
 
-[Unreleased]: https://github.com/r0the/freeside/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/r0the/freeside/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/r0the/freeside/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/r0the/freeside/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/r0the/freeside/compare/v0.5.3...v0.5.4
