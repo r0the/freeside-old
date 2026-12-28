@@ -315,6 +315,8 @@ impl SplashLog {
 #[derive(Debug, Clone)]
 pub(super) struct ActiveRequest {
     pub(super) id: u64,
+    /// Stable catalog key of the model (survives renames/deletion).
+    pub(super) model_key: String,
     pub(super) method: String,
     pub(super) path: String,
     pub(super) model: String,
@@ -343,6 +345,10 @@ pub(super) struct ActiveRequest {
 #[derive(Debug, Clone)]
 pub(super) struct ModelHistoryEntry {
     pub(super) model_key: usize,
+    /// Stable catalog key and name snapshot at start time.
+    pub(super) key: String,
+    pub(super) model_name: String,
+    pub(super) upstream_model: String,
     pub(super) started_at: Option<String>,
     pub(super) ready_at: Option<String>,
     pub(super) duration_ms: u64,
@@ -416,6 +422,14 @@ impl RouterState {
             memory_samples: VecDeque::new(),
             downloads: BTreeMap::new(),
             loading_progress: None,
+        }
+    }
+
+    /// Grows the per-model availability slots after new catalog entries were
+    /// appended. Existing slot indices never shift.
+    pub(super) fn ensure_model_slots(&mut self, len: usize) {
+        while self.models.len() < len {
+            self.models.push(ModelSlot::unknown());
         }
     }
 
@@ -533,9 +547,13 @@ impl RouterState {
 
     /// Fehlgeschlagener Start: bei fehlendem Modell wird `Local::Missing` gesetzt
     /// und die Instanz bleibt `Idle`; sonst `Serving::Failed` + `Local::Unknown`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn mark_start_failed(
         &mut self,
         model_key: usize,
+        catalog_key: &str,
+        model_name: &str,
+        upstream_model: &str,
         message: &str,
         elapsed_ms: u64,
         started_at: &str,
@@ -569,6 +587,9 @@ impl RouterState {
         self.loading_progress = None;
         self.model_history.push_back(ModelHistoryEntry {
             model_key,
+            key: catalog_key.to_string(),
+            model_name: model_name.to_string(),
+            upstream_model: upstream_model.to_string(),
             started_at: Some(started_at.to_string()),
             ready_at: None,
             duration_ms: elapsed_ms,
@@ -697,7 +718,16 @@ mod tests {
             ts: now_iso(),
             line: "model is missing locally".into(),
         });
-        let missing = state.mark_start_failed(0, "exit", 5, "2026-01-01T00:00:00.000Z", false);
+        let missing = state.mark_start_failed(
+            0,
+            "m",
+            "M",
+            "owner/M",
+            "exit",
+            5,
+            "2026-01-01T00:00:00.000Z",
+            false,
+        );
         assert!(missing);
         assert!(matches!(state.serving, Serving::Idle));
         assert_eq!(state.local(0), Some(&Local::Missing));
@@ -711,6 +741,9 @@ mod tests {
         state.begin_serving(0, "M", "owner/M");
         let missing = state.mark_start_failed(
             0,
+            "m",
+            "M",
+            "owner/M",
             "install: not installed",
             5,
             "2026-01-01T00:00:00.000Z",
@@ -725,7 +758,16 @@ mod tests {
     fn failed_start_sets_failed_and_keeps_model_retryable() {
         let mut state = test_state(1);
         state.begin_serving(0, "M", "owner/M");
-        let missing = state.mark_start_failed(0, "boom", 7, "2026-01-01T00:00:00.000Z", false);
+        let missing = state.mark_start_failed(
+            0,
+            "m",
+            "M",
+            "owner/M",
+            "boom",
+            7,
+            "2026-01-01T00:00:00.000Z",
+            false,
+        );
         assert!(!missing);
         assert_eq!(state.serving.phase().as_str(), "failed");
         assert_eq!(state.serving.error(), Some("boom"));

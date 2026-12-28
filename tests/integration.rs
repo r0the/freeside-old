@@ -370,6 +370,8 @@ async fn models_aliases_and_model_rewriting() {
     assert_eq!(data[0]["id"], "Model-A");
     assert_eq!(data[0]["aliases"][0], "a");
     assert_eq!(data[0]["state"], "not_loaded");
+    let model_a_key = data[0]["modelKey"].as_str().unwrap().to_string();
+    assert!(model_a_key.starts_with("model-a-"));
 
     let res = srv.chat("a", json!({})).await;
     assert_eq!(res.status(), 200);
@@ -385,7 +387,7 @@ async fn models_aliases_and_model_rewriting() {
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["model"], "A Alias");
-    assert_eq!(body["servedModel"], "owner/Model-A");
+    assert_eq!(body["servedModel"], model_a_key);
 
     let res = srv.chat("nope", json!({})).await;
     assert_eq!(res.status(), 404);
@@ -1247,7 +1249,11 @@ async fn spooled_rewritten_request_forwards_exact_content_length() {
         .unwrap();
     assert_eq!(res.status(), 200);
     let value: Value = res.json().await.unwrap();
-    assert_eq!(value["servedModel"], "owner/Model-A");
+    let key = value["servedModel"].as_str().unwrap();
+    assert!(
+        key.starts_with("model-a-"),
+        "servedModel should be the stable key: {key}"
+    );
     assert_eq!(value["echo"], "spool-header-ok");
 
     let event = srv.recorded_request("POST", "/v1/chat/completions");
@@ -1851,7 +1857,13 @@ async fn large_request_body_is_spooled_streamed_and_rewritten() {
     assert_eq!(res.status(), 200);
     let value: Value = res.json().await.unwrap();
     assert_eq!(value["echo"], "spool-ok");
-    assert_eq!(value["servedModel"], "owner/Model-A");
+    assert!(
+        value["servedModel"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("model-a-")),
+        "servedModel should be the stable key: {}",
+        value["servedModel"]
+    );
     assert_eq!(value["model"], "A Alias");
     assert_eq!(value["usage"]["prompt_tokens"], 100);
     assert!(
@@ -2887,4 +2899,192 @@ async fn doctor_recommends_valid_deps_install_command_when_splash_missing() {
         !detail.contains("deps install splash"),
         "doctor must not recommend an archive named splash: {detail}"
     );
+}
+
+#[tokio::test]
+async fn model_catalog_add_rename_remove_and_weights_confirmation() {
+    let srv = TestServer::start(Options::default()).await;
+
+    // models.json is created from the legacy config on first start.
+    let catalog_path = srv._dir.path().join("models.json");
+    assert!(catalog_path.is_file(), "models.json should be created");
+    let cfg_raw: Value =
+        serde_json::from_slice(&std::fs::read(srv.config_path()).unwrap()).unwrap();
+    assert!(
+        cfg_raw.get("models").is_some(),
+        "legacy config is left untouched for the operator"
+    );
+
+    let catalog: Value = srv
+        .client()
+        .get(format!("{}/v1/proxy/models", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let models = catalog["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    let key_a = models[0]["key"].as_str().unwrap().to_string();
+    assert!(key_a.starts_with("model-a-"));
+
+    // Add a new model.
+    let added: Value = srv
+        .client()
+        .post(format!("{}/v1/proxy/models", srv.base))
+        .header("X-Freeside-Action", "model-add")
+        .json(&json!({
+            "id": "owner/Model-C",
+            "name": "Model-C",
+            "aliases": ["c"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key_c = added["key"].as_str().unwrap().to_string();
+    assert!(key_c.starts_with("model-c-"));
+    assert!(key_c != key_a);
+
+    // Rename keeps the stable key.
+    let renamed: Value = srv
+        .client()
+        .post(format!("{}/v1/proxy/models/{key_c}/rename", srv.base))
+        .header("X-Freeside-Action", "model-rename")
+        .json(&json!({"name": "Model-C Renamed"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed["name"], "Model-C Renamed");
+    assert_eq!(renamed["key"], key_c);
+    let models: Value = srv
+        .client()
+        .get(format!("{}/v1/models", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "Model-C Renamed" && m["modelKey"] == key_c)
+    );
+
+    // Wait for the background availability check of the new model to finish
+    // before removing it (preparation jobs block removal).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status: Value = srv
+            .client()
+            .get(format!("{}/status?format=json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let state = status["proxy"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "Model-C Renamed")
+            .and_then(|m| m["availability"]["state"].as_str())
+            .unwrap_or("missing");
+        if state != "checking" && state != "finalizing" && state != "downloading" {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("availability check did not finish: {state}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Removing the default model requires an explicit new default.
+    let res = srv
+        .client()
+        .delete(format!("{}/v1/proxy/models/{key_a}", srv.base))
+        .header("X-Freeside-Action", "model-remove")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 409);
+
+    // Removing a non-default model keeps the weights and leaves a tombstone.
+    let res = srv
+        .client()
+        .delete(format!("{}/v1/proxy/models/{key_c}", srv.base))
+        .header("X-Freeside-Action", "model-remove")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let catalog: Value = srv
+        .client()
+        .get(format!("{}/v1/proxy/models", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog["models"].as_array().unwrap().len(), 2);
+    assert!(
+        catalog["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["key"] == key_c)
+    );
+
+    // Deleting weights requires the explicit key confirmation.
+    let res = srv
+        .client()
+        .post(format!(
+            "{}/v1/proxy/models/{key_c}/delete-weights",
+            srv.base
+        ))
+        .header("X-Freeside-Action", "model-delete-weights")
+        .json(&json!({"confirm": "wrong"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+
+    // The model must be removed first; delete-weights for an active model is
+    // rejected (it is not a removed catalog slot).
+    let res = srv
+        .client()
+        .post(format!(
+            "{}/v1/proxy/models/{key_a}/delete-weights",
+            srv.base
+        ))
+        .header("X-Freeside-Action", "model-delete-weights")
+        .json(&json!({"confirm": key_a}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 409);
+
+    // Logs carry the stable modelKey.
+    let res = srv.chat("a", json!({})).await;
+    assert_eq!(res.status(), 200);
+    let log = std::fs::read_to_string(srv._dir.path().join("freeside.log")).unwrap();
+    let start = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["event"] == "model.start")
+        .expect("model.start log");
+    assert_eq!(start["modelKey"], key_a);
 }

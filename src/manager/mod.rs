@@ -11,6 +11,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, oneshot, watch};
 
 mod downloads;
+mod models;
 mod prep;
 mod scheduler;
 mod state;
@@ -66,7 +67,7 @@ impl Manager {
         // Hintergrund-Writer für stats.jsonl + periodische Retention-Wartung;
         // der Request-Pfad macht keine Dateisystem-I/O mehr unter dem Lock.
         start_persistence(&stats);
-        let state = RouterState::new(cfg.models.len());
+        let state = RouterState::new(cfg.model_slots());
         let (shutdown, shutdown_keepalive) = watch::channel(ShutdownPhase::Running);
         let _ = tokio::task::spawn_blocking(crate::body::cleanup_stale_spools).await;
         let mgr = Arc::new(Self {
@@ -324,24 +325,26 @@ fn kill_process_group(pid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ListenConfig, Model, ShutdownConfig, SplashConfig, WireguardConfig};
+    use crate::config::{ListenConfig, ModelFile, ShutdownConfig, SplashConfig, WireguardConfig};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
     fn test_config(dir: &Path) -> Arc<Config> {
-        let model = Model {
-            key: 0,
-            name: "Model-A".into(),
-            id: "owner/Model-A".into(),
-            aliases: vec![],
-            args: vec![],
-            env: HashMap::new(),
-            created: 0.0,
-        };
-        let mut by_name = HashMap::new();
-        by_name.insert("Model-A".to_string(), 0usize);
+        let catalog = crate::catalog::Catalog::from_legacy(
+            dir.join("models.json"),
+            &[ModelFile {
+                id: "owner/Model-A".into(),
+                name: Some("Model-A".into()),
+                aliases: vec![],
+                args: vec![],
+                env: HashMap::new(),
+                created: None,
+            }],
+            None,
+        )
+        .unwrap();
         Arc::new(Config {
             config_path: dir.join("config.json"),
             listen: ListenConfig { port: 0 },
@@ -378,9 +381,7 @@ mod tests {
             dependencies: crate::config::DependenciesConfig {
                 splash_dir: dir.join("runtime/splash"),
             },
-            models: vec![model],
-            by_name,
-            default_model: 0,
+            catalog,
         })
     }
 

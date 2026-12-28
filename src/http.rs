@@ -1,5 +1,4 @@
 use crate::body::{ReceivedRequest, read_request_body};
-use crate::config::is_valid_splash_alias_name;
 use crate::error::ApiError;
 use crate::manager::{Lease, Manager, MetricsPatch, QueueKind};
 use crate::shutdown::{ShutdownPhase, shutting_down_error, wait_for_forced};
@@ -541,6 +540,139 @@ async fn handle_inner(
         return Ok(json_response(StatusCode::OK, ddns.config_json()));
     }
 
+    if path == "/v1/proxy/models" && method == Method::GET {
+        return Ok(json_response(
+            StatusCode::OK,
+            manager.catalog_models_json().await,
+        ));
+    }
+
+    if path == "/v1/proxy/models" && method == Method::POST {
+        if !local_listener || !allow_control {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "model management is only available on the local listener",
+            ));
+        }
+        if !has_action_header(&headers, "model-add") {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "missing X-Freeside-Action header",
+            ));
+        }
+        let limit = cfg.max_body_bytes.min(1024 * 1024);
+        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+        let input = crate::catalog::NewModel {
+            id: payload
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            name: payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            aliases: string_list(&payload, "aliases")?,
+            args: string_list(&payload, "args")?,
+            env: string_map(&payload, "env")?,
+            created: payload.get("created").and_then(Value::as_f64),
+        };
+        let make_default = payload
+            .get("default")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let created = manager.add_model(input).await?;
+        if make_default {
+            let slot = created["slot"].as_u64().unwrap_or(0) as usize;
+            let model = manager.set_default_model(slot).await?;
+            return Ok(json_response(StatusCode::CREATED, model));
+        }
+        return Ok(json_response(StatusCode::CREATED, created));
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/proxy/models/") {
+        let segments: Vec<&str> = rest.split('/').collect();
+        let key = percent_decode(segments[0]);
+        match (method.clone(), segments.as_slice()) {
+            (Method::POST, [_, "default"]) => {
+                require_model_control(local_listener, allow_control, &headers, "model-default")?;
+                let slot = cfg
+                    .catalog
+                    .model_by_key(&key)
+                    .map(|m| m.slot)
+                    .ok_or_else(|| ApiError::new(404, "model_not_found", "model not found"))?;
+                let model = manager.set_default_model(slot).await?;
+                return Ok(json_response(StatusCode::OK, model));
+            }
+            (Method::POST, [_, "rename"]) => {
+                require_model_control(local_listener, allow_control, &headers, "model-rename")?;
+                let slot = cfg
+                    .catalog
+                    .model_by_key(&key)
+                    .map(|m| m.slot)
+                    .ok_or_else(|| ApiError::new(404, "model_not_found", "model not found"))?;
+                let limit = cfg.max_body_bytes.min(1024 * 1024);
+                let payload =
+                    read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                let name = payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let aliases = if payload.get("aliases").is_some() {
+                    Some(string_list(&payload, "aliases")?)
+                } else {
+                    None
+                };
+                let model = manager.rename_model(slot, name, aliases).await?;
+                return Ok(json_response(StatusCode::OK, model));
+            }
+            (Method::DELETE, [_]) => {
+                require_model_control(local_listener, allow_control, &headers, "model-remove")?;
+                let slot = cfg
+                    .catalog
+                    .model_by_key(&key)
+                    .map(|m| m.slot)
+                    .ok_or_else(|| ApiError::new(404, "model_not_found", "model not found"))?;
+                let limit = cfg.max_body_bytes.min(1024 * 1024);
+                let payload =
+                    read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                let new_default = match payload.get("newDefault").and_then(Value::as_str) {
+                    Some(name) => Some(cfg.resolve_ref(name).ok_or_else(|| {
+                        ApiError::new(
+                            400,
+                            "model_not_found",
+                            "newDefault is not a configured model",
+                        )
+                    })?),
+                    None => None,
+                };
+                let model = manager.remove_model(slot, new_default).await?;
+                return Ok(json_response(StatusCode::OK, model));
+            }
+            (Method::POST, [_, "delete-weights"]) => {
+                require_model_control(
+                    local_listener,
+                    allow_control,
+                    &headers,
+                    "model-delete-weights",
+                )?;
+                let slot = cfg
+                    .catalog
+                    .slot_for_key(&key)
+                    .ok_or_else(|| ApiError::new(404, "model_not_found", "model not found"))?;
+                let limit = cfg.max_body_bytes.min(1024 * 1024);
+                let payload =
+                    read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                let confirmation = payload.get("confirm").and_then(Value::as_str).unwrap_or("");
+                let result = manager.delete_model_weights(slot, confirmation).await?;
+                return Ok(json_response(StatusCode::OK, result));
+            }
+            _ => {}
+        }
+    }
+
     if path == "/wireguard/status" && is_get {
         let status = crate::wireguard_admin::status_json(
             &cfg.wireguard_admin,
@@ -840,7 +972,7 @@ async fn handle_inner(
             .or_else(|| {
                 entries.iter().find(|e| {
                     e.get("id").and_then(|v| v.as_str())
-                        == Some(cfg.models[model_key].name.as_str())
+                        == Some(cfg.require_model(model_key).name.as_str())
                 })
             })
             .cloned()
@@ -867,7 +999,7 @@ async fn handle_inner(
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
         let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        let requested = control_model_name(&payload, &cfg.models[cfg.default_model].name);
+        let requested = control_model_name(&payload, &cfg.require_model(cfg.default_model()).name);
         let Some(model_key) = cfg.resolve(&requested) else {
             return Err(ApiError::model_not_found(&requested));
         };
@@ -892,7 +1024,7 @@ async fn handle_inner(
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
         let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        let requested = control_model_name(&payload, &cfg.models[cfg.default_model].name);
+        let requested = control_model_name(&payload, &cfg.require_model(cfg.default_model()).name);
         let Some(model_key) = cfg.resolve(&requested) else {
             return Err(ApiError::model_not_found(&requested));
         };
@@ -917,13 +1049,13 @@ async fn handle_inner(
         }
         let limit = cfg.max_body_bytes.min(1024 * 1024);
         let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        let requested = control_model_name(&payload, &cfg.models[cfg.default_model].name);
+        let requested = control_model_name(&payload, &cfg.require_model(cfg.default_model()).name);
         let Some(model_key) = cfg.resolve(&requested) else {
             return Err(ApiError::model_not_found(&requested));
         };
         let grant = manager.acquire(model_key, QueueKind::Switch).await?;
         drop(grant.lease);
-        let model = &cfg.models[model_key];
+        let model = &cfg.require_model(model_key);
         return Ok(json_response(
             StatusCode::OK,
             json!({
@@ -981,13 +1113,13 @@ async fn handle_inner(
     let streaming_body = received_body.scan.stream;
     let estimated_prompt_tokens = received_body.scan.estimated_prompt_tokens;
 
-    let mut response_model_name: Option<String> = None;
-    let mut request_rewrite: Option<String> = None;
+    let response_model_name: Option<String>;
+    let request_rewrite: Option<String>;
     let model_key;
     if let Some(requested) = &requested_model {
         let Some(key) = cfg.resolve(requested) else {
             let available = cfg
-                .models
+                .models()
                 .iter()
                 .map(|m| {
                     if m.aliases.is_empty() {
@@ -1008,20 +1140,19 @@ async fn handle_inner(
         };
         model_key = key;
         response_model_name = Some(requested.clone());
-        if !is_valid_splash_alias_name(requested) {
-            request_rewrite = Some(cfg.models[key].id.clone());
-        }
+        // Splash only knows the stable catalog key as served-model-name.
+        request_rewrite = Some(cfg.require_model(key).key.clone());
     } else {
         let current = {
             // current model if available, otherwise default
-            let inner_phase = manager.phase().await;
-            let _ = inner_phase;
             let (_, _, model) = manager.ready_info().await;
             model
                 .and_then(|name| cfg.resolve(&name))
-                .unwrap_or(cfg.default_model)
+                .unwrap_or(cfg.default_model())
         };
         model_key = current;
+        response_model_name = Some(cfg.require_model(current).name.clone());
+        request_rewrite = Some(cfg.require_model(current).key.clone());
     }
 
     if let Some(err) = manager.model_unavailable_error(model_key).await {
@@ -1041,18 +1172,22 @@ async fn handle_inner(
             "queue.wait",
             &format!(
                 "{} {} waited {} ms for {}",
-                method, path, queue_wait_ms as u64, cfg.models[model_key].name
+                method,
+                path,
+                queue_wait_ms as u64,
+                cfg.require_model(model_key).name
             ),
             crate::logger::Logger::with_fields(vec![
                 ("method", json!(method.as_str())),
                 ("path", json!(path)),
-                ("model", json!(cfg.models[model_key].name)),
+                ("model", json!(cfg.require_model(model_key).name)),
+                ("modelKey", json!(cfg.require_model(model_key).key)),
                 ("waitMs", json!(queue_wait_ms)),
             ]),
         );
     }
 
-    let upstream_model_id = cfg.models[model_key].id.clone();
+    let upstream_model_id = cfg.require_model(model_key).id.clone();
     let request_id = manager
         .begin_request(
             method.as_str(),
@@ -1099,7 +1234,8 @@ async fn forward(
     mut guard: FinishGuard,
 ) -> Result<Response<Body>, ApiError> {
     let cfg = manager.cfg.clone();
-    let upstream_model_id = cfg.models[model_key].id.clone();
+    let model = cfg.require_model(model_key);
+    let served_names = vec![model.key.clone(), model.id.clone()];
     let (forward_body, body_len) = body.into_forward_body(request_rewrite.as_deref()).await?;
     let pq = uri.path_and_query().map(|v| v.as_str()).unwrap_or("/");
     let url = format!("http://127.0.0.1:{}{pq}", cfg.splash.port);
@@ -1157,21 +1293,20 @@ async fn forward(
     let is_sse = content_type.contains("event-stream");
     let renaming = response_model_name
         .as_deref()
-        .map(|n| n != upstream_model_id)
+        .map(|n| !served_names.iter().any(|served| served == n))
         .unwrap_or(false);
 
     let rewrite = if renaming {
         response_model_name.as_ref().and_then(|to| {
             if is_sse {
-                Some(ResponseRewrite::Sse(SseLineRewriter::new(
-                    &upstream_model_id,
+                Some(ResponseRewrite::Sse(SseLineRewriter::new_any(
+                    &served_names,
                     to,
                 )))
             } else if content_type.contains("json") {
-                Some(ResponseRewrite::Json(JsonModelRewriter::replace_if_equals(
-                    &upstream_model_id,
-                    to,
-                )))
+                Some(ResponseRewrite::Json(
+                    JsonModelRewriter::replace_if_equals_any(&served_names, to),
+                ))
             } else {
                 None
             }
@@ -1513,6 +1648,80 @@ impl Stream for ObservedStream {
                 }
             }
         }
+    }
+}
+
+fn require_model_control(
+    local_listener: bool,
+    allow_control: bool,
+    headers: &HeaderMap,
+    action: &str,
+) -> Result<(), ApiError> {
+    if !local_listener || !allow_control {
+        return Err(ApiError::new(
+            403,
+            "forbidden",
+            "model management is only available on the local listener",
+        ));
+    }
+    if !has_action_header(headers, action) {
+        return Err(ApiError::new(
+            403,
+            "forbidden",
+            "missing X-Freeside-Action header",
+        ));
+    }
+    Ok(())
+}
+
+fn string_list(payload: &Value, field: &str) -> Result<Vec<String>, ApiError> {
+    match payload.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_string).ok_or_else(|| {
+                    ApiError::new(
+                        400,
+                        "invalid_request_error",
+                        format!("{field} must be a list of strings"),
+                    )
+                })
+            })
+            .collect(),
+        Some(_) => Err(ApiError::new(
+            400,
+            "invalid_request_error",
+            format!("{field} must be a list of strings"),
+        )),
+    }
+}
+
+fn string_map(
+    payload: &Value,
+    field: &str,
+) -> Result<std::collections::HashMap<String, String>, ApiError> {
+    match payload.get(field) {
+        None | Some(Value::Null) => Ok(std::collections::HashMap::new()),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(k, v)| {
+                v.as_str()
+                    .map(|s| (k.clone(), s.to_string()))
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            400,
+                            "invalid_request_error",
+                            format!("{field} must be an object of strings"),
+                        )
+                    })
+            })
+            .collect(),
+        Some(_) => Err(ApiError::new(
+            400,
+            "invalid_request_error",
+            format!("{field} must be an object of strings"),
+        )),
     }
 }
 

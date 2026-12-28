@@ -1,8 +1,9 @@
+use crate::catalog::{Catalog, NewModel};
 use crate::ddns::{DdnsConfig, DdnsFile};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
@@ -182,6 +183,8 @@ pub struct ConfigFile {
     pub splash: SplashFile,
     #[serde(default)]
     pub max_body_bytes: Option<SizeSpec>,
+    /// Deprecated: models live in `models.json`. Kept only so existing
+    /// installations can migrate on first start.
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
@@ -190,6 +193,8 @@ pub struct ConfigFile {
     pub ddns: Option<DdnsFile>,
     #[serde(default)]
     pub dependencies: Option<DependenciesFile>,
+    /// Deprecated legacy model list (migrated to `models.json`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelFile>,
 }
 
@@ -239,7 +244,7 @@ impl DependenciesConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Config {
     pub config_path: PathBuf,
     pub listen: ListenConfig,
@@ -250,9 +255,7 @@ pub struct Config {
     pub shutdown: ShutdownConfig,
     pub ddns: DdnsConfig,
     pub dependencies: DependenciesConfig,
-    pub models: Vec<Model>,
-    pub by_name: HashMap<String, usize>,
-    pub default_model: usize,
+    pub catalog: Catalog,
 }
 
 #[derive(Debug, Clone)]
@@ -358,7 +361,12 @@ pub struct SplashConfig {
 
 #[derive(Debug, Clone)]
 pub struct Model {
-    pub key: usize,
+    /// Stable, never-reused catalog key (also used as Splash served-model-name
+    /// and in log/stat records).
+    pub key: String,
+    /// Runtime slot index (stable for the lifetime of the process and across
+    /// restarts because removed catalog entries stay as tombstones).
+    pub slot: usize,
     pub name: String,
     pub id: String,
     pub aliases: Vec<String>,
@@ -612,59 +620,17 @@ impl Config {
             enabled: wireguard_admin_file.enabled.unwrap_or(wg_file.enabled),
         };
 
-        if cfg.models.is_empty() {
-            bail!("models must be a non-empty list");
-        }
-        let mut models = Vec::with_capacity(cfg.models.len());
-        let mut by_name = HashMap::new();
-        for (i, m) in cfg.models.iter().enumerate() {
-            if m.id.trim().is_empty() {
-                bail!("models[{i}].id is missing or empty");
+        let catalog_path = Catalog::path_for_state_dir(&state_dir);
+        let catalog = match Catalog::load(catalog_path.clone())? {
+            Some(catalog) => catalog,
+            None if !cfg.models.is_empty() => {
+                Catalog::from_legacy(catalog_path, &cfg.models, cfg.default_model.as_deref())?
             }
-            let name = m.name.clone().unwrap_or_else(|| m.id.clone());
-            if name.trim().is_empty() {
-                bail!("models[{i}].name must be a non-empty string");
-            }
-            for a in &m.aliases {
-                if a.trim().is_empty() {
-                    bail!("models[{i}].aliases must be a list of non-empty strings");
-                }
-            }
-            if let Some(c) = m.created
-                && !c.is_finite()
-            {
-                bail!("models[{i}].created must be a number (Unix time)");
-            }
-            let model = Model {
-                key: i,
-                name: name.clone(),
-                id: m.id.clone(),
-                aliases: m.aliases.clone(),
-                args: m.args.clone(),
-                env: m.env.clone(),
-                created: m.created.unwrap_or(0.0),
-            };
-            let mut accepted: Vec<String> = vec![name];
-            accepted.extend(m.aliases.iter().cloned());
-            let mut seen_here = HashSet::new();
-            for a in accepted {
-                if !seen_here.insert(a.clone()) {
-                    continue;
-                }
-                if by_name.insert(a.clone(), model.key).is_some() {
-                    bail!("Model name or alias \"{a}\" is used multiple times (must be unique)");
-                }
-            }
-            models.push(model);
-        }
-
-        let default_name = cfg
-            .default_model
-            .clone()
-            .unwrap_or_else(|| models[0].name.clone());
-        let default_model = *by_name.get(&default_name).ok_or_else(|| {
-            anyhow!("defaultModel \"{default_name}\" does not match any model or alias")
-        })?;
+            None => bail!(
+                "No models configured: create {} (e.g. with `freeside models add`) or declare legacy models[] in config.json once for migration",
+                catalog_path.display()
+            ),
+        };
 
         let max_body_bytes = match &cfg.max_body_bytes {
             Some(s) => parse_size(s)?,
@@ -715,14 +681,76 @@ impl Config {
             shutdown: ShutdownConfig { grace_ms },
             ddns,
             dependencies: DependenciesConfig::from_file(cfg.dependencies.as_ref()),
-            models,
-            by_name,
-            default_model,
+            catalog,
         })
     }
 
     pub fn resolve(&self, name: &str) -> Option<usize> {
-        self.by_name.get(name).copied()
+        self.catalog.resolve(name)
+    }
+
+    /// Resolves a model by client name/alias or by its stable catalog key.
+    pub fn resolve_ref(&self, value: &str) -> Option<usize> {
+        self.resolve(value)
+            .or_else(|| self.model_by_key(value).map(|m| m.slot))
+    }
+
+    pub fn model(&self, slot: usize) -> Option<std::sync::Arc<Model>> {
+        self.catalog.model(slot)
+    }
+
+    pub fn require_model(&self, slot: usize) -> std::sync::Arc<Model> {
+        self.catalog
+            .model(slot)
+            .unwrap_or_else(|| panic!("unknown or removed model slot {slot}"))
+    }
+
+    pub fn models(&self) -> Vec<std::sync::Arc<Model>> {
+        self.catalog.models()
+    }
+
+    pub fn model_slots(&self) -> usize {
+        self.catalog.slots_len()
+    }
+
+    pub fn model_by_key(&self, key: &str) -> Option<std::sync::Arc<Model>> {
+        self.catalog.model_by_key(key)
+    }
+
+    pub fn default_model(&self) -> usize {
+        self.catalog.default_slot()
+    }
+
+    pub fn default_model_name(&self) -> String {
+        self.catalog
+            .default_model()
+            .map(|m| m.name.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn add_model(&self, input: NewModel) -> Result<std::sync::Arc<Model>> {
+        self.catalog.add(input)
+    }
+
+    pub fn remove_model(
+        &self,
+        slot: usize,
+        new_default: Option<usize>,
+    ) -> Result<std::sync::Arc<Model>> {
+        self.catalog.remove(slot, new_default)
+    }
+
+    pub fn set_default_model(&self, slot: usize) -> Result<std::sync::Arc<Model>> {
+        self.catalog.set_default(slot)
+    }
+
+    pub fn rename_model(
+        &self,
+        slot: usize,
+        name: Option<String>,
+        aliases: Option<Vec<String>>,
+    ) -> Result<std::sync::Arc<Model>> {
+        self.catalog.rename(slot, name, aliases)
     }
 }
 
@@ -843,8 +871,8 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
         let cfg = Config::load(&path).unwrap();
-        assert_eq!(cfg.models.len(), 2);
-        assert_eq!(cfg.default_model, 0);
+        assert_eq!(cfg.models().len(), 2);
+        assert_eq!(cfg.default_model(), 0);
         assert_eq!(cfg.resolve("a"), Some(0));
         assert_eq!(cfg.resolve("B"), Some(1));
         assert_eq!(cfg.max_body_bytes, 128 * 1024 * 1024);

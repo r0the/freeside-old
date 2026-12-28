@@ -5,10 +5,16 @@
 | `POST /v1/chat/completions` | Resolve the model from `model`, start/switch Splash, forward the request (including SSE streaming). Without `model`: running model or `defaultModel`. |
 | `POST /v1/completions` | Same as `/v1/chat/completions` for legacy completions. |
 | `POST /v1/responses` | Same as `/v1/chat/completions` for the Responses API. |
-| `GET /v1/models` | Configured models (each with its `aliases`) plus live metadata of the loaded model; unconfigured entries reported by Splash are appended as live entries (`configured: false`). |
+| `GET /v1/models` | Configured models (each with its `aliases`, `modelKey`) plus live metadata of the loaded model; unconfigured entries reported by Splash are appended as live entries (`configured: false`). |
 | `GET /v1/models/{id}` | Single configured model entry by name, upstream ID or alias (URL-encoded); live unconfigured entries are only listed by `GET /v1/models`. |
 | `POST /v1/proxy/switch` | Requires header `X-Freeside-Action: switch` (local listener and allowed WireGuard sources); body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): preload/switch the model. |
 | `POST /v1/proxy/download` | Requires header `X-Freeside-Action: download` (local listener and allowed WireGuard sources); body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): starts a separate Splash preparation process and returns `202 Accepted`. |
+| `GET /v1/proxy/models` | Model catalog (`models.json`): active models with their stable `key` and `default` flag and removed-entry tombstones. |
+| `POST /v1/proxy/models` | Local listener only; requires `X-Freeside-Action: model-add`; body `{"id":"…","name":"…","aliases":[…],"args":[…],"env":{…},"default":false}`; adds a model and returns `201 Created` with its generated `key`. |
+| `POST /v1/proxy/models/{key}/default` | Local listener only; requires `X-Freeside-Action: model-default`; sets the default model. |
+| `POST /v1/proxy/models/{key}/rename` | Local listener only; requires `X-Freeside-Action: model-rename`; body `{"name":"…","aliases":[…]}`; renames a model without changing its `key`. |
+| `DELETE /v1/proxy/models/{key}` | Local listener only; requires `X-Freeside-Action: model-remove`; body optional `{"newDefault":"<key|name>"}`; removes the entry from the catalog (keeps weights, leaves a tombstone). Refuses while loaded/preparing/busy or when the default model has no replacement. |
+| `POST /v1/proxy/models/{key}/delete-weights` | Local listener only; requires `X-Freeside-Action: model-delete-weights`; body `{"confirm":"<key>"}`; deletes weights of a previously removed entry. Refuses active entries, shared upstream IDs and models in use. |
 | `POST /v1/proxy/download/cancel` | Requires header `X-Freeside-Action: cancel` (local listener and allowed WireGuard sources); body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): cancels a running check/download until finalization begins and returns `202 Accepted`; partial cache data is kept. |
 | `GET /v1/responses/{id}` | Resolved/forwarded like a request without `model` (running model or `defaultModel`, started/switched as needed). |
 | `DELETE /v1/responses/{id}` | Resolved/forwarded like a request without `model` (running model or `defaultModel`, started/switched as needed). |

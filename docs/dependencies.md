@@ -19,7 +19,7 @@ never invokes a package manager.
 | `freeside deps update [ARCHIVE]` | Install a new payload version, verify it, then remove the superseded versions (keeps them if the new payload is incomplete). |
 | `freeside deps remove VERSION` | Remove an installed payload (the data directory is kept). |
 | `freeside deps models` | List the local models and their sizes. |
-| `freeside deps models remove ID` | Remove a model's store selection first, then only the cache snapshots/blobs no other selection pins (`pin-owners`). |
+| `freeside deps models remove ID` | Remove a model's store selection first, then only the cache snapshots/blobs no other selection pins (`pin-owners`). Asks for confirmation first (`--yes` for scripts); prefer `freeside models remove` + `delete-weights` for the catalog. |
 
 The output adapter accepts Splash **1.9 and newer** (`major.minor >= 1.9`,
 `src/runtime.rs::version_supported`). `doctor` and `deps doctor` report older

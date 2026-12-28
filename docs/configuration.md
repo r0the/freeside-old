@@ -30,15 +30,10 @@ Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 | `ddns.ipCheckUrl` | – | `https://` URL returning the current public IP as plain text. |
 | `ddns.intervalSeconds` | `300` | Check interval in seconds. The last reported IP is stored in `ddns.json` next to the state file. |
 | `splash.logFile` | `~/Library/Logs/Freeside/freeside.log` | JSON Lines log; `null` disables file logging. |
-| `splash.stateFile` | `~/Library/Application Support/Freeside/state.json` | PID/model of the running instance; `stats.jsonl`, `ddns.json`, `wireguard.json` and `freeside.lock` live alongside it (written with mode `0600`). |
+| `splash.stateFile` | `~/Library/Application Support/Freeside/state.json` | PID/model of the running instance; `models.json`, `stats.jsonl`, `ddns.json`, `wireguard.json`, `wireguard-peers.json` and `freeside.lock` live alongside it (written with mode `0600`). |
 | `splash.env` | `{}` | Additional environment variables for Splash. `SPLASH_API_KEY` is reserved and always overwritten by the generated internal key. |
 | `dependencies.splashDir` | `~/Library/Application Support/Freeside/runtime/splash` | Where bundled Splash payloads are installed. |
 | `maxBodyBytes` | `"128M"` | Maximum request body size (number or `K`/`M`/`G`). |
-| `defaultModel` | first model name | Model for requests without `model`. |
-| `models[].name` / `models[].id` | `id` / – | Client name and Hugging Face ID for `splash serve --model`. |
-| `models[].aliases` | `[]` | Alternative client names. |
-| `models[].args` / `models[].env` | `[]` / `{}` | Model-specific arguments/environment. |
-| `models[].created` | `0` | Unix time for `/v1/models`. |
 
 Unknown configuration keys are rejected with an error naming the field, so a
 misspelled setting is never silently ignored. The internal Splash API key is
@@ -46,10 +41,40 @@ generated automatically for every server process and cannot be configured:
 `splash.apiKey` is rejected as an unknown field, and `SPLASH_API_KEY` from the
 environment is ignored.
 
-Model names and aliases must be unique. Names containing whitespace or URL
-characters are not passed to Splash as `--served-model-name`; instead,
-Freeside rewrites the `model` field in the request body to the real model ID
-and renames the response back.
+Models are configured in the server-managed `models.json` next to the state
+file, not in `config.json`. Model names and aliases must be unique there.
+Freeside passes the model's stable `key` as Splash's single
+`--served-model-name`, rewrites the `model` field in requests to that key and
+rewrites responses back to the client-facing name or alias.
+
+## Model catalog (`models.json`)
+
+The catalog is the single source of truth for models and is managed by
+`freeside models …` or the local model-management API (see
+[api.md](api.md)). Fields:
+
+| Field | Meaning |
+| --- | --- |
+| `defaultModel` | Stable key of the model used when a request has no `model`. |
+| `models[].key` | Stable, unique, never-reused identifier (also used in logs as `modelKey`, in stats and as Splash `served-model-name`). Generated on add; survives renames. |
+| `models[].id` | Hugging Face model ID for `splash serve --model`. |
+| `models[].name` / `models[].aliases` | Client-facing name and alternative names. |
+| `models[].args` / `models[].env` | Model-specific arguments/environment. |
+| `models[].created` | Unix time for `/v1/models`. |
+| `models[].deletedAt` | Present on removed entries (tombstones); these stay in the file so keys are never reused and old log/stat references remain resolvable. |
+
+Removing a catalog entry (`freeside models remove` or `DELETE
+/v1/proxy/models/{key}`) keeps the weights and refuses while the model is
+loaded, preparing, has running requests or is the default model (pass a new
+default or choose one explicitly). Deleting weights is a separate, explicitly
+confirmed action (`freeside models delete-weights <key>` or
+`POST /v1/proxy/models/{key}/delete-weights` with `{"confirm":"<key>"}`); it is
+only allowed for removed entries, refuses shared upstream IDs still used by an
+active entry, and asks for confirmation in the CLI unless `--yes` is given.
+
+Legacy `models[]` and `defaultModel` in `config.json` are migrated once into
+`models.json` on first server start (or on the first offline `freeside models`
+change) and ignored afterwards; the server never rewrites `config.json`.
 
 ## Configuration ownership and reloading
 
@@ -77,8 +102,10 @@ operation.
 **What is reloaded live:** DynDNS configuration, WireGuard operator settings
 and the managed peer/key files are re-read on `SIGHUP` and the tunnel helper is
 updated (`DDNS` applies live; WireGuard listener fields `enabled`, `bind`,
-`port`, `allowedCidrs` still require a server restart). Startup-only settings
-(`listen`, `splash`, `maxBodyBytes`) always require a restart.
+`port`, `allowedCidrs` still require a server restart). Model catalog changes
+applied through `freeside models` / the local model API take effect live in the
+running server; manual edits of `models.json` require a restart. Startup-only
+settings (`listen`, `splash`, `maxBodyBytes`) always require a restart.
 
 **Server-managed resources** are not stored in `config.json`:
 
@@ -89,10 +116,8 @@ updated (`DDNS` applies live; WireGuard listener fields `enabled`, `bind`,
   `wireguard.peers[]` in `config.json` is migrated once at startup and ignored
   afterwards (the server does not rewrite `config.json` to remove it).
 - `wireguard.json` holds the server/peer private keys.
-- Curated models remain in `config.json` (`models[]`). If a future feature
-  adds models at runtime, those definitions belong in a server-managed file
-  (planned `models.json`, later SQLite) rather than in `config.json`; the
-  operator model list stays the base and wins on name conflicts.
+- `models.json` holds the model catalog (definitions, stable keys and
+  removed-entry tombstones). It is written atomically with mode `0600`.
 
 HTTP write endpoints for host configuration no longer exist:
 `POST /v1/proxy/wireguard/config` and `POST /v1/proxy/ddns` return `404`.

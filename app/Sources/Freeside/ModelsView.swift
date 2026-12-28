@@ -1,0 +1,725 @@
+import FreesideCore
+import SwiftUI
+
+/// Model catalog management for the local server (`models.json`):
+/// add, rename, set default, remove from catalog, and explicitly delete
+/// weights of removed entries. Mutation endpoints are local-listener-only.
+struct ModelsView: View {
+    @EnvironmentObject private var localServer: LocalServerViewModel
+
+    @State private var showingAdd = false
+    @State private var renameTarget: CatalogModel?
+    @State private var removeTarget: CatalogModel?
+    @State private var deleteWeightsTarget: RemovedCatalogModel?
+
+    private var catalog: ModelCatalog? { localServer.modelCatalog }
+
+    var body: some View {
+        ScrollView {
+            GlassEffectContainer(spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
+                    introPanel
+                    if let error = localServer.modelCatalogError {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    if let message = localServer.modelCatalogMessage {
+                        Label(message, systemImage: "checkmark.circle")
+                            .foregroundStyle(.green)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    catalogPanel
+                    if let removed = catalog?.removed, !removed.isEmpty {
+                        removedPanel(removed)
+                    }
+                }
+                .frame(maxWidth: 900, alignment: .leading)
+            }
+            .padding()
+        }
+        .navigationTitle("Modelle")
+        .task {
+            await localServer.loadModelCatalog()
+        }
+        .onAppear {
+            localServer.clearModelCatalogFeedback()
+        }
+        .sheet(isPresented: $showingAdd) {
+            AddModelSheet()
+        }
+        .sheet(item: $renameTarget) { model in
+            RenameModelSheet(model: model)
+        }
+        .sheet(item: $removeTarget) { model in
+            RemoveModelSheet(model: model)
+        }
+        .sheet(item: $deleteWeightsTarget) { model in
+            DeleteWeightsSheet(model: model)
+        }
+    }
+
+    // MARK: - Intro
+
+    private var introPanel: some View {
+        GlassPanel(
+            title: "Modellverwaltung",
+            subtitle: catalog.map { "\($0.models.count) Modelle" }
+        ) {
+            Text(
+                "Der Katalog liegt in models.json. Jedes Modell hat einen stabilen Key, der bei Umbenennungen erhalten bleibt und in Logs und Statistiken als modelKey auftaucht."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            if let defaultModel = catalog?.defaultModel {
+                Text("Standardmodell-Key: \(defaultModel)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if !localServer.isRunning {
+                Label(
+                    "Der lokale Server muss laufen, um Modelle zu verwalten.",
+                    systemImage: "server.rack"
+                )
+                .font(.callout)
+                .foregroundStyle(.orange)
+            }
+            if !localServer.canManage {
+                Label(
+                    "Der lokale Server läuft unter einem anderen Benutzer und kann hier nicht verwaltet werden.",
+                    systemImage: "person.crop.circle.badge.exclamationmark"
+                )
+                .font(.callout)
+                .foregroundStyle(.orange)
+            }
+            Divider()
+            HStack(spacing: 8) {
+                Button {
+                    Task { await localServer.loadModelCatalog() }
+                } label: {
+                    Label("Aktualisieren", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.glass)
+                .disabled(localServer.modelCatalogBusy)
+
+                Button {
+                    localServer.clearModelCatalogFeedback()
+                    showingAdd = true
+                } label: {
+                    Label("Modell hinzufügen", systemImage: "plus")
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(
+                    !localServer.isRunning
+                        || !localServer.canManage
+                        || localServer.modelCatalogBusy
+                )
+            }
+        }
+    }
+
+    // MARK: - Active models
+
+    private var catalogPanel: some View {
+        let models = catalog?.models ?? []
+        return GlassPanel(title: "Modelle", subtitle: "\(models.count) aktiv") {
+            if localServer.modelCatalog == nil {
+                Text(
+                    localServer.isRunning
+                        ? "Katalog wird geladen …"
+                        : "Server nicht gestartet."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            } else if models.isEmpty {
+                Text("Keine Modelle im Katalog.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(models) { model in
+                        modelRow(model, total: models.count)
+                        if model.key != models.last?.key {
+                            Divider()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func modelRow(_ model: CatalogModel, total: Int) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(model.name)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                if model.isDefault {
+                    StatusBadge(text: "Standard", tone: .accent)
+                }
+                Spacer(minLength: 8)
+                Text("Key \(model.key)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Text(model.modelID)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            if !model.aliases.isEmpty {
+                Text("Aliase: \(model.aliases.joined(separator: ", "))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if !model.args.isEmpty || !model.env.isEmpty {
+                let parts = [
+                    model.args.isEmpty ? nil : "Args: \(model.args.joined(separator: " "))",
+                    model.env.isEmpty
+                        ? nil
+                        : "Env: \(model.env.keys.sorted().joined(separator: ", "))",
+                ].compactMap { $0 }
+                Text(parts.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            HStack(spacing: 8) {
+                if !model.isDefault {
+                    Button {
+                        localServer.clearModelCatalogFeedback()
+                        Task { await localServer.setDefaultModel(key: model.key) }
+                    } label: {
+                        Label("Als Standard", systemImage: "star")
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(
+                        !localServer.canManage
+                            || !localServer.isRunning
+                            || localServer.modelCatalogBusy
+                    )
+                }
+                Button {
+                    localServer.clearModelCatalogFeedback()
+                    renameTarget = model
+                } label: {
+                    Label("Umbenennen", systemImage: "pencil")
+                }
+                .buttonStyle(.glass)
+                .disabled(
+                    !localServer.canManage
+                        || !localServer.isRunning
+                        || localServer.modelCatalogBusy
+                )
+                Button(role: .destructive) {
+                    localServer.clearModelCatalogFeedback()
+                    removeTarget = model
+                } label: {
+                    Label("Entfernen", systemImage: "trash")
+                }
+                .buttonStyle(.glass)
+                .disabled(
+                    !localServer.canManage
+                        || !localServer.isRunning
+                        || localServer.modelCatalogBusy
+                        || total <= 1
+                )
+                Spacer(minLength: 0)
+            }
+            .controlSize(.small)
+        }
+    }
+
+    // MARK: - Removed entries
+
+    private func removedPanel(_ removed: [RemovedCatalogModel]) -> some View {
+        GlassPanel(title: "Entfernte Einträge", subtitle: "\(removed.count)") {
+            Text(
+                "Entfernte Einträge bleiben als Tombstones erhalten, damit Keys nie wiederverwendet werden. Ihre Gewichte können hier nach ausdrücklicher Bestätigung gelöscht werden."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(removed) { model in
+                    removedRow(model)
+                    if model.key != removed.last?.key {
+                        Divider()
+                    }
+                }
+            }
+        }
+    }
+
+    private func removedRow(_ model: RemovedCatalogModel) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(model.name)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                StatusBadge(text: "entfernt", tone: .warn)
+                Spacer(minLength: 8)
+                Text("Key \(model.key)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Text(model.modelID)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            HStack(spacing: 8) {
+                if let deletedAt = model.deletedAt {
+                    Text("Entfernt \(formatDateTime(deletedAt))")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 8)
+                Button(role: .destructive) {
+                    localServer.clearModelCatalogFeedback()
+                    deleteWeightsTarget = model
+                } label: {
+                    Label("Gewichte löschen …", systemImage: "trash.slash")
+                }
+                .buttonStyle(.glass)
+                .disabled(
+                    !localServer.canManage
+                        || !localServer.isRunning
+                        || localServer.modelCatalogBusy
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Add sheet
+
+private struct AddModelSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var localServer: LocalServerViewModel
+
+    @State private var id = ""
+    @State private var name = ""
+    @State private var aliasesText = ""
+    @State private var argsText = ""
+    @State private var envText = ""
+    @State private var makeDefault = false
+    @State private var localError: String?
+    @State private var submitting = false
+
+    private var canSubmit: Bool {
+        !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !submitting
+            && !localServer.modelCatalogBusy
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Modell hinzufügen")
+                .font(.headline)
+            Text(
+                "Das Modell wird in models.json aufgenommen und erhält automatisch einen stabilen Key. Die Gewichte werden nicht sofort geladen; die Verfügbarkeit wird im Hintergrund geprüft."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            sheetField("Modell-ID (Hugging Face)", text: $id, prompt: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL")
+            sheetField("Anzeigename (optional)", text: $name, prompt: "Qwen4-35B-A3B")
+            sheetField("Aliase (kommagetrennt)", text: $aliasesText, prompt: "qwen, q4")
+            sheetEditor(
+                "Zusätzliche Argumente (eine Zeile pro Argument)",
+                text: $argsText,
+                placeholder: "--lora ~/.local/share/freeside/loras/german"
+            )
+            sheetEditor(
+                "Umgebungsvariablen (eine Zeile KEY=VALUE)",
+                text: $envText,
+                placeholder: "HF_HOME=~/.cache/huggingface"
+            )
+            Toggle("Als Standardmodell verwenden", isOn: $makeDefault)
+                .toggleStyle(.switch)
+            if let localError {
+                Label(localError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                Button("Abbrechen") { dismiss() }
+                    .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Hinzufügen") {
+                    Task { await submit() }
+                }
+                .buttonStyle(.glassProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSubmit)
+            }
+        }
+        .padding()
+        .frame(width: 520)
+    }
+
+    private func submit() async {
+        localError = nil
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else {
+            localError = "Modell-ID darf nicht leer sein."
+            return
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aliases = aliasesText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let args = argsText
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let (env, envError) = parseEnv(envText)
+        if let envError {
+            localError = envError
+            return
+        }
+        submitting = true
+        defer { submitting = false }
+        let request = ModelAddRequest(
+            id: trimmedID,
+            name: trimmedName.isEmpty ? nil : trimmedName,
+            aliases: aliases,
+            args: args,
+            env: env,
+            makeDefault: makeDefault
+        )
+        if await localServer.addModel(request) {
+            dismiss()
+        } else {
+            localError = localServer.modelCatalogError ?? "Modell konnte nicht hinzugefügt werden."
+        }
+    }
+}
+
+// MARK: - Rename sheet
+
+private struct RenameModelSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var localServer: LocalServerViewModel
+
+    let model: CatalogModel
+    @State private var name: String
+    @State private var aliasesText: String
+    @State private var localError: String?
+    @State private var submitting = false
+
+    init(model: CatalogModel) {
+        self.model = model
+        _name = State(initialValue: model.name)
+        _aliasesText = State(initialValue: model.aliases.joined(separator: ", "))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Modell umbenennen")
+                .font(.headline)
+            Text("Key \(model.key) bleibt unverändert; Logs und Statistiken behalten ihre Zuordnung.")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            sheetField("Anzeigename", text: $name, prompt: "Anzeigename")
+            sheetField("Aliase (kommagetrennt)", text: $aliasesText, prompt: "alias1, alias2")
+            Text("Aliase leer lassen, um alle zu entfernen.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            if let localError {
+                Label(localError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                Button("Abbrechen") { dismiss() }
+                    .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Speichern") {
+                    Task { await submit() }
+                }
+                .buttonStyle(.glassProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || submitting
+                        || localServer.modelCatalogBusy
+                )
+            }
+        }
+        .padding()
+        .frame(width: 460)
+    }
+
+    private func submit() async {
+        localError = nil
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            localError = "Anzeigename darf nicht leer sein."
+            return
+        }
+        let aliases = aliasesText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        submitting = true
+        defer { submitting = false }
+        if await localServer.renameModel(key: model.key, name: trimmedName, aliases: aliases) {
+            dismiss()
+        } else {
+            localError = localServer.modelCatalogError ?? "Modell konnte nicht umbenannt werden."
+        }
+    }
+}
+
+// MARK: - Remove sheet
+
+private struct RemoveModelSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var localServer: LocalServerViewModel
+
+    let model: CatalogModel
+    @State private var newDefaultKey = ""
+    @State private var localError: String?
+    @State private var submitting = false
+
+    private var candidates: [CatalogModel] {
+        (localServer.modelCatalog?.models ?? []).filter { $0.key != model.key }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Modell entfernen?")
+                .font(.headline)
+            Text("\(model.name) (\(model.modelID)) wird aus dem Katalog entfernt. Der Eintrag bleibt als Tombstone erhalten; die Gewichte werden nicht gelöscht.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Key \(model.key)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            if model.isDefault {
+                if candidates.isEmpty {
+                    Label(
+                        "Das letzte Modell kann nicht entfernt werden. Füge zuerst ein weiteres Modell hinzu.",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Neues Standardmodell")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Picker("Neues Standardmodell", selection: $newDefaultKey) {
+                            ForEach(candidates) { candidate in
+                                Text(candidate.name).tag(candidate.key)
+                            }
+                        }
+                        .labelsHidden()
+                        .onAppear {
+                            if newDefaultKey.isEmpty {
+                                newDefaultKey = candidates.first?.key ?? ""
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("Die Gewichte bleiben erhalten und können anschließend unter „Entfernte Einträge“ nach Bestätigung gelöscht werden.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let localError {
+                Label(localError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                Button("Abbrechen") { dismiss() }
+                    .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(role: .destructive) {
+                    Task { await submit() }
+                } label: {
+                    Text("Aus Katalog entfernen")
+                }
+                .buttonStyle(.glass)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    submitting
+                        || localServer.modelCatalogBusy
+                        || (model.isDefault && newDefaultKey.isEmpty)
+                )
+            }
+        }
+        .padding()
+        .frame(width: 460)
+    }
+
+    private func submit() async {
+        localError = nil
+        submitting = true
+        defer { submitting = false }
+        let newDefault = model.isDefault ? newDefaultKey : nil
+        if await localServer.removeModel(key: model.key, newDefault: newDefault) {
+            dismiss()
+        } else {
+            localError = localServer.modelCatalogError ?? "Modell konnte nicht entfernt werden."
+        }
+    }
+}
+
+// MARK: - Delete weights sheet
+
+private struct DeleteWeightsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var localServer: LocalServerViewModel
+
+    let model: RemovedCatalogModel
+    @State private var confirmation = ""
+    @State private var localError: String?
+    @State private var submitting = false
+
+    private var matchesKey: Bool {
+        confirmation.trimmingCharacters(in: .whitespacesAndNewlines) == model.key
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Gewichte endgültig löschen?", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline)
+                .foregroundStyle(.red)
+            Text(
+                "Die Gewichte von \(model.name) (\(model.modelID)) werden aus dem Splash-Model-Store und dem HuggingFace-Cache entfernt, soweit sie nicht mehr von anderen Modellen geteilt werden. Das ist nicht rückgängig zu machen."
+            )
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+            Text("Key: \(model.key)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Zur Bestätigung den Key eingeben")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField(model.key, text: $confirmation)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospaced())
+                    .autocorrectionDisabled()
+            }
+            Text("Wenn ein anderes aktives Modell dieselbe Modell-ID nutzt, lehnt der Server das Löschen ab.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            if let localError {
+                Label(localError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                Button("Abbrechen") { dismiss() }
+                    .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(role: .destructive) {
+                    Task { await submit() }
+                } label: {
+                    Text("Gewichte löschen")
+                }
+                .buttonStyle(.glass)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!matchesKey || submitting || localServer.modelCatalogBusy)
+            }
+        }
+        .padding()
+        .frame(width: 500)
+    }
+
+    private func submit() async {
+        localError = nil
+        submitting = true
+        defer { submitting = false }
+        if await localServer.deleteModelWeights(key: model.key) {
+            dismiss()
+        } else {
+            localError = localServer.modelCatalogError ?? "Gewichte konnten nicht gelöscht werden."
+        }
+    }
+}
+
+// MARK: - Helpers
+
+private func sheetField(_ label: String, text: Binding<String>, prompt: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+        Text(label)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+        TextField(prompt, text: text)
+            .textFieldStyle(.roundedBorder)
+            .autocorrectionDisabled()
+    }
+}
+
+private func sheetEditor(_ label: String, text: Binding<String>, placeholder: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+        Text(label)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+        TextEditor(text: text)
+            .font(.caption.monospaced())
+            .frame(height: 56)
+            .overlay(alignment: .topLeading) {
+                if text.wrappedValue.isEmpty {
+                    Text(placeholder)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 4)
+                        .padding(.leading, 5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(.secondary.opacity(0.3))
+            )
+    }
+}
+
+private func parseEnv(_ text: String) -> ([String: String], String?) {
+    var env: [String: String] = [:]
+    for (index, rawLine) in text.split(whereSeparator: \.isNewline).enumerated() {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.isEmpty { continue }
+        guard let equals = line.firstIndex(of: "=") else {
+            return ([:], "Zeile \(index + 1): erwartet KEY=VALUE.")
+        }
+        let key = line[..<equals].trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = line[line.index(after: equals)...]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            return ([:], "Zeile \(index + 1): KEY darf nicht leer sein.")
+        }
+        env[key] = value
+    }
+    return (env, nil)
+}

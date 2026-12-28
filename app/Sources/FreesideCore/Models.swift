@@ -95,6 +95,7 @@ public struct Availability: Decodable, Sendable {
 public struct StatusModel: Decodable, Sendable {
     public var name: String
     public var id: String?
+    public var modelKey: String?
     public var upstreamId: String?
     public var state: String?
     public var current: Bool?
@@ -109,7 +110,7 @@ public struct StatusModel: Decodable, Sendable {
     public var identifier: String { id ?? name }
 
     enum CodingKeys: String, CodingKey {
-        case name, id, upstreamId, state, current, active, availability
+        case name, id, modelKey, upstreamId, state, current, active, availability
         case configured, lora, aliases, lastError
         case isDefault = "default"
     }
@@ -118,6 +119,7 @@ public struct StatusModel: Decodable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         id = try c.decodeIfPresent(String.self, forKey: .id)
+        modelKey = try c.decodeIfPresent(String.self, forKey: .modelKey)
         upstreamId = try c.decodeIfPresent(String.self, forKey: .upstreamId)
         state = try c.decodeIfPresent(String.self, forKey: .state)
         current = try c.decodeIfPresent(Bool.self, forKey: .current)

@@ -6,7 +6,7 @@ use crate::shutdown::wait_for_shutdown;
 use crate::splash_output::{
     self, OutputDiagnosticsHandle, StructuredStatus, line_indicates_missing_model,
 };
-use serde_json::{Map, json};
+use serde_json::json;
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ fn spawn_prep_process(
     offline: bool,
     splash_command: Option<&crate::runtime::SplashCommand>,
 ) -> std::io::Result<Child> {
-    let model = &mgr.cfg.models[model_key];
+    let model = &mgr.cfg.require_model(model_key);
     let mut args: Vec<String> = vec!["serve".into()];
     if offline {
         args.push("--offline".into());
@@ -105,8 +105,12 @@ fn attach_prep_readers(
                 }
                 mgr2.observe_download_line(model_key, &cleaned, &diagnostics2)
                     .await;
+                let fields = Logger::with_fields(vec![
+                    ("model", json!(mgr2.cfg.require_model(model_key).name)),
+                    ("modelKey", json!(mgr2.cfg.require_model(model_key).key)),
+                ]);
                 mgr2.logger
-                    .event("info", "model.download.output", &cleaned, Map::new());
+                    .event("info", "model.download.output", &cleaned, fields);
             }
         });
     }
@@ -130,8 +134,12 @@ fn attach_prep_readers(
                 }
                 mgr2.observe_download_line(model_key, &cleaned, &diagnostics2)
                     .await;
+                let fields = Logger::with_fields(vec![
+                    ("model", json!(mgr2.cfg.require_model(model_key).name)),
+                    ("modelKey", json!(mgr2.cfg.require_model(model_key).key)),
+                ]);
                 mgr2.logger
-                    .event("info", "model.download.stderr", &cleaned, Map::new());
+                    .event("info", "model.download.stderr", &cleaned, fields);
             }
         });
     }
@@ -166,7 +174,7 @@ pub(super) async fn run_prep_process(
     mode: PrepMode,
 ) {
     let check_first = matches!(mode, PrepMode::CheckOnly);
-    let model = &mgr.cfg.models[model_key];
+    let model = &mgr.cfg.require_model(model_key);
     let mut shutdown_rx = mgr.subscribe_shutdown();
     let Some(prep_port) = tokio::task::spawn_blocking(free_local_port)
         .await
@@ -179,6 +187,7 @@ pub(super) async fn run_prep_process(
             &format!("Local check for {} failed: {error}", model.name),
             Logger::with_fields(vec![
                 ("model", json!(model.name)),
+                ("modelKey", json!(model.key)),
                 ("upstreamModel", json!(model.id)),
                 ("error", json!(error)),
             ]),
@@ -227,6 +236,7 @@ pub(super) async fn run_prep_process(
                     &format!("Local check for {} failed: {msg}", model.name),
                     Logger::with_fields(vec![
                         ("model", json!(model.name)),
+                        ("modelKey", json!(model.key)),
                         ("upstreamModel", json!(model.id)),
                         ("error", json!(msg)),
                     ]),
@@ -253,7 +263,10 @@ pub(super) async fn run_prep_process(
             "info",
             "model.local.check",
             &format!("Checking whether {} is available locally", model.name),
-            Logger::with_fields(vec![("model", json!(model.name))]),
+            Logger::with_fields(vec![
+                ("model", json!(model.name)),
+                ("modelKey", json!(model.key)),
+            ]),
         );
         splash_output::begin_output_phase(&diagnostics, "check", Instant::now());
         let recent: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -279,7 +292,7 @@ pub(super) async fn run_prep_process(
                     structured_missing = true;
                     break;
                 }
-                for event in record.events(Some(&model.name)) {
+                for event in record.events(Some(&model.key)) {
                     mgr.apply_prep_event(model_key, &event).await;
                 }
                 if record.is_ready() {
@@ -379,7 +392,10 @@ pub(super) async fn run_prep_process(
                     "Model {} is available locally; no download is needed",
                     model.name
                 ),
-                Logger::with_fields(vec![("model", json!(model.name))]),
+                Logger::with_fields(vec![
+                    ("model", json!(model.name)),
+                    ("modelKey", json!(model.key)),
+                ]),
             );
             return;
         }
@@ -418,6 +434,7 @@ pub(super) async fn run_prep_process(
                 &format!("Local check for {} failed: {detail}", model.name),
                 Logger::with_fields(vec![
                     ("model", json!(model.name)),
+                    ("modelKey", json!(model.key)),
                     ("upstreamModel", json!(model.id)),
                     ("error", json!(detail)),
                 ]),
@@ -436,7 +453,10 @@ pub(super) async fn run_prep_process(
                 "Model {} is not available locally (not downloaded)",
                 model.name
             ),
-            Logger::with_fields(vec![("model", json!(model.name))]),
+            Logger::with_fields(vec![
+                ("model", json!(model.name)),
+                ("modelKey", json!(model.key)),
+            ]),
         );
         mgr.finish_prep_job(model_key, Some(Local::Missing)).await;
         return;
@@ -466,7 +486,15 @@ pub(super) async fn run_prep_process(
             Ok(child) => child,
             Err(e) => {
                 let msg = format!("Download process could not be started: {e}");
-                mgr.logger.error("model.download.failed", &msg, Map::new());
+                mgr.logger.error(
+                    "model.download.failed",
+                    &msg,
+                    Logger::with_fields(vec![
+                        ("model", json!(model.name)),
+                        ("modelKey", json!(model.key)),
+                        ("upstreamModel", json!(model.id)),
+                    ]),
+                );
                 mgr.finish_prep_job(model_key, Some(Local::Failed { error: msg }))
                     .await;
                 return;
@@ -491,6 +519,7 @@ pub(super) async fn run_prep_process(
         &format!("Preparing {} in background", model.name),
         Logger::with_fields(vec![
             ("model", json!(model.name)),
+            ("modelKey", json!(model.key)),
             ("upstreamModel", json!(model.id)),
             ("pid", json!(prep_pid)),
             ("port", json!(prep_port)),
@@ -525,7 +554,7 @@ pub(super) async fn run_prep_process(
                 exit_message = Some(serve_record_missing_exit_message(&record));
                 break;
             }
-            for event in record.events(Some(&model.name)) {
+            for event in record.events(Some(&model.key)) {
                 mgr.apply_prep_event(model_key, &event).await;
             }
         }
@@ -730,7 +759,10 @@ pub(super) async fn run_prep_process(
             "info",
             "model.download.done",
             &format!("{} is now available locally", model.name),
-            Logger::with_fields(vec![("model", json!(model.name))]),
+            Logger::with_fields(vec![
+                ("model", json!(model.name)),
+                ("modelKey", json!(model.key)),
+            ]),
         );
     } else if cancelled {
         let local = if mgr.is_shutting_down().await {
@@ -769,7 +801,10 @@ pub(super) async fn run_prep_process(
         mgr.logger.error(
             "model.download.failed",
             &format!("Preparation of {} failed: {detail}", model.name),
-            Logger::with_fields(vec![("model", json!(model.name))]),
+            Logger::with_fields(vec![
+                ("model", json!(model.name)),
+                ("modelKey", json!(model.key)),
+            ]),
         );
         mgr.finish_prep_job(model_key, Some(Local::Failed { error: detail }))
             .await;

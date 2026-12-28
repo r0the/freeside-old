@@ -29,6 +29,10 @@ final class LocalServerViewModel: ObservableObject {
     @Published var publicIP: String?
     @Published var publicIPError: String?
     @Published var publicIPBusy = false
+    @Published var modelCatalog: ModelCatalog?
+    @Published var modelCatalogError: String?
+    @Published var modelCatalogMessage: String?
+    @Published var modelCatalogBusy = false
 
     private let client = FreesideClient()
     private var service: LocalService?
@@ -110,6 +114,9 @@ final class LocalServerViewModel: ObservableObject {
         }
         if isRunning, canManage {
             await loadDdnsInfo()
+            await loadModelCatalog()
+        } else {
+            modelCatalog = nil
         }
     }
 
@@ -270,6 +277,105 @@ final class LocalServerViewModel: ObservableObject {
             throw FreesideError.unreachable("Kein lokales Binary gefunden.")
         }
         return try await service.saveDdnsConfig(update)
+    }
+
+    // MARK: - Model catalog (local server)
+
+    func clearModelCatalogFeedback() {
+        modelCatalogError = nil
+        modelCatalogMessage = nil
+    }
+
+    func loadModelCatalog(clearError: Bool = true) async {
+        guard canManage, isRunning else {
+            modelCatalog = nil
+            if clearError { modelCatalogError = nil }
+            return
+        }
+        let profile = localServerProfile
+        do {
+            let catalog = try await client.modelCatalog(for: profile)
+            guard !Task.isCancelled else { return }
+            modelCatalog = catalog
+            if clearError { modelCatalogError = nil }
+        } catch {
+            guard !Task.isCancelled else { return }
+            modelCatalogError = error.localizedDescription
+        }
+    }
+
+    private func performModelChange(
+        _ operation: () async throws -> String
+    ) async -> Bool {
+        guard canManage, isRunning else {
+            modelCatalogError = "Der lokale Server muss laufen, um Modelle zu verwalten."
+            modelCatalogMessage = nil
+            return false
+        }
+        modelCatalogBusy = true
+        defer { modelCatalogBusy = false }
+        do {
+            let message = try await operation()
+            modelCatalogMessage = message
+            modelCatalogError = nil
+            await loadModelCatalog(clearError: false)
+            return true
+        } catch {
+            modelCatalogError = error.localizedDescription
+            modelCatalogMessage = nil
+            return false
+        }
+    }
+
+    @discardableResult
+    func addModel(_ request: ModelAddRequest) async -> Bool {
+        let profile = localServerProfile
+        return await performModelChange {
+            let model = try await self.client.addModel(for: profile, request: request)
+            return "Modell \(model.name) hinzugefügt (Key \(model.key))."
+        }
+    }
+
+    @discardableResult
+    func renameModel(key: String, name: String, aliases: [String]) async -> Bool {
+        let profile = localServerProfile
+        return await performModelChange {
+            let model = try await self.client.renameModel(
+                for: profile,
+                key: key,
+                request: ModelRenameRequest(name: name, aliases: aliases))
+            return "Modell \(model.name) aktualisiert (Key \(model.key))."
+        }
+    }
+
+    @discardableResult
+    func setDefaultModel(key: String) async -> Bool {
+        let profile = localServerProfile
+        return await performModelChange {
+            let model = try await self.client.setDefaultModel(for: profile, key: key)
+            return "\(model.name) ist jetzt das Standardmodell."
+        }
+    }
+
+    @discardableResult
+    func removeModel(key: String, newDefault: String? = nil) async -> Bool {
+        let profile = localServerProfile
+        return await performModelChange {
+            let model = try await self.client.removeModel(
+                for: profile, key: key, newDefault: newDefault)
+            return "\(model.name) aus dem Katalog entfernt – die Gewichte bleiben erhalten."
+        }
+    }
+
+    @discardableResult
+    func deleteModelWeights(key: String) async -> Bool {
+        let profile = localServerProfile
+        return await performModelChange {
+            let result = try await self.client.deleteModelWeights(for: profile, key: key)
+            let name = result.name ?? key
+            let freed = result.bytesFreed.map { formatByteCount($0) } ?? "0 B"
+            return "Gewichte von \(name) gelöscht (\(freed) frei)."
+        }
     }
 
     // MARK: - DynDNS (local server)

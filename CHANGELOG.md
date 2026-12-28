@@ -9,6 +9,29 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
+### Added
+
+- Server-managed model catalog `models.json` with a stable, never-reused
+  `key` per model. Keys survive renames/deletions and are emitted as
+  `modelKey` in logs, model-start history and statistics; Splash receives the
+  key as `--served-model-name` and Freeside rewrites requests/responses.
+- Model management via `freeside models list|add|rename|default|remove|delete-weights`
+  and local-only HTTP endpoints `/v1/proxy/models…`. Removing a catalog entry
+  (tombstone, weights kept) and deleting weights (explicit confirmation,
+  refuses shared/in-use weights) are separate operations.
+- Legacy `models[]`/`defaultModel` in `config.json` are migrated to
+  `models.json` on first start and ignored afterwards.
+- macOS app **Modelle** view for catalog management: add, rename, set
+  default, remove from the catalog, and delete weights of removed entries
+  after entering the model key as confirmation.
+
+### Changed
+
+- Model weights loaded by `freeside deps models remove` now require
+  confirmation (`--yes` for scripts).
+
 ## [0.7.2] - 2026-12-28
 
 ### Changed
@@ -406,7 +429,8 @@ First feature-complete development release.
   `service install`.
 - Structured JSON Lines logging and persistent request statistics.
 
-[Unreleased]: https://github.com/r0the/freeside/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/r0the/freeside/compare/v0.7.2...v0.8.0
 [0.7.2]: https://github.com/r0the/freeside/compare/v0.7.0...v0.7.2
 [0.7.0]: https://github.com/r0the/freeside/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/r0the/freeside/compare/v0.5.5...v0.6.0

@@ -18,7 +18,7 @@ impl Manager {
     pub async fn model_unavailable_error(&self, model_key: usize) -> Option<ApiError> {
         let inner = self.inner.lock().await;
         let slot = inner.models.get(model_key)?;
-        let name = &self.cfg.models[model_key].name;
+        let name = &self.cfg.require_model(model_key).name;
         let detail = if let Some(job) = inner.prep.as_ref().filter(|j| j.model == model_key) {
             match job.stage {
                 PrepStage::Checking => "Its local availability is being checked.".to_string(),
@@ -77,7 +77,7 @@ impl Manager {
                     "download_in_progress",
                     format!(
                         "A download for {} is already in progress",
-                        self.cfg.models[job.model].name
+                        self.cfg.require_model(job.model).name
                     ),
                 ));
             }
@@ -90,7 +90,7 @@ impl Manager {
                     "already_available",
                     format!(
                         "{} is already available locally",
-                        self.cfg.models[model_key].name
+                        self.cfg.require_model(model_key).name
                     ),
                 ));
             }
@@ -121,11 +121,12 @@ impl Manager {
             "model.download.start",
             &format!(
                 "Starting background preparation for {}",
-                self.cfg.models[model_key].name
+                self.cfg.require_model(model_key).name
             ),
             Logger::with_fields(vec![
-                ("model", json!(self.cfg.models[model_key].name)),
-                ("upstreamModel", json!(self.cfg.models[model_key].id)),
+                ("model", json!(self.cfg.require_model(model_key).name)),
+                ("modelKey", json!(self.cfg.require_model(model_key).key)),
+                ("upstreamModel", json!(self.cfg.require_model(model_key).id)),
             ]),
         );
         let mgr = self.clone();
@@ -136,12 +137,12 @@ impl Manager {
         drop(handle_slot);
         Ok(json!({
             "object": "proxy.download",
-            "model": self.cfg.models[model_key].name,
+            "model": self.cfg.require_model(model_key).name,
             "availability": availability,
         }))
     }
 
-    async fn start_check_only(self: &Arc<Self>, model_key: usize) -> bool {
+    pub(super) async fn start_check_only(self: &Arc<Self>, model_key: usize) -> bool {
         let mut handle_slot = self.prep_handle.lock().await;
         let rx = {
             let mut guard = self.inner.lock().await;
@@ -175,9 +176,12 @@ impl Manager {
             "model.local.check",
             &format!(
                 "Checking whether {} is available locally at startup",
-                self.cfg.models[model_key].name
+                self.cfg.require_model(model_key).name
             ),
-            Logger::with_fields(vec![("model", json!(self.cfg.models[model_key].name))]),
+            Logger::with_fields(vec![
+                ("model", json!(self.cfg.require_model(model_key).name)),
+                ("modelKey", json!(self.cfg.require_model(model_key).key)),
+            ]),
         );
         let mgr = self.clone();
         let handle = tokio::spawn(async move {
@@ -193,10 +197,13 @@ impl Manager {
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             _ = wait_for_shutdown(&mut shutdown_rx) => return,
         }
-        for model_key in 0..self.cfg.models.len() {
+        for model_key in 0..self.cfg.model_slots() {
             loop {
                 if self.shutdown_phase().is_shutting_down() {
                     return;
+                }
+                if self.cfg.model(model_key).is_none() {
+                    break;
                 }
                 {
                     let inner = self.inner.lock().await;
@@ -237,7 +244,7 @@ impl Manager {
         let Some(job) = inner.prep.as_mut() else {
             return Ok(json!({
                 "object": "proxy.download.cancel",
-                "model": self.cfg.models[model_key].name,
+                "model": self.cfg.require_model(model_key).name,
                 "status": "not_running",
             }));
         };
@@ -247,7 +254,7 @@ impl Manager {
                 "different_download",
                 format!(
                     "A download for {} is currently running",
-                    self.cfg.models[job.model].name
+                    self.cfg.require_model(job.model).name
                 ),
             ));
         }
@@ -255,7 +262,7 @@ impl Manager {
             PrepStage::Cancelling => {
                 return Ok(json!({
                     "object": "proxy.download.cancel",
-                    "model": self.cfg.models[model_key].name,
+                    "model": self.cfg.require_model(model_key).name,
                     "status": "cancelling",
                 }));
             }
@@ -295,13 +302,16 @@ impl Manager {
             "model.download.cancel",
             &format!(
                 "Cancelling preparation for {}",
-                self.cfg.models[model_key].name
+                self.cfg.require_model(model_key).name
             ),
-            Logger::with_fields(vec![("model", json!(self.cfg.models[model_key].name))]),
+            Logger::with_fields(vec![
+                ("model", json!(self.cfg.require_model(model_key).name)),
+                ("modelKey", json!(self.cfg.require_model(model_key).key)),
+            ]),
         );
         Ok(json!({
             "object": "proxy.download.cancel",
-            "model": self.cfg.models[model_key].name,
+            "model": self.cfg.require_model(model_key).name,
             "status": "cancelling",
         }))
     }

@@ -128,11 +128,21 @@ belongs to.
 
 ```
 freeside deps models                     # id, size, available (inventory)
-freeside deps models remove <id>         # delete selection + unpinned cache blobs
+freeside deps models remove <id>         # delete selection + unpinned cache blobs (asks first; --yes for scripts)
+
+freeside models list                     # catalog (models.json) with stable keys
+freeside models add <id> [--name …] [--alias …] [--arg …] [--env K=V] [--default]
+freeside models rename <model> [--name …] [--alias …] [--clear-aliases]
+freeside models default <model>
+freeside models remove <model> [--new-default …]   # catalog entry only; weights stay
+freeside models delete-weights <key> [--yes]       # explicitly confirmed weight deletion
 ```
 
-Deletion removes the selection link in the store first, then its
-`pin-owners` record and `refs/splash/<owner>` cache references. A snapshot
+Catalog removal and weight deletion are separate steps: removing a model from
+`models.json` leaves a tombstone and keeps its weights; `delete-weights`
+requires a previously removed entry and an explicit confirmation (interactive
+prompt or `--yes`). Deletion removes the selection link in the store first,
+then its `pin-owners` record and `refs/splash/<owner>` cache references. A snapshot
 and its cache blobs are deleted only when no other selection still pins
 them; shared blobs stay while another snapshot references them. The resolved
 assembly is removed once no selection links it. A model held by a running
@@ -144,6 +154,14 @@ another user's cache.
 engine and interpreter are complete, and only then removes the older
 versions. A failed or incomplete update leaves the existing payloads in
 place.
+
+### Stable model keys
+
+Every catalog model has a stable `key` generated on add. It survives renames,
+is never reused after deletion (tombstones stay in `models.json`), is passed to
+Splash as `--served-model-name`, and is emitted as `modelKey` in logs, model
+start history and statistics records so old entries stay attributable after a
+rename or removal.
 
 ### Model sizes in the inventory
 

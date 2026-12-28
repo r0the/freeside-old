@@ -46,16 +46,30 @@ impl Manager {
         kind: QueueKind,
     ) -> Result<Grant, ApiError> {
         let mut shutdown_rx = self.subscribe_shutdown();
+        if self.cfg.model(model).is_none() {
+            return Err(ApiError::new(
+                404,
+                "model_not_found",
+                "model is not configured",
+            ));
+        }
         let rx = {
             let mut inner = self.inner.lock().await;
             if inner.lifecycle.is_shutting_down() {
                 return Err(shutting_down_error());
             }
+            if self.cfg.model(model).is_none() {
+                return Err(ApiError::new(
+                    404,
+                    "model_not_found",
+                    "model is not configured",
+                ));
+            }
             inner.next_queue_id += 1;
             let previous_model = inner
                 .serving
                 .current_model()
-                .map(|k| self.cfg.models[k].name.clone());
+                .map(|k| self.cfg.require_model(k).name.clone());
             let (tx, rx) = oneshot::channel();
             // Keep inner locked across the queue push so begin/force_shutdown
             // (which holds inner while draining) cannot interleave: no entry
@@ -135,6 +149,31 @@ impl Manager {
                     }
                 }
             };
+
+            if self.cfg.model(front_model).is_none() {
+                // The model was removed from the catalog while queued.
+                let mut failed = Vec::new();
+                {
+                    let mut q = self.queue.lock().await;
+                    let mut keep = VecDeque::new();
+                    while let Some(e) = q.pop_front() {
+                        if e.model == front_model {
+                            failed.push(e);
+                        } else {
+                            keep.push_back(e);
+                        }
+                    }
+                    *q = keep;
+                }
+                for e in failed {
+                    let _ = e.tx.send(Err(ApiError::new(
+                        404,
+                        "model_not_found",
+                        "model is not configured",
+                    )));
+                }
+                continue;
+            }
 
             let current_ready = {
                 let inner = self.inner.lock().await;
@@ -218,6 +257,13 @@ impl Manager {
 
     async fn switch_to(self: &Arc<Self>, target: usize) -> Result<(), ApiError> {
         let mut shutdown_rx = self.subscribe_shutdown();
+        if self.cfg.model(target).is_none() {
+            return Err(ApiError::new(
+                404,
+                "model_not_found",
+                "model is not configured",
+            ));
+        }
         loop {
             if self.shutdown_phase().is_shutting_down() {
                 return Err(shutting_down_error());
@@ -254,15 +300,22 @@ impl Manager {
         };
         let switch_started = Instant::now();
         let active_at_start = self.active_count.load(Ordering::Acquire);
-        self.logger.info(
+        let target_name = self.cfg.require_model(target).name.clone();
+        let target_key = self.cfg.require_model(target).key.clone();
+        self.logger.event(
+            "info",
             "model.switch",
             &format!(
                 "Model switch {} -> {}",
                 previous
-                    .map(|k| self.cfg.models[k].name.as_str())
-                    .unwrap_or("-"),
-                self.cfg.models[target].name
+                    .map(|k| self.cfg.require_model(k).name.clone())
+                    .unwrap_or_else(|| "-".into()),
+                target_name
             ),
+            Logger::with_fields(vec![
+                ("model", json!(target_name)),
+                ("modelKey", json!(target_key)),
+            ]),
         );
 
         let outcome: Result<(), ApiError> = async {
@@ -315,12 +368,17 @@ impl Manager {
                     inner.last_switch_ms = Some(elapsed);
                     inner.last_model = previous;
                     drop(inner);
-                    self.logger.info(
+                    self.logger.event(
+                        "info",
                         "model.switch.done",
                         &format!(
                             "Model {} ready after {} ms (drain started with {} active requests)",
-                            self.cfg.models[target].name, elapsed, active_at_start
+                            self.cfg.require_model(target).name, elapsed, active_at_start
                         ),
+                        Logger::with_fields(vec![
+                            ("model", json!(self.cfg.require_model(target).name)),
+                            ("modelKey", json!(self.cfg.require_model(target).key)),
+                        ]),
                     );
                     Ok(())
                 }
@@ -332,11 +390,12 @@ impl Manager {
                             "model.switch.unavailable",
                             &format!(
                                 "Model {} was not started: not available locally or still downloading",
-                                self.cfg.models[target].name
+                                self.cfg.require_model(target).name
                             ),
                             Logger::with_fields(vec![
-                                ("model", json!(self.cfg.models[target].name)),
-                                ("upstreamModel", json!(self.cfg.models[target].id)),
+                                ("model", json!(self.cfg.require_model(target).name)),
+                                ("modelKey", json!(self.cfg.require_model(target).key)),
+                                ("upstreamModel", json!(self.cfg.require_model(target).id)),
                             ]),
                         );
                         Err(err)
@@ -344,7 +403,11 @@ impl Manager {
                         self.logger.error(
                             "model.switch.failed",
                             &format!("Model switch failed: {message}"),
-                            Map::new(),
+                            Logger::with_fields(vec![
+                                ("model", json!(self.cfg.require_model(target).name)),
+                                ("modelKey", json!(self.cfg.require_model(target).key)),
+                                ("upstreamModel", json!(self.cfg.require_model(target).id)),
+                            ]),
                         );
                         Err(ApiError::engine_failed(message))
                     }

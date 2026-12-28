@@ -11,9 +11,20 @@ pub(crate) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 // Textual model rewriting for SSE lines
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 pub fn rewrite_model_names(text: &str, from: &str, to: &str) -> String {
-    let from_json = serde_json::to_string(from).unwrap_or_default();
-    let from_inner = &from_json[1..from_json.len().saturating_sub(1)];
+    rewrite_model_names_any(text, &[from], to)
+}
+
+pub fn rewrite_model_names_any(text: &str, froms: &[&str], to: &str) -> String {
+    let from_inners: Vec<String> = froms
+        .iter()
+        .filter_map(|from| {
+            let json = serde_json::to_string(from).ok()?;
+            json.get(1..json.len().saturating_sub(1))
+                .map(str::to_string)
+        })
+        .collect();
     let to_json = serde_json::to_string(to).unwrap_or_default();
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 16);
@@ -44,7 +55,8 @@ pub fn rewrite_model_names(text: &str, from: &str, to: &str) -> String {
                         }
                         k += 1;
                     }
-                    if k < bytes.len() && &text[start_val..k] == from_inner {
+                    if k < bytes.len() && from_inners.iter().any(|from| text[start_val..k] == *from)
+                    {
                         out.push_str(&text[i..i + 7]);
                         out.push(':');
                         out.push_str(&to_json);
@@ -89,9 +101,7 @@ enum RwMode {
     /// Request replacement: replacement bytes already emitted, suppress the
     /// rest of the original string value.
     Suppress,
-    Compare {
-        from: String,
-    },
+    Compare,
     PassThrough,
 }
 
@@ -105,7 +115,7 @@ enum RwMode {
 ///   renaming back to the client name).
 pub struct JsonModelRewriter {
     replace_all: bool,
-    from: Option<String>,
+    froms: Vec<String>,
     replacement: Vec<u8>,
     max_compare: usize,
     stack: Vec<RwFrame>,
@@ -127,7 +137,7 @@ impl JsonModelRewriter {
         let replacement = serde_json::to_vec(to).unwrap_or_else(|_| b"\"\"".to_vec());
         Self {
             replace_all: true,
-            from: None,
+            froms: Vec::new(),
             replacement,
             max_compare: 64,
             stack: Vec::with_capacity(8),
@@ -143,12 +153,18 @@ impl JsonModelRewriter {
         }
     }
 
+    #[allow(dead_code)]
     pub fn replace_if_equals(from: &str, to: &str) -> Self {
+        Self::replace_if_equals_any(&[from.to_string()], to)
+    }
+
+    pub fn replace_if_equals_any(froms: &[String], to: &str) -> Self {
         let replacement = serde_json::to_vec(to).unwrap_or_else(|_| b"\"\"".to_vec());
-        let max_compare = from.len().saturating_mul(6).saturating_add(2).max(64);
+        let max_len = froms.iter().map(String::len).max().unwrap_or(0);
+        let max_compare = max_len.saturating_mul(6).saturating_add(2).max(64);
         Self {
             replace_all: false,
-            from: Some(from.to_string()),
+            froms: froms.to_vec(),
             replacement,
             max_compare,
             stack: Vec::with_capacity(8),
@@ -183,7 +199,7 @@ impl JsonModelRewriter {
     }
 
     pub fn finish(&mut self, out: &mut Vec<u8>) {
-        if let RwMode::Compare { .. } = self.mode {
+        if let RwMode::Compare = self.mode {
             out.extend_from_slice(&self.compare_buf);
             self.compare_buf.clear();
         }
@@ -228,9 +244,7 @@ impl JsonModelRewriter {
                         } else {
                             self.compare_buf.clear();
                             self.compare_buf.push(b);
-                            self.mode = RwMode::Compare {
-                                from: self.from.clone().unwrap_or_default(),
-                            };
+                            self.mode = RwMode::Compare;
                         }
                     } else {
                         self.mode = RwMode::Normal;
@@ -317,7 +331,7 @@ impl JsonModelRewriter {
             RwMode::Suppress => {
                 self.push_string_char(b, closing, out, true, was_escaped);
             }
-            RwMode::Compare { .. } => {
+            RwMode::Compare => {
                 if closing {
                     if self.compare_buf.len() < self.max_compare {
                         self.compare_buf.push(b);
@@ -330,12 +344,8 @@ impl JsonModelRewriter {
                         self.in_string = false;
                         return;
                     }
-                    let from = match &self.mode {
-                        RwMode::Compare { from } => from.clone(),
-                        _ => String::new(),
-                    };
                     let matched = serde_json::from_slice::<String>(&self.compare_buf)
-                        .map(|v| v == from)
+                        .map(|v| self.froms.contains(&v))
                         .unwrap_or(false);
                     if matched {
                         out.extend_from_slice(&self.replacement);
@@ -411,7 +421,7 @@ impl JsonModelRewriter {
 // ---------------------------------------------------------------------------
 
 pub struct SseLineRewriter {
-    from: String,
+    froms: Vec<String>,
     to: String,
     pending: Vec<u8>,
     skip_line: bool,
@@ -419,13 +429,23 @@ pub struct SseLineRewriter {
 }
 
 impl SseLineRewriter {
+    #[allow(dead_code)]
     pub fn new(from: &str, to: &str) -> Self {
         Self::with_limit(from, to, MAX_SSE_LINE_BYTES)
     }
 
+    pub fn new_any(froms: &[String], to: &str) -> Self {
+        Self::with_limit_any(froms, to, MAX_SSE_LINE_BYTES)
+    }
+
+    #[allow(dead_code)]
     pub fn with_limit(from: &str, to: &str, limit: usize) -> Self {
+        Self::with_limit_any(&[from.to_string()], to, limit)
+    }
+
+    pub fn with_limit_any(froms: &[String], to: &str, limit: usize) -> Self {
         Self {
-            from: from.to_string(),
+            froms: froms.to_vec(),
             to: to.to_string(),
             pending: Vec::new(),
             skip_line: false,
@@ -447,7 +467,8 @@ impl SseLineRewriter {
             } else {
                 self.pending.extend_from_slice(line_part);
                 let text = String::from_utf8_lossy(&self.pending);
-                let rewritten = rewrite_model_names(&text, &self.from, &self.to);
+                let froms: Vec<&str> = self.froms.iter().map(String::as_str).collect();
+                let rewritten = rewrite_model_names_any(&text, &froms, &self.to);
                 out.extend_from_slice(rewritten.as_bytes());
                 self.pending.clear();
             }
@@ -470,7 +491,8 @@ impl SseLineRewriter {
     pub fn finish(&mut self, out: &mut Vec<u8>) {
         if !self.skip_line && !self.pending.is_empty() {
             let text = String::from_utf8_lossy(&self.pending);
-            let rewritten = rewrite_model_names(&text, &self.from, &self.to);
+            let froms: Vec<&str> = self.froms.iter().map(String::as_str).collect();
+            let rewritten = rewrite_model_names_any(&text, &froms, &self.to);
             out.extend_from_slice(rewritten.as_bytes());
         }
         self.pending.clear();

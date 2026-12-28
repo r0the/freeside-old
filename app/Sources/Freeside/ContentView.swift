@@ -3,6 +3,7 @@ import SwiftUI
 
 enum SidebarSelection: Hashable {
     case server
+    case models
     case remoteAccess
     case ddns
     case profile(UUID)
@@ -23,6 +24,8 @@ struct ContentView: View {
             switch selection {
             case .server:
                 LocalServerView()
+            case .models:
+                ModelsView()
             case .remoteAccess:
                 RemoteAccessTabView()
             case .ddns:
@@ -98,6 +101,20 @@ struct ContentView: View {
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .onTapGesture { selection = .server }
+
+                    SidebarModelsRow(
+                        isRunning: localServer.isRunning,
+                        catalog: localServer.modelCatalog
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        selection == .models ? Color.accentColor.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onTapGesture { selection = .models }
 
                     SidebarRemoteAccessRow(
                         isRunning: localServer.isRunning,
@@ -229,6 +246,46 @@ private struct SidebarServerRow: View {
             SidebarIcon(systemImage: "server.rack", tint: .indigo)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Server")
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Circle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+                .accessibilityLabel(subtitle)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct SidebarModelsRow: View {
+    let isRunning: Bool
+    let catalog: ModelCatalog?
+
+    private var subtitle: String {
+        guard isRunning else { return "Server nicht gestartet" }
+        guard let catalog else { return "Nicht geladen" }
+        let count = catalog.models.count
+        return count == 1 ? "1 Modell" : "\(count) Modelle"
+    }
+
+    private var statusColor: Color {
+        guard isRunning else { return .secondary }
+        guard let catalog else { return .secondary }
+        return catalog.models.isEmpty ? .orange : .green
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            SidebarIcon(systemImage: "square.stack.3d.up", tint: .purple)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Modelle")
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                 Text(subtitle)

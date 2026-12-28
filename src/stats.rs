@@ -53,6 +53,9 @@ pub struct StatRecord {
     pub started_at: String,
     pub finished_at: String,
     pub model: String,
+    /// Stable catalog key (absent in records written before keys existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_key: Option<String>,
     pub upstream_model: Option<String>,
     pub method: String,
     pub path: String,
@@ -914,6 +917,7 @@ mod tests {
             started_at: ms_iso(finished_ms - 1000),
             finished_at: ms_iso(finished_ms),
             model: model.to_string(),
+            model_key: Some(format!("key-{model}")),
             upstream_model: Some(format!("owner/{model}")),
             method: "POST".into(),
             path: "/v1/chat/completions".into(),

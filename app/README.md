@@ -9,14 +9,21 @@ server installation, service control, model control and a menu-bar extra.
 ## Layout
 
 - `Sources/FreesideCore/` – platform-independent core: models, async HTTP
-  client (`FreesideClient`), DynDNS, dependency and WireGuard peer models
+  client (`FreesideClient`), model catalog types (`ModelCatalog.swift`),
+  DynDNS, dependency and WireGuard peer models
   (`Ddns.swift`, `Dependencies.swift`, `Wireguard.swift`), `freeside-tunnel`
   JSON profiles (`TunnelProfile.swift`), Keychain profile storage
   (`KeychainStore.swift`), profile persistence (`ProfileStore`). Tested
   without Xcode.
 - `Sources/Freeside/` – SwiftUI app shell: `AppViewModel` (2 s polling),
   `ContentView` with a sidebar for the local section (**Server**,
-  **Remote-Zugang** and **DynDNS**) and the configured provider profiles.
+  **Modelle**, **Remote-Zugang** and **DynDNS**) and the configured provider
+  profiles. Selecting **Modelle** (`ModelsView`) manages the local server's
+  model catalog (`models.json`): add models (id, name, aliases, args, env,
+  default), rename, set default, remove from the catalog (weights are kept)
+  and delete weights of removed entries after explicit confirmation by
+  entering the model key. Mutation controls are disabled when the local
+  server is not running or belongs to another user.
   Selecting **Server** opens the local server view with installation and
   service control (**Server-Management**) and a combined **Doctor** panel
   below it showing all diagnostic checks and the Splash dependency status.

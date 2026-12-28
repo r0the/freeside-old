@@ -6,7 +6,6 @@ use crate::logger::Logger;
 use crate::splash_output::{self, OutputDiagnosticsHandle, line_indicates_missing_model};
 use crate::stats::now_iso;
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -157,7 +156,7 @@ impl Manager {
         if self.shutdown_phase().is_shutting_down() {
             return Err(StartFailure::Shutdown);
         }
-        let model = &self.cfg.models[model_key];
+        let model = &self.cfg.require_model(model_key);
         let mut args: Vec<String> = vec![
             "serve".into(),
             "--offline".into(),
@@ -166,16 +165,11 @@ impl Manager {
             "--port".into(),
             self.cfg.splash.port.to_string(),
         ];
-        let mut seen = HashSet::new();
-        for n in std::iter::once(&model.name).chain(model.aliases.iter()) {
-            if n == &model.id || !is_valid_splash_alias_name(n) {
-                continue;
-            }
-            if seen.insert(n.clone()) {
-                args.push("--served-model-name".into());
-                args.push(n.clone());
-            }
-        }
+        // The stable catalog key is the single Splash-facing model name.
+        // Client names/aliases are resolved and rewritten by Freeside.
+        debug_assert!(is_valid_splash_alias_name(&model.key));
+        args.push("--served-model-name".into());
+        args.push(model.key.clone());
         args.extend(self.cfg.splash.default_args.iter().cloned());
         args.extend(model.args.iter().cloned());
 
@@ -216,7 +210,16 @@ impl Manager {
             Err(e) => {
                 let msg = format!("Splash could not be started: {e}");
                 let elapsed = started.elapsed().as_millis() as u64;
-                let missing = inner.mark_start_failed(model_key, &msg, elapsed, &started_at, false);
+                let missing = inner.mark_start_failed(
+                    model_key,
+                    &model.key,
+                    &model.name,
+                    &model.id,
+                    &msg,
+                    elapsed,
+                    &started_at,
+                    false,
+                );
                 drop(inner);
                 drop(child_guard);
                 self.log_start_failure(model_key, &msg, elapsed, missing);
@@ -247,6 +250,7 @@ impl Manager {
             &format!("Starting Splash for model {}", model.name),
             Logger::with_fields(vec![
                 ("model", json!(model.name)),
+                ("modelKey", json!(model.key)),
                 ("upstreamModel", json!(model.id)),
             ]),
         );
@@ -283,7 +287,7 @@ impl Manager {
                 if record.is_missing_model() {
                     structured_missing = true;
                 }
-                let events = record.events(Some(&model.name));
+                let events = record.events(Some(&model.key));
                 if !events.is_empty() {
                     let mut inner = self.inner.lock().await;
                     for event in &events {
@@ -483,6 +487,9 @@ impl Manager {
             };
             inner.model_history.push_back(ModelHistoryEntry {
                 model_key,
+                key: model.key.clone(),
+                model_name: model.name.clone(),
+                upstream_model: model.id.clone(),
                 started_at: Some(started_at.clone()),
                 ready_at: Some(ready_at),
                 duration_ms: elapsed,
@@ -501,6 +508,7 @@ impl Manager {
             &format!("Model {} ready after {} ms", model.name, elapsed),
             Logger::with_fields(vec![
                 ("model", json!(model.name)),
+                ("modelKey", json!(model.key)),
                 ("upstreamModel", json!(model.id)),
                 ("durationMs", json!(elapsed)),
                 ("pid", json!(pid)),
@@ -561,7 +569,7 @@ impl Manager {
     }
 
     async fn handle_unexpected_child_exit(&self, instance_id: u64, pid: Option<u32>, detail: &str) {
-        let (model_name, upstream_model) = {
+        let (model_key, model_name, upstream_model) = {
             let mut inner = self.inner.lock().await;
             if inner.lifecycle.is_shutting_down() {
                 return;
@@ -584,10 +592,8 @@ impl Manager {
                 started_at,
             };
             inner.loading_progress = None;
-            (
-                self.cfg.models[current].name.clone(),
-                self.cfg.models[current].id.clone(),
-            )
+            let model = self.cfg.require_model(current);
+            (model.key.clone(), model.name.clone(), model.id.clone())
         };
         let _ = tokio::fs::remove_file(&self.cfg.splash.state_file).await;
         self.logger.error(
@@ -599,6 +605,7 @@ impl Manager {
             ),
             Logger::with_fields(vec![
                 ("model", json!(model_name)),
+                ("modelKey", json!(model_key)),
                 ("upstreamModel", json!(upstream_model)),
                 ("pid", json!(pid)),
                 ("detail", json!(detail)),
@@ -618,14 +625,24 @@ impl Manager {
         self.finish_output_phase(diagnostics);
         let elapsed = started.elapsed().as_millis() as u64;
         let missing = {
+            let model = self.cfg.require_model(model_key);
             let mut inner = self.inner.lock().await;
-            inner.mark_start_failed(model_key, message, elapsed, started_at, structured_missing)
+            inner.mark_start_failed(
+                model_key,
+                &model.key,
+                &model.name,
+                &model.id,
+                message,
+                elapsed,
+                started_at,
+                structured_missing,
+            )
         };
         self.log_start_failure(model_key, message, elapsed, missing);
     }
 
     fn log_start_failure(&self, model_key: usize, message: &str, elapsed: u64, missing: bool) {
-        let model = &self.cfg.models[model_key];
+        let model = &self.cfg.require_model(model_key);
         if missing {
             self.logger.event(
                 "info",
@@ -636,6 +653,7 @@ impl Manager {
                 ),
                 Logger::with_fields(vec![
                     ("model", json!(model.name)),
+                ("modelKey", json!(model.key)),
                     ("upstreamModel", json!(model.id)),
                     ("durationMs", json!(elapsed)),
                 ]),
@@ -646,6 +664,7 @@ impl Manager {
                 &format!("Model start failed: {message}"),
                 Logger::with_fields(vec![
                     ("model", json!(model.name)),
+                    ("modelKey", json!(model.key)),
                     ("durationMs", json!(elapsed)),
                 ]),
             );

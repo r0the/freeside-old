@@ -68,6 +68,85 @@ public actor FreesideClient {
         )
     }
 
+    // MARK: - Model catalog (local listener for mutations)
+
+    public func modelCatalog(for profile: ServerProfile) async throws -> ModelCatalog {
+        try await request(profile, path: "/v1/proxy/models", type: ModelCatalog.self)
+    }
+
+    public func addModel(
+        for profile: ServerProfile, request model: ModelAddRequest
+    ) async throws -> CatalogModel {
+        let body = try JSONEncoder().encode(model)
+        return try await request(
+            profile,
+            path: "/v1/proxy/models",
+            method: "POST",
+            body: body,
+            headers: ["X-Freeside-Action": "model-add"],
+            type: CatalogModel.self
+        )
+    }
+
+    public func setDefaultModel(
+        for profile: ServerProfile, key: String
+    ) async throws -> CatalogModel {
+        let encoded = Self.pathComponent(key)
+        return try await request(
+            profile,
+            path: "/v1/proxy/models/\(encoded)/default",
+            method: "POST",
+            body: nil,
+            headers: ["X-Freeside-Action": "model-default"],
+            type: CatalogModel.self
+        )
+    }
+
+    public func renameModel(
+        for profile: ServerProfile, key: String, request update: ModelRenameRequest
+    ) async throws -> CatalogModel {
+        let encoded = Self.pathComponent(key)
+        let body = try JSONEncoder().encode(update)
+        return try await request(
+            profile,
+            path: "/v1/proxy/models/\(encoded)/rename",
+            method: "POST",
+            body: body,
+            headers: ["X-Freeside-Action": "model-rename"],
+            type: CatalogModel.self
+        )
+    }
+
+    public func removeModel(
+        for profile: ServerProfile, key: String, newDefault: String? = nil
+    ) async throws -> CatalogModel {
+        let encoded = Self.pathComponent(key)
+        let body = try JSONEncoder().encode(ModelRemoveRequest(newDefault: newDefault))
+        return try await request(
+            profile,
+            path: "/v1/proxy/models/\(encoded)",
+            method: "DELETE",
+            body: body,
+            headers: ["X-Freeside-Action": "model-remove"],
+            type: CatalogModel.self
+        )
+    }
+
+    public func deleteModelWeights(
+        for profile: ServerProfile, key: String
+    ) async throws -> ModelWeightsDeletion {
+        let encoded = Self.pathComponent(key)
+        let body = try JSONEncoder().encode(["confirm": key])
+        return try await request(
+            profile,
+            path: "/v1/proxy/models/\(encoded)/delete-weights",
+            method: "POST",
+            body: body,
+            headers: ["X-Freeside-Action": "model-delete-weights"],
+            type: ModelWeightsDeletion.self
+        )
+    }
+
     // MARK: - WireGuard server configuration (local listener only)
 
     public func wireguardConfig(for profile: ServerProfile) async throws -> WireguardServerConfig {

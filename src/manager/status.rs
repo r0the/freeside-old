@@ -20,7 +20,7 @@ impl Manager {
             inner
                 .serving
                 .current_model()
-                .map(|k| self.cfg.models[k].name.clone()),
+                .map(|k| self.cfg.require_model(k).name.clone()),
         )
     }
 
@@ -41,7 +41,9 @@ impl Manager {
         let id = inner.next_request_id;
         inner.next_request_id += 1;
         inner.request_counts.total += 1;
-        let model_name = self.cfg.models[model_key].name.clone();
+        let model = self.cfg.require_model(model_key);
+        let model_name = model.name.clone();
+        let model_catalog_key = model.key.clone();
         inner
             .by_model_counts
             .entry(model_name.clone())
@@ -51,6 +53,7 @@ impl Manager {
             id,
             ActiveRequest {
                 id,
+                model_key: model_catalog_key,
                 method: method.to_string(),
                 path: path.to_string(),
                 model: model_name,
@@ -117,7 +120,7 @@ impl Manager {
         error_code: Option<String>,
         error_message: Option<String>,
     ) {
-        let (record, stats_record, duration, model_key) = {
+        let (record, stats_record, duration, model_key, catalog_key) = {
             let mut inner = self.inner.lock().await;
             let Some(rec) = inner.active.remove(&id) else {
                 return;
@@ -151,6 +154,7 @@ impl Manager {
                 started_at: rec.started_at.clone(),
                 finished_at: finished_at.clone(),
                 model: rec.model.clone(),
+                model_key: Some(rec.model_key.clone()),
                 upstream_model: Some(rec.upstream_model.clone()),
                 method: rec.method.clone(),
                 path: rec.path.clone(),
@@ -180,6 +184,7 @@ impl Manager {
                 inner.last_generation = Some(json!({
                     "requestId": id,
                     "model": rec.model,
+                    "modelKey": rec.model_key,
                     "finishedAt": stats_record.finished_at,
                     "durationMs": duration_ms,
                     "tokensIn": tokens_in,
@@ -192,7 +197,8 @@ impl Manager {
                 }));
             }
             let model_key = rec.model.clone();
-            (rec, stats_record, duration_ms, model_key)
+            let catalog_key = rec.model_key.clone();
+            (rec, stats_record, duration_ms, model_key, catalog_key)
         };
         // Übergabe an die dedizierte Statistik-Komponente: kurze separate
         // Lock, keine Dateisystem-I/O auf dem Request-Pfad; die Persistenz
@@ -201,6 +207,7 @@ impl Manager {
         let mut fields = Map::new();
         fields.insert("requestId".into(), json!(id));
         fields.insert("model".into(), json!(model_key));
+        fields.insert("modelKey".into(), json!(catalog_key));
         fields.insert("method".into(), json!(record.method));
         fields.insert("path".into(), json!(record.path));
         fields.insert("statusCode".into(), json!(stats_record.status_code));
@@ -240,6 +247,7 @@ impl Manager {
             let mut f = Map::new();
             f.insert("requestId".into(), json!(id));
             f.insert("model".into(), json!(model_key));
+            f.insert("modelKey".into(), json!(catalog_key));
             f.insert("statusCode".into(), json!(stats_record.status_code));
             f.insert("errorCode".into(), json!(error_code));
             f.insert("error".into(), json!(error_message));
@@ -258,6 +266,7 @@ impl Manager {
             let mut f = Map::new();
             f.insert("requestId".into(), json!(id));
             f.insert("model".into(), json!(model_key));
+            f.insert("modelKey".into(), json!(catalog_key));
             f.insert("durationMs".into(), json!(duration));
             self.logger.warn(
                 "request.aborted",
@@ -316,8 +325,9 @@ impl Manager {
                 .rev()
                 .map(|h| {
                     json!({
-                        "model": self.cfg.models[h.model_key].name,
-                        "upstreamModel": self.cfg.models[h.model_key].id,
+                        "model": h.model_name,
+                        "modelKey": h.key,
+                        "upstreamModel": h.upstream_model,
                         "startedAt": h.started_at,
                         "readyAt": h.ready_at,
                         "durationMs": h.duration_ms,
@@ -355,21 +365,22 @@ impl Manager {
         let current_model = inner.serving.current_model();
         let current_error = inner.serving.error().map(str::to_string);
         let current_ready_at = inner.serving.ready_at().map(str::to_string);
-        for m in &self.cfg.models {
+        for m in self.cfg.models() {
             configured.insert(m.name.clone());
             configured.insert(m.id.clone());
+            configured.insert(m.key.clone());
             for a in &m.aliases {
                 configured.insert(a.clone());
             }
-            let current = current_model == Some(m.key);
+            let current = current_model == Some(m.slot);
             let missing_locally = inner
-                .local(m.key)
+                .local(m.slot)
                 .is_some_and(|local| *local == Local::Missing);
             let last = inner
                 .model_history
                 .iter()
                 .rev()
-                .find(|h| h.model_key == m.key);
+                .find(|h| h.model_key == m.slot);
             let state = if current {
                 match phase {
                     Phase::Ready => "ready",
@@ -398,13 +409,14 @@ impl Manager {
                 "created": m.created,
                 "owned_by": "freeside",
                 "name": m.name,
+                "modelKey": m.key,
                 "upstreamId": m.id,
                 "aliases": m.aliases,
                 "lora": m.lora(),
                 "configured": true,
                 "active": current && phase == Phase::Ready,
                 "current": current,
-                "default": m.key == self.cfg.default_model,
+                "default": m.slot == self.cfg.default_model(),
                 "state": state,
                 "readyAt": if current { current_ready_at.clone() } else { last.and_then(|h| h.ready_at.clone()) },
                 "lastError": last_error,
@@ -416,7 +428,12 @@ impl Manager {
                 && let Some(live_entry) = live_data.iter().find(|e| {
                     e.get("id")
                         .and_then(|v| v.as_str())
-                        .map(|id| id == m.name || m.aliases.iter().any(|a| a == id))
+                        .map(|id| {
+                            id == m.name
+                                || id == m.id
+                                || id == m.key
+                                || m.aliases.iter().any(|a| a == id)
+                        })
                         .unwrap_or(false)
                 })
                 && let (Some(dst), Some(src)) = (entry.as_object_mut(), live_entry.as_object())
@@ -526,7 +543,7 @@ impl Manager {
             inner
                 .serving
                 .current_model()
-                .map(|k| self.cfg.models[k].name.clone())
+                .map(|k| self.cfg.require_model(k).name.clone())
         };
         let host = tokio::task::spawn_blocking(sample_host_memory)
             .await
@@ -584,7 +601,7 @@ impl Manager {
                 if w.tx.is_closed() {
                     continue;
                 }
-                let name = self.cfg.models[w.model].name.clone();
+                let name = self.cfg.require_model(w.model).name.clone();
                 let e = groups.entry(name).or_insert((0, 0));
                 e.0 += 1;
                 e.1 =
@@ -607,7 +624,7 @@ impl Manager {
             memory_samples = inner.memory_samples.iter().cloned().collect();
             downloads = inner.downloads.values().cloned().collect();
             loading_progress = inner.loading_progress.clone();
-            availability_json = (0..self.cfg.models.len())
+            availability_json = (0..self.cfg.model_slots())
                 .map(|k| inner.model_availability_json(k))
                 .collect();
         }
@@ -654,10 +671,14 @@ impl Manager {
                 .cloned()
                 .unwrap_or_default()
         };
-        let current_name = current_model.map(|k| self.cfg.models[k].name.clone());
-        let last_name = last_model.map(|k| self.cfg.models[k].name.clone());
-        let upstream_model_id = current_model.map(|k| self.cfg.models[k].id.clone());
-        let default_name = self.cfg.models[self.cfg.default_model].name.clone();
+        let current_name = current_model.map(|k| self.cfg.require_model(k).name.clone());
+        let last_name = last_model.map(|k| self.cfg.require_model(k).name.clone());
+        let upstream_model_id = current_model.map(|k| self.cfg.require_model(k).id.clone());
+        let default_name = self
+            .cfg
+            .require_model(self.cfg.default_model())
+            .name
+            .clone();
         let loading = loading_progress.map(|mut l| {
             if let Some(obj) = l.as_object_mut() {
                 obj.insert("model".into(), json!(current_name));
@@ -689,6 +710,7 @@ impl Manager {
                     .unwrap_or_else(|| json!({"state": "unknown", "localAvailable": false}));
                 json!({
                     "name": name,
+                    "modelKey": m.get("modelKey").cloned().unwrap_or(Value::Null),
                     "id": m.get("upstreamId").cloned().unwrap_or_else(|| m.get("id").cloned().unwrap_or(Value::Null)),
                     "aliases": m.get("aliases").cloned().unwrap_or(json!([])),
                     "lora": m.get("lora").cloned().unwrap_or(Value::Null),
@@ -706,7 +728,7 @@ impl Manager {
         let stats = self.stats_snapshot(range).await;
         let upstream = self.upstream_status().await;
         let uptime_ms = self.proxy_started_instant.elapsed().as_millis() as u64;
-        let pending_switch_name = pending_switch.map(|k| self.cfg.models[k].name.clone());
+        let pending_switch_name = pending_switch.map(|k| self.cfg.require_model(k).name.clone());
         let proxy = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "listen": format!("{}:{}", crate::config::LOCAL_LISTEN_HOST, self.cfg.listen.port),
@@ -945,6 +967,7 @@ mod tests {
     fn active(streaming: bool) -> ActiveRequest {
         ActiveRequest {
             id: 1,
+            model_key: "m".into(),
             method: "POST".into(),
             path: "/v1/chat/completions".into(),
             model: "M".into(),

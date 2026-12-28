@@ -1,4 +1,5 @@
 mod body;
+mod catalog;
 mod config;
 mod ddns;
 mod error;
@@ -16,7 +17,7 @@ mod tunnel;
 mod wireguard_admin;
 mod wireguard_helper;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::{Config, LOCAL_LISTEN_HOST, resolve_config_path};
 use logger::Logger;
@@ -62,6 +63,11 @@ enum Command {
     Ddns {
         #[command(subcommand)]
         action: DdnsCommand,
+    },
+    /// Manage the model catalog (models.json)
+    Models {
+        #[command(subcommand)]
+        action: ModelsCliCommand,
     },
     /// Inspect and manage runtime dependencies (Splash, models)
     Deps {
@@ -207,6 +213,65 @@ enum DoctorFormat {
 }
 
 #[derive(Subcommand, Debug)]
+enum ModelsCliCommand {
+    /// List configured models with their stable keys
+    List,
+    /// Add a model to models.json
+    Add {
+        /// Hugging Face model id (as used by Splash, e.g. unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL)
+        id: String,
+        /// Display name (defaults to the model id)
+        #[arg(long)]
+        name: Option<String>,
+        /// Additional client alias (repeatable)
+        #[arg(long = "alias")]
+        aliases: Vec<String>,
+        /// Extra argument passed to Splash (repeatable)
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// Extra environment variable KEY=VALUE (repeatable)
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// Make this the default model
+        #[arg(long)]
+        default: bool,
+    },
+    /// Rename a model or replace its aliases
+    Rename {
+        /// Model key, name or alias
+        model: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Replace aliases (repeatable; pass --clear-aliases to remove all)
+        #[arg(long = "alias")]
+        aliases: Vec<String>,
+        #[arg(long)]
+        clear_aliases: bool,
+    },
+    /// Set the default model
+    Default {
+        /// Model key, name or alias
+        model: String,
+    },
+    /// Remove a model from the catalog (keeps its weights)
+    Remove {
+        /// Model key, name or alias
+        model: String,
+        /// Default model when removing the current default
+        #[arg(long)]
+        new_default: Option<String>,
+    },
+    /// Delete the weights of a previously removed model (asks for confirmation)
+    DeleteWeights {
+        /// Model key of the removed catalog entry
+        key: String,
+        /// Skip the interactive confirmation (for scripts)
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum DepsCommand {
     /// List runtime dependencies and the local models
     List,
@@ -242,6 +307,9 @@ enum ModelsCommand {
     Remove {
         /// The model id as shown by `freeside deps models`
         id: String,
+        /// Skip the interactive confirmation (for scripts)
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -276,6 +344,9 @@ fn main() {
         Command::Ddns { action } => tokio::runtime::Runtime::new()
             .context("Tokio-Runtime starten")
             .and_then(|rt| rt.block_on(ddns_command(config_path, action))),
+        Command::Models { action } => tokio::runtime::Runtime::new()
+            .context("Tokio-Runtime starten")
+            .and_then(|rt| rt.block_on(models_command(config_path, action))),
         Command::Deps { action } => deps(config_path, action),
         Command::Wireguard { action } => tokio::runtime::Runtime::new()
             .context("Tokio-Runtime starten")
@@ -334,6 +405,16 @@ fn main() {
 
 async fn serve(config_path: PathBuf) -> Result<()> {
     let cfg = Arc::new(Config::load(&config_path)?);
+    if cfg.catalog.ensure_persisted()? {
+        let log = Logger::new(cfg.splash.log_file.clone());
+        log.info(
+            "model.catalog.migrated",
+            &format!(
+                "Migrated legacy models[] from config.json to {}",
+                cfg.catalog.path().display()
+            ),
+        );
+    }
     let state_dir = cfg
         .splash
         .state_file
@@ -348,7 +429,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         Logger::with_fields(vec![
             ("configPath", json!(cfg.config_path)),
             ("instanceLock", json!(instance_lock.path())),
-            ("models", json!(cfg.models.len())),
+            ("models", json!(cfg.models().len())),
             (
                 "listen",
                 json!(format!("{LOCAL_LISTEN_HOST}:{}", cfg.listen.port)),
@@ -953,6 +1034,397 @@ fn dependency_report(config_path: &Path) -> runtime::DependencyReport {
     runtime::report(&base, configured, &splash_search_paths())
 }
 
+fn catalog_path_for_config(config_path: &Path) -> PathBuf {
+    let state_file = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.pointer("/splash/stateFile")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "~/Library/Application Support/Freeside/state.json".into());
+    let state_file = config::expand_home(&state_file);
+    state_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(catalog::CATALOG_FILE)
+}
+
+fn confirm_weight_deletion(what: &str) -> Result<()> {
+    eprint!("Delete the weights of {what} permanently? [y/N] ");
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("read confirmation")?;
+    let answer = answer.trim().to_lowercase();
+    if answer != "y" && answer != "yes" {
+        bail!("aborted; no weights were deleted");
+    }
+    Ok(())
+}
+
+async fn running_server_port(cfg: &Config) -> Option<u16> {
+    let port = cfg.listen.port;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(600))
+        .build()
+        .ok()?;
+    let res = client
+        .get(format!("http://127.0.0.1:{port}/v1/proxy/models"))
+        .send()
+        .await
+        .ok()?;
+    res.status().is_success().then_some(port)
+}
+
+async fn server_model_request(
+    port: u16,
+    method: reqwest::Method,
+    path: &str,
+    action: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let client = reqwest::Client::new();
+    let mut req = client
+        .request(method, format!("http://127.0.0.1:{port}{path}"))
+        .header("X-Freeside-Action", action);
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let res = req.send().await.context("talk to running server")?;
+    let status = res.status();
+    let value: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+    if !status.is_success() {
+        let message = value
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .or_else(|| value.get("message").and_then(|m| m.as_str()))
+            .unwrap_or("request failed");
+        bail!("{message}");
+    }
+    Ok(value)
+}
+
+fn parse_env_pairs(values: &[String]) -> Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    for item in values {
+        let Some((key, value)) = item.split_once('=') else {
+            bail!("--env expects KEY=VALUE, got '{item}'");
+        };
+        if key.trim().is_empty() {
+            bail!("--env expects a non-empty KEY");
+        }
+        out.insert(key.to_string(), value.to_string());
+    }
+    Ok(out)
+}
+
+fn print_model_catalog(catalog: &serde_json::Value) {
+    if let Some(models) = catalog.get("models").and_then(|v| v.as_array()) {
+        for m in models {
+            let key = m.get("key").and_then(|v| v.as_str()).unwrap_or("?");
+            let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            let default = m.get("default").and_then(|v| v.as_bool()).unwrap_or(false);
+            println!(
+                "{key}  {name}  {id}{}",
+                if default { "  (default)" } else { "" }
+            );
+        }
+    }
+    if let Some(removed) = catalog.get("removed").and_then(|v| v.as_array())
+        && !removed.is_empty()
+    {
+        println!(
+            "Removed entries (weights can be deleted with `freeside models delete-weights <key>`):"
+        );
+        for m in removed {
+            println!(
+                "  {}  {}  {}  deletedAt={}",
+                m.get("key").and_then(|v| v.as_str()).unwrap_or("?"),
+                m.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                m.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                m.get("deletedAt").and_then(|v| v.as_str()).unwrap_or("?")
+            );
+        }
+    }
+}
+
+async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Result<()> {
+    match action {
+        ModelsCliCommand::List => {
+            let cfg = Config::load(&config_path);
+            if let Ok(cfg) = &cfg
+                && let Some(port) = running_server_port(cfg).await
+            {
+                let catalog = server_model_request(
+                    port,
+                    reqwest::Method::GET,
+                    "/v1/proxy/models",
+                    "model-list",
+                    None,
+                )
+                .await?;
+                print_model_catalog(&catalog);
+                return Ok(());
+            }
+            let cfg = cfg?;
+            cfg.catalog.ensure_persisted()?;
+            let models: Vec<serde_json::Value> = cfg
+                .models()
+                .iter()
+                .map(|m| {
+                    json!({
+                        "key": m.key,
+                        "id": m.id,
+                        "name": m.name,
+                        "default": m.slot == cfg.default_model(),
+                    })
+                })
+                .collect();
+            print_model_catalog(&json!({"models": models, "removed": cfg.catalog.tombstones()}));
+            Ok(())
+        }
+        ModelsCliCommand::Add {
+            id,
+            name,
+            aliases,
+            args,
+            env,
+            default,
+        } => {
+            let input = catalog::NewModel {
+                id,
+                name,
+                aliases,
+                args,
+                env: parse_env_pairs(&env)?,
+                created: None,
+            };
+            let loaded = match Config::load(&config_path) {
+                Ok(cfg) => Ok(cfg),
+                Err(err) => {
+                    let path = catalog_path_for_config(&config_path);
+                    if format!("{err:#}").contains("No models configured") && !path.is_file() {
+                        let cat = catalog::Catalog::create_with_model(path, input.clone())?;
+                        let model = cat.models().into_iter().next().unwrap();
+                        println!("Added model {} ({})", model.name, model.key);
+                        return Ok(());
+                    }
+                    Err(err)
+                }
+            };
+            let cfg = loaded?;
+            if let Some(port) = running_server_port(&cfg).await {
+                let mut body = json!({
+                    "id": input.id,
+                    "name": input.name,
+                    "aliases": input.aliases,
+                    "args": input.args,
+                    "env": input.env,
+                    "default": default,
+                });
+                if body.get("name").is_some_and(|v| v.is_null()) {
+                    body.as_object_mut().unwrap().remove("name");
+                }
+                let model = server_model_request(
+                    port,
+                    reqwest::Method::POST,
+                    "/v1/proxy/models",
+                    "model-add",
+                    Some(body),
+                )
+                .await?;
+                println!(
+                    "Added model {} ({})",
+                    model.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                    model.get("key").and_then(|v| v.as_str()).unwrap_or("?")
+                );
+                return Ok(());
+            }
+            let model = cfg.add_model(input)?;
+            if default {
+                cfg.set_default_model(model.slot)?;
+            }
+            println!("Added model {} ({})", model.name, model.key);
+            Ok(())
+        }
+        ModelsCliCommand::Rename {
+            model,
+            name,
+            aliases,
+            clear_aliases,
+        } => {
+            if clear_aliases && !aliases.is_empty() {
+                bail!("--alias and --clear-aliases cannot be combined");
+            }
+            let cfg = Config::load(&config_path)?;
+            let slot = cfg
+                .resolve_ref(&model)
+                .ok_or_else(|| anyhow!("model '{model}' not found"))?;
+            let key = cfg.require_model(slot).key.clone();
+            let new_aliases = if clear_aliases {
+                Some(Vec::new())
+            } else if aliases.is_empty() {
+                None
+            } else {
+                Some(aliases)
+            };
+            if let Some(port) = running_server_port(&cfg).await {
+                let mut body = json!({});
+                if let Some(name) = &name {
+                    body["name"] = json!(name);
+                }
+                if let Some(alias_list) = &new_aliases {
+                    body["aliases"] = json!(alias_list);
+                }
+                let updated = server_model_request(
+                    port,
+                    reqwest::Method::POST,
+                    &format!("/v1/proxy/models/{key}/rename"),
+                    "model-rename",
+                    Some(body),
+                )
+                .await?;
+                println!(
+                    "Renamed model {} (key {})",
+                    updated.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                    key
+                );
+            } else {
+                let updated = cfg.rename_model(slot, name, new_aliases)?;
+                println!("Renamed model {} (key {})", updated.name, updated.key);
+            }
+            Ok(())
+        }
+        ModelsCliCommand::Default { model } => {
+            let cfg = Config::load(&config_path)?;
+            let slot = cfg
+                .resolve_ref(&model)
+                .ok_or_else(|| anyhow!("model '{model}' not found"))?;
+            let key = cfg.require_model(slot).key.clone();
+            if let Some(port) = running_server_port(&cfg).await {
+                let updated = server_model_request(
+                    port,
+                    reqwest::Method::POST,
+                    &format!("/v1/proxy/models/{key}/default"),
+                    "model-default",
+                    None,
+                )
+                .await?;
+                println!(
+                    "Default model: {} ({})",
+                    updated.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                    key
+                );
+            } else {
+                let updated = cfg.set_default_model(slot)?;
+                println!("Default model: {} ({})", updated.name, updated.key);
+            }
+            Ok(())
+        }
+        ModelsCliCommand::Remove { model, new_default } => {
+            let cfg = Config::load(&config_path)?;
+            let slot = cfg
+                .resolve_ref(&model)
+                .ok_or_else(|| anyhow!("model '{model}' not found"))?;
+            let key = cfg.require_model(slot).key.clone();
+            let new_default_slot = match new_default {
+                Some(name) => Some(
+                    cfg.resolve_ref(&name)
+                        .ok_or_else(|| anyhow!("model '{name}' not found"))?,
+                ),
+                None => None,
+            };
+            if let Some(port) = running_server_port(&cfg).await {
+                let body =
+                    new_default_slot.map(|s| json!({"newDefault": cfg.require_model(s).key}));
+                let removed = server_model_request(
+                    port,
+                    reqwest::Method::DELETE,
+                    &format!("/v1/proxy/models/{key}"),
+                    "model-remove",
+                    body,
+                )
+                .await?;
+                println!(
+                    "Removed model {} ({}) from the catalog; weights were kept",
+                    removed.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                    key
+                );
+            } else {
+                let removed = cfg.remove_model(slot, new_default_slot)?;
+                println!(
+                    "Removed model {} ({}) from the catalog; weights were kept",
+                    removed.name, removed.key
+                );
+            }
+            Ok(())
+        }
+        ModelsCliCommand::DeleteWeights { key, yes } => {
+            let cfg = Config::load(&config_path)?;
+            let slot = cfg
+                .catalog
+                .slot_for_key(&key)
+                .ok_or_else(|| anyhow!("unknown model key '{key}'"))?;
+            let Some((_, name, id)) = cfg.catalog.removed_info(slot) else {
+                bail!(
+                    "Model {key} is still in the catalog; remove it first with `freeside models remove`"
+                );
+            };
+            let shared = cfg.catalog.active_with_id(&id);
+            if !shared.is_empty() {
+                let names: Vec<String> = shared.iter().map(|m| m.name.clone()).collect();
+                bail!(
+                    "Weights of {id} are still used by: {}. Refusing to delete shared weights",
+                    names.join(", ")
+                );
+            }
+            if !yes {
+                confirm_weight_deletion(&format!("{name} ({id}, key {key})"))?;
+            }
+            if let Some(port) = running_server_port(&cfg).await {
+                let result = server_model_request(
+                    port,
+                    reqwest::Method::POST,
+                    &format!("/v1/proxy/models/{key}/delete-weights"),
+                    "model-delete-weights",
+                    Some(json!({"confirm": key})),
+                )
+                .await?;
+                println!(
+                    "Deleted weights of {name} ({id}): {} freed",
+                    format_bytes(
+                        result
+                            .get("bytesFreed")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                    )
+                );
+            } else {
+                let removal = runtime::remove_model(&id)?;
+                println!(
+                    "Deleted weights of {name} ({id}): {} freed ({} pin owner(s), {} pin(s), {} snapshot(s), {} blob(s)){}",
+                    format_bytes(removal.bytes_freed),
+                    removal.pin_owners_removed,
+                    removal.pins_removed,
+                    removal.snapshots_removed,
+                    removal.blobs_removed,
+                    if removal.resolved_removed {
+                        ""
+                    } else {
+                        "; resolved assembly still used by another selection"
+                    }
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 fn deps(config_path: PathBuf, action: DepsCommand) -> Result<()> {
     let report = dependency_report(&config_path);
     match action {
@@ -990,7 +1462,10 @@ fn deps(config_path: PathBuf, action: DepsCommand) -> Result<()> {
             Ok(())
         }
         DepsCommand::Models { action } => match action {
-            Some(ModelsCommand::Remove { id }) => {
+            Some(ModelsCommand::Remove { id, yes }) => {
+                if !yes {
+                    confirm_weight_deletion(&format!("model store entry '{id}'"))?;
+                }
                 let removal = runtime::remove_model(&id)?;
                 println!(
                     "Model {id} removed ({} pin owner(s), {} pin(s), {} snapshot(s), {} blob(s), {} freed){}",
@@ -1543,13 +2018,13 @@ fn print_doctor_human(report: &DoctorReport) {
     } else {
         println!("DDNS:          disabled");
     }
-    println!("Models:        {}", cfg.models.len());
-    for m in &cfg.models {
+    println!("Models:        {}", cfg.models().len());
+    for m in cfg.models() {
         println!(
             "  - {} -> {}{}",
             m.name,
             m.id,
-            if m.key == cfg.default_model {
+            if m.slot == cfg.default_model() {
                 " (default)"
             } else {
                 ""
@@ -1627,10 +2102,10 @@ fn doctor_json(report: &DoctorReport) -> serde_json::Value {
             "tokenSource": cfg.ddns.token_source.as_str(),
             "stateFile": cfg.ddns.state_file,
         },
-        "models": cfg.models.iter().map(|m| json!({
+        "models": cfg.models().iter().map(|m| json!({
             "name": m.name,
             "id": m.id,
-            "default": m.key == cfg.default_model,
+            "default": m.slot == cfg.default_model(),
         })).collect::<Vec<_>>(),
         "checks": report.checks.iter().map(|c| json!({
             "name": c.name,
