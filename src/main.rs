@@ -1767,7 +1767,12 @@ fn bootstrap_or_wait(domain: &str, plist_path: &Path) -> Result<()> {
     }
 }
 
-fn service_start() -> Result<()> {
+fn validate_service_config(config_path: &Path) -> Result<()> {
+    Config::load(config_path).map(|_| ())
+}
+
+fn service_start(config_path: &Path) -> Result<()> {
+    validate_service_config(config_path)?;
     let domain = launch_domain()?;
     if let Some(pid) = loaded_pid()? {
         println!("Freeside service already loaded (pid {pid})");
@@ -1796,7 +1801,8 @@ fn service_stop() -> Result<()> {
     Ok(())
 }
 
-fn service_restart() -> Result<()> {
+fn service_restart(config_path: &Path) -> Result<()> {
+    validate_service_config(config_path)?;
     let domain = launch_domain()?;
     let plist_path = ensure_plist()?;
     if loaded_pid()?.is_some()
@@ -1860,9 +1866,9 @@ fn service_uninstall() -> Result<()> {
 
 fn service(config_path: PathBuf, action: ServiceCommand) -> Result<()> {
     match action {
-        ServiceCommand::Start => service_start(),
+        ServiceCommand::Start => service_start(&config_path),
         ServiceCommand::Stop => service_stop(),
-        ServiceCommand::Restart => service_restart(),
+        ServiceCommand::Restart => service_restart(&config_path),
         ServiceCommand::Status => service_status(&config_path),
         ServiceCommand::Uninstall => service_uninstall(),
         ServiceCommand::Install { force } => {
@@ -1962,6 +1968,29 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn service_start_validates_config_before_launching() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"splash":{"port":9001},"listen":{"host":"127.0.0.1","port":9000},"models":[{"name":"A","id":"owner/A"}]}"#,
+        )
+        .unwrap();
+        let err = validate_service_config(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown field") && err.contains("host"),
+            "{err}"
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"splash":{"port":9001},"listen":{"port":9000},"models":[{"name":"A","id":"owner/A"}]}"#,
+        )
+        .unwrap();
+        validate_service_config(&path).unwrap();
     }
 
     #[test]

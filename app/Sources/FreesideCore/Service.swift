@@ -374,9 +374,15 @@ public actor LocalService {
         return output.filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
-    public func start() async throws -> String { try await action("start") }
+    public func start() async throws -> String {
+        try await validateConfig()
+        return try await action("start")
+    }
     public func stop() async throws -> String { try await action("stop") }
-    public func restart() async throws -> String { try await action("restart") }
+    public func restart() async throws -> String {
+        try await validateConfig()
+        return try await action("restart")
+    }
     public func uninstall() async throws -> String { try await action("uninstall") }
 
     /// Installs the root WireGuard helper via a one-time macOS admin prompt.
@@ -522,14 +528,17 @@ public actor LocalService {
         return "Konfiguration gespeichert."
     }
 
-    private static func cliMessage(_ result: ProcessResult) -> String {
+    private static func cliMessage(
+        _ result: ProcessResult,
+        fallback: String = "Konfiguration konnte nicht geprüft werden."
+    ) -> String {
         let raw = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? result.stdout : result.stderr
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("Error: ") {
             return String(trimmed.dropFirst("Error: ".count))
         }
-        return trimmed.isEmpty ? "Konfiguration konnte nicht geprüft werden." : trimmed
+        return trimmed.isEmpty ? fallback : trimmed
     }
 
     public func status() async throws -> ServiceStatus {
@@ -559,7 +568,8 @@ public actor LocalService {
     private func action(_ name: String) async throws -> String {
         let result = try await run(binary.url, arguments: ["--config", configURL.path, "service", name])
         guard result.exitCode == 0 else {
-            throw FreesideError.unreachable(result.stderr.isEmpty ? result.stdout : result.stderr)
+            throw FreesideError.unreachable(
+                Self.cliMessage(result, fallback: "\(name) fehlgeschlagen."))
         }
         return result.stdout
     }
