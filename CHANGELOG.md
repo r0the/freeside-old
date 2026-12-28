@@ -9,6 +9,12 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+### Fixed
+
+- `freeside service start`/`restart` validate the configuration first and
+  report configuration errors cleanly; the macOS app shows them in the
+  Server view instead of a generic launchctl failure.
+
 ## [0.7.0] - 2026-12-28
 
 ### Added
