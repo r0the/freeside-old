@@ -1,8 +1,11 @@
 use crate::ddns::{DdnsConfig, DdnsFile};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -599,8 +602,16 @@ impl Config {
                 }
             }
         };
-        let peers = crate::tunnel::parse_configured_peers(&wg_file.peers, &server_address)
-            .map_err(|err| anyhow!("wireguard.peers: {err}"))?;
+        // Peer metadata is server-managed and lives in wireguard-peers.json
+        // next to the state files. Legacy `wireguard.peers[]` in config.json
+        // is only read for migration while that managed file does not exist.
+        let managed_peers = state_dir.join(crate::tunnel::PEERS_FILE);
+        let peers = if managed_peers.is_file() {
+            Vec::new()
+        } else {
+            crate::tunnel::parse_configured_peers(&wg_file.peers, &server_address)
+                .map_err(|err| anyhow!("wireguard.peers: {err}"))?
+        };
         let wireguard_admin_file = cfg.wireguard_admin.clone().unwrap_or_default();
         let wireguard_admin = WireguardAdminConfig {
             enabled: wireguard_admin_file.enabled.unwrap_or(wg_file.enabled),
@@ -735,6 +746,54 @@ pub fn is_valid_splash_alias_name(s: &str) -> bool {
     }
     !s.chars()
         .any(|c| c.is_whitespace() || ":/?#[]@%&".contains(c))
+}
+
+/// Cross-process advisory lock for read-modify-write updates of a JSON file
+/// (sibling `.<filename>.lock`). Released when the returned file handle is
+/// dropped.
+pub(crate) struct ConfigFileLock {
+    _file: std::fs::File,
+}
+
+pub(crate) fn lock_config_file(config_path: &Path) -> Result<ConfigFileLock> {
+    let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = config_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "config.json".into());
+    let lock_path = parent.join(format!(".{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open config lock {}", lock_path.display()))?;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("lock config {}", config_path.display()));
+    }
+    Ok(ConfigFileLock { _file: file })
+}
+
+pub(crate) fn read_config_json(config_path: &Path) -> Result<Value> {
+    let raw = std::fs::read_to_string(config_path)
+        .with_context(|| format!("read {}", config_path.display()))?;
+    let value: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parse {} as JSON", config_path.display()))?;
+    if !value.is_object() {
+        bail!("configuration root must be a JSON object");
+    }
+    Ok(value)
 }
 
 #[cfg(test)]

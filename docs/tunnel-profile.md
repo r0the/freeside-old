@@ -117,8 +117,8 @@ freeside wireguard peer qr iphone --output iphone-qr.png   # PNG, mode 0600
 | --- | --- | --- |
 | Server private key | State file `~/Library/Application Support/Freeside/wireguard.json`, mode `0600` | `freeside wireguard server-config` only |
 | Peer private keys | Same state file, mode `0600` | Create/rotate response (`profile.peer.privateKey`), `.conf`, QR code |
-| Peer preshared keys | `config.json` (`wireguard.peers[].presharedKey`), mode `0600` | Server config generation; never in peer listings/status |
-| Peer public keys | `config.json` (`wireguard.peers[].publicKey`) | Peer listing, server config, status |
+| Peer preshared keys | `wireguard-peers.json` (`peers[].presharedKey`), mode `0600` | Server config generation; never in peer listings/status |
+| Peer public keys | `wireguard-peers.json` (`peers[].publicKey`) | Peer listing, server config, status |
 
 The core never puts private keys in `config.json`, logs, peer listings
 (`GET /v1/proxy/wireguard/peers`), `GET /wireguard/status` or `/status`.
@@ -132,18 +132,28 @@ peer generates a new key pair and stores the private key.
 
 ## 4. Server-side peer rules
 
-`wireguard.peers[]` in `config.json`:
+Peers are stored in the server-managed file `wireguard-peers.json` next to
+the state files (mode `0600`), not in `config.json`:
 
 ```json
 {
-  "name": "iphone",
-  "publicKey": "…",
-  "allowedIps": ["10.77.0.5/32"],
-  "presharedKey": "…",
-  "createdAt": "2026-12-27T10:00:00Z",
-  "note": "Beispielgerät"
+  "peers": [
+    {
+      "name": "iphone",
+      "publicKey": "…",
+      "allowedIps": ["10.77.0.5/32"],
+      "presharedKey": "…",
+      "createdAt": "2026-12-27T10:00:00Z",
+      "note": "Beispielgerät"
+    }
+  ]
 }
 ```
+
+Legacy `wireguard.peers[]` in `config.json` is migrated once at startup into
+`wireguard-peers.json` and ignored afterwards; the server never rewrites
+`config.json`. Managed peers are validated together with the operator config
+(`freeside config validate`).
 
 Validation enforced at startup and on API updates:
 
@@ -171,10 +181,10 @@ listener.
 | --- | --- | --- |
 | `GET /wireguard/status` | – | Read-only `wg show all dump` status merged with configured peers (no secrets). Degrades with `"status":"unavailable"` when `wg` or the interface is unavailable. |
 | `GET /v1/proxy/wireguard/peers` | – | Configured peers, endpoint; no private/preshared keys. |
-| `POST /v1/proxy/wireguard/peers` | `wireguard-peer-create` | Body `{"name":"…","note":"…","presharedKey":true}`; creates keys/address, persists config/state, returns `201` with `{peer, profile, conf}`. |
+| `POST /v1/proxy/wireguard/peers` | `wireguard-peer-create` | Body `{"name":"…","note":"…","presharedKey":true}`; creates keys/address, persists `wireguard-peers.json`/`wireguard.json`, returns `201` with `{peer, profile, conf}`. |
 | `POST /v1/proxy/wireguard/peers/{name}/qr` | `wireguard-peer-qr` | Returns the peer profile as `image/png` QR code. |
-| `POST /v1/proxy/wireguard/peers/{name}/rotate` | `wireguard-peer-rotate` | Generates new private/public key (and new PSK when enabled), updates config/state, returns `{peer, profile, conf}`. Old profile stops working. |
-| `DELETE /v1/proxy/wireguard/peers/{name}` | `wireguard-peer-delete` | Removes peer from config and state (local listener only). |
+| `POST /v1/proxy/wireguard/peers/{name}/rotate` | `wireguard-peer-rotate` | Generates new private/public key (and new PSK when enabled), updates the managed peer/key files, returns `{peer, profile, conf}`. Old profile stops working. |
+| `DELETE /v1/proxy/wireguard/peers/{name}` | `wireguard-peer-delete` | Removes the peer from the managed peer/key files (local listener only). |
 
 CLI:
 

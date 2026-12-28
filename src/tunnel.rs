@@ -2,15 +2,17 @@
 //!
 //! Freeside is the single source of truth for tunnel configuration. This
 //! module defines the canonical `freeside-tunnel` v1 profile, generates
-//! X25519 keys, renders `.conf`/QR exports, and manages the peers listed in
-//! `wireguard.peers[]`.
+//! X25519 keys, renders `.conf`/QR exports, and manages the peers stored in
+//! the server-managed `wireguard-peers.json` file.
 //!
 //! The core never implements a tunnel: it only generates profiles and
 //! read-only status (see [`crate::wireguard_admin`]). Private keys never
-//! appear in `config.json`, logs, peer listings or the status endpoint; the
-//! server's private key and the peers' private keys live in a `0600` state
-//! file next to the other state files. A peer's own private key is only
-//! returned by the enrolment/rotation/QR responses.
+//! appear in `config.json` or `wireguard-peers.json`, logs, peer listings or
+//! the status endpoint; the server's private key and the peers' private keys
+//! live in a `0600` `wireguard.json` state file next to the other state files.
+//! Legacy `wireguard.peers[]` entries in `config.json` are migrated once into
+//! `wireguard-peers.json` and ignored afterwards. A peer's own private key is
+//! only returned by the enrolment/rotation/QR responses.
 //!
 //! See `docs/tunnel-profile.md` and ADR 0002.
 
@@ -33,6 +35,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const PROFILE_FORMAT: &str = "freeside-tunnel";
 pub const PROFILE_VERSION: u32 = 1;
+/// Server-managed peer metadata file next to the other state files.
+pub const PEERS_FILE: &str = "wireguard-peers.json";
 pub const DEFAULT_MTU: u16 = 1420;
 pub const DEFAULT_KEEPALIVE: u16 = 25;
 
@@ -528,7 +532,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct WireguardService {
     inner: Arc<RwLock<Inner>>,
-    config_path: PathBuf,
+    peers_path: PathBuf,
     state_path: PathBuf,
     logger: Logger,
     write_lock: Arc<tokio::sync::Mutex<()>>,
@@ -537,25 +541,29 @@ pub struct WireguardService {
 }
 
 impl WireguardService {
-    pub fn new(config: &WireguardConfig, config_path: PathBuf, logger: Logger) -> Arc<Self> {
+    pub fn new(config: &WireguardConfig, logger: Logger) -> Result<Arc<Self>> {
+        let peers_path = config.state_dir.join(PEERS_FILE);
+        let peers = load_managed_peers(config, &peers_path, &logger)?;
+        let mut effective = config.clone();
+        effective.peers = peers;
         let state_path = config.state_dir.join("wireguard.json");
         let state = load_state(&state_path, &logger);
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             inner: Arc::new(RwLock::new(Inner {
-                config: config.clone(),
+                config: effective,
                 state,
             })),
-            config_path,
+            peers_path,
             state_path,
             logger,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             helper_interface: Arc::new(std::sync::Mutex::new(None)),
             helper_error: Arc::new(std::sync::Mutex::new(None)),
-        })
+        }))
     }
 
-    pub fn from_config(cfg: &Config, logger: Logger) -> Arc<Self> {
-        Self::new(&cfg.wireguard, cfg.config_path.clone(), logger)
+    pub fn from_config(cfg: &Config, logger: Logger) -> Result<Arc<Self>> {
+        Self::new(&cfg.wireguard, logger)
     }
 
     /// Peer list without private keys or preshared-key material.
@@ -748,10 +756,10 @@ impl WireguardService {
             .map_err(|err| PeerError::Internal(format!("could not store tunnel state: {err}")))?;
         let mut new_peers = inner.config.peers.clone();
         new_peers.push(peer.clone());
-        if let Err(err) = persist_peers(&self.config_path, &new_peers) {
+        if let Err(err) = persist_peers_file(&self.peers_path, &new_peers) {
             let _ = write_json_atomic(&self.state_path, &old_state);
             return Err(PeerError::Internal(format!(
-                "could not update configuration: {err}"
+                "could not update peer store: {err}"
             )));
         }
         inner.config.peers = new_peers;
@@ -813,10 +821,10 @@ impl WireguardService {
             .map_err(|err| PeerError::Internal(format!("could not store tunnel state: {err}")))?;
         let mut new_peers = inner.config.peers.clone();
         new_peers[index] = peer.clone();
-        if let Err(err) = persist_peers(&self.config_path, &new_peers) {
+        if let Err(err) = persist_peers_file(&self.peers_path, &new_peers) {
             let _ = write_json_atomic(&self.state_path, &old_state);
             return Err(PeerError::Internal(format!(
-                "could not update configuration: {err}"
+                "could not update peer store: {err}"
             )));
         }
         inner.config.peers = new_peers;
@@ -859,10 +867,10 @@ impl WireguardService {
         new_peers.remove(index);
         let mut new_state = old_state.clone();
         new_state.peers.remove(name);
-        persist_peers(&self.config_path, &new_peers)
-            .map_err(|err| PeerError::Internal(format!("could not update configuration: {err}")))?;
+        persist_peers_file(&self.peers_path, &new_peers)
+            .map_err(|err| PeerError::Internal(format!("could not update peer store: {err}")))?;
         if let Err(err) = write_json_atomic(&self.state_path, &new_state) {
-            let _ = persist_peers(&self.config_path, &old_peers);
+            let _ = persist_peers_file(&self.peers_path, &old_peers);
             return Err(PeerError::Internal(format!(
                 "could not store tunnel state: {err}"
             )));
@@ -960,6 +968,30 @@ impl WireguardService {
         Ok(out)
     }
 
+    /// Reloads operator WireGuard settings, managed peers and key state from
+    /// disk (used by SIGHUP reload and after CLI peer changes).
+    pub async fn reload_from_config(
+        self: &Arc<Self>,
+        config: &WireguardConfig,
+    ) -> Result<(), String> {
+        let _guard = self.write_lock.lock().await;
+        let service = self.clone();
+        let config = config.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            let peers = load_managed_peers(&config, &service.peers_path, &service.logger)?;
+            let state = load_state(&service.state_path, &service.logger);
+            let mut effective = config;
+            effective.peers = peers;
+            let mut inner = service.inner.write().unwrap();
+            inner.config = effective;
+            inner.state = state;
+            Ok(())
+        })
+        .await
+        .map_err(|err| format!("WireGuard reload task failed: {err}"))?;
+        result.map_err(|err| format!("{err:#}"))
+    }
+
     /// Last error reported while applying the tunnel through the helper.
     pub fn helper_error(&self) -> Option<String> {
         self.helper_error.lock().unwrap().clone()
@@ -1043,19 +1075,15 @@ fn load_state(path: &Path, logger: &Logger) -> TunnelState {
     }
 }
 
-fn persist_peers(config_path: &Path, peers: &[WireguardPeer]) -> std::io::Result<()> {
-    let raw = fs::read_to_string(config_path)?;
-    let mut root: Value = serde_json::from_str(&raw)
-        .map_err(|err| std::io::Error::other(format!("config is not valid JSON: {err}")))?;
-    let root_obj = root
-        .as_object_mut()
-        .ok_or_else(|| std::io::Error::other("config root is not a JSON object"))?;
-    let mut wg_obj = root_obj
-        .get("wireguard")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let peer_values: Vec<Value> = peers
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PeersFile {
+    #[serde(default)]
+    peers: Vec<crate::config::WireguardPeerFile>,
+}
+
+fn peer_values(peers: &[WireguardPeer]) -> Vec<Value> {
+    peers
         .iter()
         .map(|peer| {
             let mut obj = Map::new();
@@ -1071,13 +1099,80 @@ fn persist_peers(config_path: &Path, peers: &[WireguardPeer]) -> std::io::Result
             }
             Value::Object(obj)
         })
-        .collect();
-    wg_obj.insert("peers".into(), Value::Array(peer_values));
-    root_obj.insert("wireguard".into(), Value::Object(wg_obj));
-    write_json_atomic(config_path, &root)
+        .collect()
 }
 
-/// Parses `wireguard.peers[]` from configuration and validates it.
+fn write_peers_file(path: &Path, peers: &[WireguardPeer]) -> std::io::Result<()> {
+    let _lock = crate::config::lock_config_file(path)
+        .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
+    let value = json!({ "peers": peer_values(peers) });
+    write_json_atomic(path, &value)
+}
+
+fn persist_peers_file(path: &Path, peers: &[WireguardPeer]) -> std::io::Result<()> {
+    write_peers_file(path, peers)
+}
+
+fn load_managed_peers(
+    config: &WireguardConfig,
+    peers_path: &Path,
+    logger: &Logger,
+) -> Result<Vec<WireguardPeer>> {
+    if peers_path.is_file() {
+        let raw = fs::read_to_string(peers_path)
+            .with_context(|| format!("read {}", peers_path.display()))?;
+        let file: PeersFile = serde_json::from_str(&raw)
+            .with_context(|| format!("parse {}", peers_path.display()))?;
+        return parse_configured_peers(&file.peers, &config.server_address)
+            .map_err(|err| anyhow!("{PEERS_FILE}: {err}"));
+    }
+    if config.peers.is_empty() {
+        return Ok(Vec::new());
+    }
+    write_peers_file(peers_path, &config.peers).with_context(|| {
+        format!(
+            "migrate legacy peer configuration to {}",
+            peers_path.display()
+        )
+    })?;
+    logger.info(
+        "wireguard.peers_migrated",
+        &format!(
+            "Migrated {} WireGuard peer(s) from config.json to {}",
+            config.peers.len(),
+            peers_path.display()
+        ),
+    );
+    Ok(config.peers.clone())
+}
+
+/// Validates the managed peer file (if present) together with the operator
+/// WireGuard settings. Used by `freeside config validate`.
+pub fn validate_managed_peers(config: &WireguardConfig) -> Result<()> {
+    let path = config.state_dir.join(PEERS_FILE);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let file: PeersFile =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    parse_configured_peers(&file.peers, &config.server_address)
+        .map(|_| ())
+        .map_err(|err| anyhow!("{PEERS_FILE}: {err}"))
+}
+
+/// Number of configured peers across the managed file and legacy fallback.
+pub fn peer_count(config: &WireguardConfig) -> usize {
+    let path = config.state_dir.join(PEERS_FILE);
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(file) = serde_json::from_str::<PeersFile>(&raw)
+    {
+        return file.peers.len();
+    }
+    config.peers.len()
+}
+
+/// Parses peer entries from config or the managed peer file and validates them.
 pub(crate) fn parse_configured_peers(
     peers: &[crate::config::WireguardPeerFile],
     server_address: &str,
@@ -1356,7 +1451,7 @@ mod tests {
     async fn manages_peer_lifecycle_without_leaking_private_keys_in_config() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(dir.path());
-        let service = WireguardService::from_config(&cfg, Logger::new(None));
+        let service = WireguardService::from_config(&cfg, Logger::new(None)).unwrap();
         assert!(service.peers_json()["peers"].as_array().unwrap().is_empty());
 
         let enrollment = service
@@ -1375,23 +1470,26 @@ mod tests {
         assert!(enrollment.conf.contains("PrivateKey = "));
         assert_eq!(enrollment.profile.qr_payload(), enrollment.conf);
 
+        let peers_path = dir.path().join(PEERS_FILE);
         let stored: Value =
-            serde_json::from_str(&fs::read_to_string(dir.path().join("config.json")).unwrap())
-                .unwrap();
-        let peer_json = &stored["wireguard"]["peers"][0];
+            serde_json::from_str(&fs::read_to_string(&peers_path).unwrap()).unwrap();
+        let peer_json = &stored["peers"][0];
         assert_eq!(peer_json["name"], "iphone");
         assert!(peer_json.get("privateKey").is_none());
         assert!(peer_json.get("publicKey").is_some());
         assert!(peer_json.get("presharedKey").is_some());
         assert_eq!(peer_json["note"], "Beispielgerät");
+        let peers_text = fs::read_to_string(&peers_path).unwrap();
+        assert!(!peers_text.contains(&enrollment.profile.peer.private_key));
         let config_text = fs::read_to_string(dir.path().join("config.json")).unwrap();
         assert!(!config_text.contains(&enrollment.profile.peer.private_key));
+        assert!(!config_text.contains(&enrollment.peer.public_key));
+        let peers_meta = fs::metadata(&peers_path).unwrap();
+        assert_eq!(peers_meta.permissions().mode() & 0o777, 0o600);
 
         let state_path = dir.path().join("wireguard.json");
         let state_meta = fs::metadata(&state_path).unwrap();
         assert_eq!(state_meta.permissions().mode() & 0o777, 0o600);
-        let config_meta = fs::metadata(dir.path().join("config.json")).unwrap();
-        assert_eq!(config_meta.permissions().mode() & 0o777, 0o600);
         assert!(
             fs::read_to_string(&state_path)
                 .unwrap()
@@ -1463,7 +1561,7 @@ mod tests {
         });
         fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
         let cfg = Config::load(&path).unwrap();
-        let service = WireguardService::from_config(&cfg, Logger::new(None));
+        let service = WireguardService::from_config(&cfg, Logger::new(None)).unwrap();
         assert!(matches!(
             service.create_peer("phone", None, None).await,
             Err(PeerError::MissingEndpoint)
@@ -1487,7 +1585,7 @@ mod tests {
         });
         fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
         let cfg = Config::load(&path).unwrap();
-        let service = WireguardService::from_config(&cfg, Logger::new(None));
+        let service = WireguardService::from_config(&cfg, Logger::new(None)).unwrap();
         assert!(matches!(
             service.peer_qr_png("manual").await,
             Err(PeerError::MissingPrivateKey(_))

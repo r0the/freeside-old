@@ -41,6 +41,10 @@ final class AppViewModel: ObservableObject {
         profiles.first { $0.id == selectedProfileID }
     }
 
+    var isLocalProfile: Bool {
+        selectedProfile?.kind == .local
+    }
+
     var connectionState: ConnectionState {
         status != nil || health != nil ? .online : .offline
     }
@@ -188,11 +192,26 @@ final class AppViewModel: ObservableObject {
         defer {
             if selectedProfileID == profileID { ddnsBusy = false }
         }
+        guard profile.kind == .local else {
+            ddnsError = "Die DynDNS-Konfiguration kann nur für den lokalen Server geändert werden."
+            return false
+        }
         do {
-            let info = try await client.updateDdns(for: profile, update: update)
+            _ = try await localServer.saveDdnsConfig(update)
+            var latest: DdnsInfo?
+            for _ in 0..<15 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard selectedProfileID == profileID, !Task.isCancelled else { return false }
+                if let info = try? await client.ddns(for: profile) {
+                    latest = info
+                    if Self.ddnsInfo(info, matches: update) { break }
+                }
+            }
             guard selectedProfileID == profileID, !Task.isCancelled else { return false }
-            ddnsInfo = info
-            ddnsStatus = info.status ?? ddnsStatus
+            if let latest {
+                ddnsInfo = latest
+                ddnsStatus = latest.status ?? ddnsStatus
+            }
             ddnsError = nil
             return true
         } catch {
@@ -202,9 +221,30 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    private nonisolated static func ddnsInfo(_ info: DdnsInfo, matches update: DdnsConfigUpdate) -> Bool {
+        let tokenMatches: Bool
+        if update.clearToken {
+            tokenMatches = !info.tokenSet
+        } else if let token = update.token, !token.isEmpty {
+            tokenMatches = info.tokenSet
+        } else {
+            tokenMatches = true
+        }
+        return info.enabled == update.enabled
+            && info.updateUrl == update.updateUrl
+            && info.domain == update.domain
+            && info.ipCheckUrl == update.ipCheckUrl
+            && abs(info.intervalSeconds - update.intervalSeconds) < 0.001
+            && tokenMatches
+    }
+
     func checkDdns() async {
         guard let profile = selectedProfile else { return }
         let profileID = profile.id
+        guard profile.kind == .local else {
+            ddnsError = "DDNS-Aktionen sind nur für den lokalen Server verfügbar."
+            return
+        }
         ddnsBusy = true
         defer {
             if selectedProfileID == profileID { ddnsBusy = false }
@@ -224,6 +264,10 @@ final class AppViewModel: ObservableObject {
     func updateDdnsNow(force: Bool = true) async {
         guard let profile = selectedProfile else { return }
         let profileID = profile.id
+        guard profile.kind == .local else {
+            ddnsError = "DDNS-Aktionen sind nur für den lokalen Server verfügbar."
+            return
+        }
         ddnsBusy = true
         defer {
             if selectedProfileID == profileID { ddnsBusy = false }

@@ -27,6 +27,24 @@ The versioning and release rules are described in
 
 ### Changed
 
+- Configuration ownership separated (ADR 0006): `config.json` is the
+  operator/app configuration and is never written by the server; the app
+  edits it directly (lock, `0600` temp file, CLI validation, atomic replace).
+  `freeside config validate` checks `config.json` together with managed peer
+  data, and `freeside config reload` validates and sends `SIGHUP` to the
+  running server. The server reads `config.json` only at startup and on
+  `SIGHUP` (no polling); DDNS, WireGuard settings and managed peer/key files
+  are applied on reload, listener/startup fields still require a restart.
+  `POST /v1/proxy/wireguard/config` and `POST /v1/proxy/ddns` were removed;
+  `GET` endpoints remain read-only and DDNS check/update triggers are
+  local-listener only.
+- WireGuard peer metadata now lives in the server-managed
+  `wireguard-peers.json` (mode `0600`) next to the state files; legacy
+  `wireguard.peers[]` in `config.json` is migrated once and ignored
+  afterwards. CLI peer commands signal a running server to reload. The
+  macOS app shows DynDNS configuration read-only for remote profiles and
+  preserves `presharedKey`/`wireguardAdminEnabled` when editing WireGuard
+  settings.
 - Blocking filesystem operations, process probes (`ps`, `vm_stat`) and
   process spawns were moved off the async request, scheduler and preparation
   paths into `spawn_blocking` tasks or background writers (including log

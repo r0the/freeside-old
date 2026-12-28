@@ -88,6 +88,34 @@ fn read_pid(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// Returns the PID of the Freeside server holding the instance lock in
+/// `state_dir`, or `None` when no server is running (including stale lock
+/// files). The lock is probed with a non-blocking `flock`.
+pub fn running_pid(state_dir: &Path) -> Result<Option<u32>> {
+    let path = state_dir.join(LOCK_FILE);
+    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("open instance lock {}", path.display()));
+        }
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        // No running server holds the lock; release it immediately.
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        return Ok(None);
+    }
+    let error = std::io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
+    ) {
+        return Ok(read_pid(&path));
+    }
+    Err(error).with_context(|| format!("probe instance lock {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

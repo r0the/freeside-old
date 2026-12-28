@@ -112,7 +112,10 @@ struct DdnsTabView: View {
                     Text("IP prüfen")
                 }
                 .buttonStyle(.glass)
-                .disabled(viewModel.ddnsBusy || (viewModel.ddnsInfo?.ipCheckUrl.isEmpty ?? true))
+                .disabled(
+                    viewModel.ddnsBusy || !viewModel.isLocalProfile
+                        || (viewModel.ddnsInfo?.ipCheckUrl.isEmpty ?? true)
+                )
 
                 Button {
                     Task {
@@ -127,7 +130,10 @@ struct DdnsTabView: View {
                     Text("Jetzt aktualisieren")
                 }
                 .buttonStyle(.glassProminent)
-                .disabled(viewModel.ddnsBusy || !(st?.enabled ?? viewModel.ddnsInfo?.enabled ?? false))
+                .disabled(
+                    viewModel.ddnsBusy || !viewModel.isLocalProfile
+                        || !(st?.enabled ?? viewModel.ddnsInfo?.enabled ?? false)
+                )
             }
         }
     }
@@ -136,6 +142,15 @@ struct DdnsTabView: View {
 
     private var settingsPanel: some View {
         GlassPanel(title: "DynDNS-Konfiguration") {
+            if !viewModel.isLocalProfile {
+                Label(
+                    "Die DynDNS-Konfiguration wird lokal über die App geändert; für Remote-Profile ist sie hier schreibgeschützt.",
+                    systemImage: "lock"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            }
             Toggle("DynDNS aktiviert", isOn: $enabled)
                 .toggleStyle(.switch)
             Divider()
@@ -208,6 +223,7 @@ struct DdnsTabView: View {
                 .disabled(viewModel.ddnsBusy)
             }
         }
+        .disabled(!viewModel.isLocalProfile)
     }
 
     private var tokenPlaceholder: String {

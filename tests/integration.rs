@@ -804,8 +804,67 @@ async fn dependencies_api_reports_splash_and_models() {
     assert!(status["dependencies"]["splash"]["supported"].is_boolean());
 }
 
+fn run_freeside(args: &[&str], stdin: Option<&str>) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_freeside"));
+    command
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if let Some(input) = stdin {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+async fn wait_for_ddns(
+    client: &reqwest::Client,
+    base: &str,
+    check: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let value: Value = client
+            .get(format!("{base}/v1/proxy/ddns"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if check(&value) {
+            return value;
+        }
+        if Instant::now() > deadline {
+            panic!("DDNS configuration was not reloaded in time: {value}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn edit_config_file(
+    path: &std::path::Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>),
+) {
+    let raw = std::fs::read_to_string(path).unwrap();
+    let mut root: Value = serde_json::from_str(&raw).unwrap();
+    edit(root.as_object_mut().unwrap());
+    std::fs::write(path, serde_json::to_vec_pretty(&root).unwrap()).unwrap();
+}
+
 #[tokio::test]
-async fn ddns_config_api_validates_persists_and_hides_token() {
+async fn ddns_config_direct_edit_validates_and_reloads_via_sighup() {
     let srv = TestServer::start(Options::default()).await;
 
     let info: Value = srv
@@ -819,124 +878,121 @@ async fn ddns_config_api_validates_persists_and_hides_token() {
         .unwrap();
     assert_eq!(info["enabled"], false);
     assert_eq!(info["tokenSet"], false);
-    assert_eq!(info["status"]["enabled"], false);
     assert_eq!(info["status"]["lastResult"], "disabled");
 
-    let status: Value = srv
+    // Host-level DDNS configuration is not writable through HTTP anymore.
+    let payload = json!({
+        "enabled": true,
+        "updateUrl": "https://127.0.0.1:1/update?ip={ip}&domain={domain}&token={token}",
+        "domain": "host.example",
+        "ipCheckUrl": "https://127.0.0.1:1/ip",
+        "intervalSeconds": 60,
+        "token": "super-secret-token"
+    });
+    let post = srv
         .client()
-        .get(format!("{}/status?format=json", srv.base))
+        .post(format!("{}/v1/proxy/ddns", srv.base))
+        .header("x-freeside-action", "ddns-config")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), 404);
+
+    let config_path = srv.config_path();
+    let config_arg = config_path.to_string_lossy().to_string();
+
+    // App-style direct edit: the server only loads config.json on start and
+    // on SIGHUP, never by polling.
+    edit_config_file(&config_path, |root| {
+        root.insert(
+            "ddns".into(),
+            json!({
+                "enabled": true,
+                "updateUrl": "https://127.0.0.1:1/update?ip={ip}&domain={domain}&token={token}",
+                "domain": "host.example",
+                "ipCheckUrl": "https://127.0.0.1:1/ip",
+                "intervalSeconds": 60,
+                "token": "super-secret-token"
+            }),
+        );
+    });
+
+    let validated = run_freeside(&["--config", &config_arg, "config", "validate"], None);
+    assert!(
+        validated.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    assert!(String::from_utf8_lossy(&validated.stdout).contains("Configuration is valid"));
+
+    // Without reload the running server keeps the old in-memory configuration.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let before: Value = srv
+        .client()
+        .get(format!("{}/v1/proxy/ddns", srv.base))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(status["ddns"]["enabled"], false);
+    assert_eq!(before["enabled"], false);
 
-    let valid_payload = json!({
-        "enabled": true,
-        "updateUrl": "https://dns.example/update?ip={ip}&domain={domain}&token={token}",
-        "domain": "host.example",
-        "ipCheckUrl": "https://ip.example/ip",
-        "intervalSeconds": 60,
-        "token": "super-secret-token"
-    });
-
-    let forbidden = srv
-        .client()
-        .post(format!("{}/v1/proxy/ddns", srv.base))
-        .json(&valid_payload)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden.status(), 403);
-
-    let wrong_action = srv
-        .client()
-        .post(format!("{}/v1/proxy/ddns", srv.base))
-        .header("x-freeside-action", "switch")
-        .json(&valid_payload)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong_action.status(), 403);
-
-    let invalid = srv
-        .client()
-        .post(format!("{}/v1/proxy/ddns", srv.base))
-        .header("x-freeside-action", "ddns-config")
-        .json(&json!({
-            "enabled": true,
-            "updateUrl": "http://dns.example/update?ip={ip}",
-            "domain": "host.example",
-            "ipCheckUrl": "https://ip.example/ip",
-            "intervalSeconds": 60
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(invalid.status(), 400);
-    let invalid_body: Value = invalid.json().await.unwrap();
+    let reloaded = run_freeside(&["--config", &config_arg, "config", "reload"], None);
     assert!(
-        invalid_body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("https://")
+        reloaded.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&reloaded.stderr)
     );
+    assert!(String::from_utf8_lossy(&reloaded.stdout).contains("Reload signal sent"));
 
-    let saved = srv
-        .client()
-        .post(format!("{}/v1/proxy/ddns", srv.base))
-        .header("x-freeside-action", "ddns-config")
-        .json(&valid_payload)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(saved.status(), 200);
-    let saved_text = saved.text().await.unwrap();
+    let saved = wait_for_ddns(srv.client(), &srv.base, |v| {
+        v["enabled"] == true && v["domain"] == "host.example"
+    })
+    .await;
+    let saved_text = saved.to_string();
     assert!(!saved_text.contains("super-secret-token"));
-    let saved_body: Value = serde_json::from_str(&saved_text).unwrap();
-    assert_eq!(saved_body["enabled"], true);
-    assert_eq!(saved_body["domain"], "host.example");
-    assert_eq!(saved_body["intervalSeconds"], 60.0);
-    assert_eq!(saved_body["tokenSet"], true);
-    assert_eq!(saved_body["tokenSource"], "config");
-    assert_eq!(saved_body["status"]["lastResult"], "idle");
+    assert_eq!(saved["enabled"], true);
+    assert_eq!(saved["intervalSeconds"], 60.0);
+    assert_eq!(saved["tokenSet"], true);
+    assert_eq!(saved["tokenSource"], "config");
 
-    let config: Value = serde_json::from_str(
-        &std::fs::read_to_string(srv._dir.path().join("config.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(config["ddns"]["enabled"], true);
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
     assert_eq!(config["ddns"]["token"], "super-secret-token");
     assert!(config["models"].as_array().is_some_and(|m| !m.is_empty()));
 
-    // Omitting the token keeps the stored secret.
-    let updated = srv
-        .client()
-        .post(format!("{}/v1/proxy/ddns", srv.base))
-        .header("x-freeside-action", "ddns-config")
-        .json(&json!({
-            "enabled": false,
-            "updateUrl": "https://dns.example/update?ip={ip}&domain={domain}&token={token}",
-            "domain": "other.example",
-            "ipCheckUrl": "https://ip.example/ip",
-            "intervalSeconds": 120
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(updated.status(), 200);
-    let updated: Value = updated.json().await.unwrap();
-    assert_eq!(updated["enabled"], false);
-    assert_eq!(updated["domain"], "other.example");
+    // Omitting the token keeps it; --disabled applies live on the next SIGHUP.
+    edit_config_file(&config_path, |root| {
+        let ddns = root.get_mut("ddns").unwrap().as_object_mut().unwrap();
+        ddns.insert("enabled".into(), json!(false));
+        ddns.insert("domain".into(), json!("other.example"));
+        ddns.insert("intervalSeconds".into(), json!(120));
+    });
+    let reloaded = run_freeside(&["--config", &config_arg, "config", "reload"], None);
+    assert!(reloaded.status.success());
+    let updated = wait_for_ddns(srv.client(), &srv.base, |v| {
+        v["enabled"] == false && v["domain"] == "other.example"
+    })
+    .await;
+    assert_eq!(updated["intervalSeconds"], 120.0);
     assert_eq!(updated["tokenSet"], true);
-    let config: Value = serde_json::from_str(
-        &std::fs::read_to_string(srv._dir.path().join("config.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(config["ddns"]["token"], "super-secret-token");
 
+    // Explicit token removal.
+    edit_config_file(&config_path, |root| {
+        root.get_mut("ddns")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("token");
+    });
+    let reloaded = run_freeside(&["--config", &config_arg, "config", "reload"], None);
+    assert!(reloaded.status.success());
+    let cleared = wait_for_ddns(srv.client(), &srv.base, |v| v["tokenSet"] == false).await;
+    assert_eq!(cleared["tokenSource"], "none");
+
+    // The local manual trigger still works and reports the disabled state.
     let disabled_update = srv
         .client()
         .post(format!("{}/v1/proxy/ddns/update", srv.base))
@@ -946,34 +1002,82 @@ async fn ddns_config_api_validates_persists_and_hides_token() {
         .await
         .unwrap();
     assert_eq!(disabled_update.status(), 409);
-    let disabled_body: Value = disabled_update.json().await.unwrap();
-    assert_eq!(disabled_body["error"]["code"], "ddns_disabled");
+    assert_eq!(
+        disabled_update.json::<Value>().await.unwrap()["error"]["code"],
+        "ddns_disabled"
+    );
 
-    // Explicit clearToken removes the stored token.
-    let cleared = srv
+    // Invalid config is rejected by validate/reload without touching the
+    // running server or the stored file.
+    let invalid_path = srv._dir.path().join("invalid-config.json");
+    let mut invalid: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    invalid["ddns"]["enabled"] = json!(true);
+    invalid["ddns"]["updateUrl"] = json!("http://127.0.0.1:1/update?ip={ip}");
+    std::fs::write(&invalid_path, serde_json::to_vec_pretty(&invalid).unwrap()).unwrap();
+    let invalid_arg = invalid_path.to_string_lossy().to_string();
+    let validated = run_freeside(&["--config", &invalid_arg, "config", "validate"], None);
+    assert!(!validated.status.success());
+    assert!(
+        String::from_utf8_lossy(&validated.stderr).contains("https://"),
+        "stderr: {}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    let reload_invalid = run_freeside(&["--config", &invalid_arg, "config", "reload"], None);
+    assert!(!reload_invalid.status.success());
+
+    // Writing an invalid config in place and calling reload leaves the running
+    // server on its previous configuration.
+    let previous = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&invalid).unwrap()).unwrap();
+    let reload_invalid = run_freeside(&["--config", &config_arg, "config", "reload"], None);
+    assert!(!reload_invalid.status.success());
+    let still: Value = srv
         .client()
-        .post(format!("{}/v1/proxy/ddns", srv.base))
-        .header("x-freeside-action", "ddns-config")
-        .json(&json!({
-            "enabled": false,
-            "updateUrl": "https://dns.example/update?ip={ip}&domain={domain}",
-            "domain": "other.example",
-            "ipCheckUrl": "https://ip.example/ip",
-            "intervalSeconds": 120,
-            "clearToken": true
-        }))
+        .get(format!("{}/v1/proxy/ddns", srv.base))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert_eq!(cleared.status(), 200);
-    let cleared: Value = cleared.json().await.unwrap();
-    assert_eq!(cleared["tokenSet"], false);
-    assert_eq!(cleared["tokenSource"], "none");
-    let config: Value = serde_json::from_str(
-        &std::fs::read_to_string(srv._dir.path().join("config.json")).unwrap(),
-    )
-    .unwrap();
-    assert!(config["ddns"].get("token").is_none());
+    assert_eq!(still["domain"], "other.example");
+    std::fs::write(&config_path, previous).unwrap();
+}
+
+#[tokio::test]
+async fn ddns_control_endpoints_are_local_listener_only() {
+    let srv = TestServer::start(Options {
+        wireguard: Some(json!({
+            "enabled": true,
+            "allowedCidrs": ["127.0.0.0/8"],
+            "peers": []
+        })),
+        ..Default::default()
+    })
+    .await;
+    let wg = srv.wg_base.clone().unwrap();
+    for (path, action) in [
+        ("/v1/proxy/ddns/check", "ddns-check"),
+        ("/v1/proxy/ddns/update", "ddns-update"),
+    ] {
+        let remote = srv
+            .client()
+            .post(format!("{wg}{path}"))
+            .header("x-freeside-action", action)
+            .json(&json!({"force": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remote.status(), 403);
+        let body: Value = remote.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("local listener")
+        );
+    }
 }
 
 fn assert_generated_bearer(value: &str) {
@@ -2124,13 +2228,23 @@ async fn wireguard_peer_api_creates_rotates_shows_qr_and_removes_peers() {
         created["profile"]["server"]["publicKey"].as_str().unwrap()
     )));
 
-    // Config keeps the public key and preshared key, never the private key.
+    // The server-managed peer file keeps public/PSK data, never the private
+    // key; config.json stays untouched by the server.
     let config_text = std::fs::read_to_string(srv.config_path()).unwrap();
-    assert!(config_text.contains(&public_key));
+    assert!(!config_text.contains(&public_key));
     assert!(!config_text.contains(&private_key));
-    let config: Value = serde_json::from_str(&config_text).unwrap();
-    assert_eq!(config["wireguard"]["peers"][0]["name"], "iphone");
-    assert!(config["wireguard"]["peers"][0].get("privateKey").is_none());
+    let peers_path = srv._dir.path().join("wireguard-peers.json");
+    let peers_text = std::fs::read_to_string(&peers_path).unwrap();
+    assert!(peers_text.contains(&public_key));
+    assert!(!peers_text.contains(&private_key));
+    let peers: Value = serde_json::from_str(&peers_text).unwrap();
+    assert_eq!(peers["peers"][0]["name"], "iphone");
+    assert!(peers["peers"][0].get("privateKey").is_none());
+    assert!(peers["peers"][0].get("presharedKey").is_some());
+    assert_eq!(
+        std::fs::metadata(&peers_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let state_path = srv._dir.path().join("wireguard.json");
     assert!(std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777 == 0o600);
     assert!(
@@ -2202,12 +2316,9 @@ async fn wireguard_peer_api_creates_rotates_shows_qr_and_removes_peers() {
     assert_ne!(rotated["peer"]["publicKey"], public_key);
     assert_ne!(rotated["profile"]["peer"]["privateKey"], private_key);
     assert!(rotated["conf"].as_str().unwrap().contains("PrivateKey = "));
-    let config: Value =
-        serde_json::from_str(&std::fs::read_to_string(srv.config_path()).unwrap()).unwrap();
-    assert_eq!(
-        config["wireguard"]["peers"][0]["publicKey"],
-        rotated["peer"]["publicKey"]
-    );
+    let peers: Value =
+        serde_json::from_str(&std::fs::read_to_string(&peers_path).unwrap()).unwrap();
+    assert_eq!(peers["peers"][0]["publicKey"], rotated["peer"]["publicKey"]);
 
     let delete_without_action = srv
         .client()
@@ -2225,6 +2336,9 @@ async fn wireguard_peer_api_creates_rotates_shows_qr_and_removes_peers() {
         .unwrap();
     assert_eq!(deleted.status(), 200);
     assert_eq!(deleted.json::<Value>().await.unwrap()["removed"], "iphone");
+    let peers: Value =
+        serde_json::from_str(&std::fs::read_to_string(&peers_path).unwrap()).unwrap();
+    assert!(peers["peers"].as_array().unwrap().is_empty());
     let missing = srv
         .client()
         .delete(format!("{}/v1/proxy/wireguard/peers/iphone", srv.base))
@@ -2312,7 +2426,7 @@ async fn wireguard_enrolment_is_never_exposed_on_the_wireguard_listener() {
 }
 
 #[tokio::test]
-async fn wireguard_config_api_updates_local_config_without_losing_other_sections() {
+async fn wireguard_config_direct_edit_validates_with_managed_peers() {
     let srv = TestServer::start(Options {
         wireguard: Some(json!({
             "enabled": false,
@@ -2331,6 +2445,8 @@ async fn wireguard_config_api_updates_local_config_without_losing_other_sections
         .await
         .unwrap();
     assert_eq!(created.status(), 201);
+    let peers_path = srv._dir.path().join("wireguard-peers.json");
+    assert!(peers_path.is_file());
 
     let config: Value = srv
         .client()
@@ -2343,6 +2459,7 @@ async fn wireguard_config_api_updates_local_config_without_losing_other_sections
         .unwrap();
     assert_eq!(config["serverAddress"], "10.77.0.1/24");
 
+    // Host-level WireGuard settings are not writable through HTTP anymore.
     let update = json!({
         "enabled": false,
         "bind": "0.0.0.0",
@@ -2355,61 +2472,153 @@ async fn wireguard_config_api_updates_local_config_without_losing_other_sections
         "presharedKey": false,
         "wireguardAdminEnabled": true
     });
-    let missing_action = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/config", srv.base))
-        .json(&update)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing_action.status(), 403);
+    for headers in [None, Some(("x-freeside-action", "wireguard-config"))] {
+        let mut req = srv
+            .client()
+            .post(format!("{}/v1/proxy/wireguard/config", srv.base))
+            .json(&update);
+        if let Some((name, value)) = headers {
+            req = req.header(name, value);
+        }
+        let response = req.send().await.unwrap();
+        assert_eq!(response.status(), 404);
+    }
 
-    let saved = srv
+    let config_path = srv.config_path();
+    let config_arg = config_path.to_string_lossy().to_string();
+    edit_config_file(&config_path, |root| {
+        let wg = root.get_mut("wireguard").unwrap().as_object_mut().unwrap();
+        wg.insert("enabled".into(), json!(false));
+        wg.insert("bind".into(), json!("0.0.0.0"));
+        wg.insert("port".into(), json!(8099));
+        wg.insert("allowedCidrs".into(), json!(["10.77.0.0/24"]));
+        wg.insert("interface".into(), json!("utun8"));
+        wg.insert("listenPort".into(), json!(51999));
+        wg.insert("serverAddress".into(), json!("10.77.0.1/24"));
+        wg.insert("endpoint".into(), json!("new.example.com"));
+        wg.insert("presharedKey".into(), json!(false));
+        root.insert("wireguardAdmin".into(), json!({"enabled": true}));
+    });
+
+    let validated = run_freeside(&["--config", &config_arg, "config", "validate"], None);
+    assert!(
+        validated.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+
+    let saved: Value = srv
         .client()
-        .post(format!("{}/v1/proxy/wireguard/config", srv.base))
-        .header("x-freeside-action", "wireguard-config")
-        .json(&update)
+        .get(format!("{}/v1/proxy/wireguard/config", srv.base))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert_eq!(saved.status(), 200);
-    let saved: Value = saved.json().await.unwrap();
     assert_eq!(saved["interface"], "utun8");
     assert_eq!(saved["listenPort"], 51999);
     assert_eq!(saved["allowedCidrs"][0], "10.77.0.0/24");
     assert_eq!(saved["effectiveEndpoint"], "new.example.com:51999");
     assert_eq!(saved["presharedKey"], false);
-    assert!(saved.get("helperError").is_some());
+    assert_eq!(saved["wireguardAdminEnabled"], true);
 
+    // config.json keeps the model config and was not rewritten with peers.
     let config: Value =
-        serde_json::from_str(&std::fs::read_to_string(srv.config_path()).unwrap()).unwrap();
-    assert_eq!(config["wireguard"]["peers"][0]["name"], "iphone");
-    assert_eq!(config["wireguard"]["listenPort"], 51999);
-    assert!(config["models"].as_array().unwrap().len() >= 1);
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(config["wireguard"]["peers"], json!([]));
+    assert!(config["models"].as_array().is_some_and(|m| !m.is_empty()));
 
-    let invalid = srv
+    // Changing the tunnel subnet would invalidate the managed peer; config
+    // validation checks config.json together with wireguard-peers.json.
+    edit_config_file(&config_path, |root| {
+        root.get_mut("wireguard")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("serverAddress".into(), json!("10.88.0.1/24"));
+    });
+    let invalid = run_freeside(&["--config", &config_arg, "config", "validate"], None);
+    assert!(!invalid.status.success());
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        stderr.contains("wireguard-peers.json"),
+        "unexpected stderr: {stderr}"
+    );
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(config["wireguard"]["serverAddress"], "10.88.0.1/24");
+    // Peers remain intact in their managed file.
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&peers_path).unwrap()).unwrap()["peers"]
+            [0]["name"],
+        "iphone"
+    );
+}
+
+#[tokio::test]
+async fn legacy_config_peers_are_migrated_to_the_managed_peer_file() {
+    // Generate a valid public key via a first temporary server.
+    let seed = TestServer::start(Options {
+        wireguard: Some(json!({
+            "enabled": false,
+            "endpoint": "freeside.example.com:51820",
+            "peers": []
+        })),
+        ..Default::default()
+    })
+    .await;
+    let created: Value = seed
         .client()
-        .post(format!("{}/v1/proxy/wireguard/config", srv.base))
-        .header("x-freeside-action", "wireguard-config")
-        .json(&json!({
-            "enabled": true,
-            "bind": "0.0.0.0",
-            "port": 8099,
-            "allowedCidrs": [],
-            "interface": "utun8",
-            "listenPort": 51999,
-            "serverAddress": "10.88.0.1/24",
-            "endpoint": null,
-            "presharedKey": false,
-            "wireguardAdminEnabled": true
-        }))
+        .post(format!("{}/v1/proxy/wireguard/peers", seed.base))
+        .header("x-freeside-action", "wireguard-peer-create")
+        .json(&json!({"name": "legacy"}))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert_eq!(invalid.status(), 400);
+    let public_key = created["peer"]["publicKey"].as_str().unwrap().to_string();
+
+    let srv = TestServer::start(Options {
+        wireguard: Some(json!({
+            "enabled": false,
+            "endpoint": "freeside.example.com:51820",
+            "peers": [{
+                "name": "legacy",
+                "publicKey": public_key,
+                "allowedIps": ["10.77.0.5/32"],
+                "note": "from config.json"
+            }]
+        })),
+        ..Default::default()
+    })
+    .await;
+    let peers_path = srv._dir.path().join("wireguard-peers.json");
+    assert!(peers_path.is_file());
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(&peers_path).unwrap()).unwrap();
+    assert_eq!(stored["peers"][0]["name"], "legacy");
+    assert_eq!(
+        std::fs::metadata(&peers_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let list: Value = srv
+        .client()
+        .get(format!("{}/v1/proxy/wireguard/peers", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["peers"][0]["name"], "legacy");
+    // config.json still contains the legacy entry (server never writes it),
+    // but the managed file is authoritative and reload/validate use it.
     let config: Value =
         serde_json::from_str(&std::fs::read_to_string(srv.config_path()).unwrap()).unwrap();
-    assert_eq!(config["wireguard"]["enabled"], false);
+    assert_eq!(config["wireguard"]["peers"][0]["name"], "legacy");
 }
 
 #[tokio::test]

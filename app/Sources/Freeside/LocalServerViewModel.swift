@@ -224,12 +224,13 @@ final class LocalServerViewModel: ObservableObject {
             isBusy = false
         }
         do {
-            let saved = try await client.updateWireguardConfig(
-                for: localServerProfile, update: update)
-            wireguardConfig = saved
+            guard let service else {
+                throw FreesideError.unreachable("Kein lokales Binary gefunden.")
+            }
+            _ = try await service.saveWireguardConfig(update)
             wireguardMessage = "Remote-Zugang gespeichert – Server wird neu gestartet …"
             wireguardError = nil
-            _ = try await service?.restart()
+            _ = try await service.restart()
             await loadState()
             if isRunning { await reloadWireguardConfig() }
             wireguardMessage = "Remote-Zugang gespeichert und Server neu gestartet."
@@ -239,6 +240,15 @@ final class LocalServerViewModel: ObservableObject {
             wireguardMessage = nil
             return false
         }
+    }
+
+    /// Updates the host-level DynDNS configuration via the local CLI. A
+    /// running server reloads the DDNS section from config.json.
+    func saveDdnsConfig(_ update: DdnsConfigUpdate) async throws -> String {
+        guard let service else {
+            throw FreesideError.unreachable("Kein lokales Binary gefunden.")
+        }
+        return try await service.saveDdnsConfig(update)
     }
 
     /// Toggles remote access as one user action: enabling installs or updates
@@ -305,11 +315,10 @@ final class LocalServerViewModel: ObservableObject {
             throw FreesideError.unreachable(wireguardError ?? "WireGuard-Konfiguration nicht verfügbar.")
         }
         wireguardMessage = "Remote-Zugang wird aktiviert …"
-        let saved = try await client.updateWireguardConfig(
-            for: localServerProfile, update: wireguardUpdate(enabled: true))
-        wireguardConfig = saved
+        _ = try await service.saveWireguardConfig(wireguardUpdate(enabled: true))
         _ = try await service.restart()
         await loadState()
+        if isRunning { await reloadWireguardConfig() }
         if let error = wireguardConfig?.helperError, !error.isEmpty {
             wireguardError = error
             wireguardMessage = nil
@@ -335,11 +344,10 @@ final class LocalServerViewModel: ObservableObject {
         }
         await reloadWireguardConfig()
         wireguardMessage = "Remote-Zugang wird deaktiviert …"
-        let saved = try await client.updateWireguardConfig(
-            for: localServerProfile, update: wireguardUpdate(enabled: false))
-        wireguardConfig = saved
+        _ = try await service.saveWireguardConfig(wireguardUpdate(enabled: false))
         _ = try await service.restart()
         await loadState()
+        if isRunning { await reloadWireguardConfig() }
         if !wasRunning {
             _ = try? await service.stop()
             await loadState()
@@ -360,8 +368,8 @@ final class LocalServerViewModel: ObservableObject {
                 listenPort: config.listenPort,
                 serverAddress: config.serverAddress,
                 endpoint: config.endpoint,
-                presharedKey: true,
-                wireguardAdminEnabled: true
+                presharedKey: config.presharedKey,
+                wireguardAdminEnabled: config.wireguardAdminEnabled
             )
         }
         return WireguardConfigUpdate(

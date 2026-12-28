@@ -16,17 +16,15 @@
 | `GET /ready` | `200` only with a ready Splash instance, otherwise `503` with phase. |
 | `GET /`, `GET /status`, `GET /status/` | HTML status page in browsers or with `?format=html`; JSON otherwise (`?format=json`, `?range=day\|week\|month\|all`). Includes the Freeside version and the `ddns` status section. |
 | `GET /wireguard/status` | Read-only `wg show all dump` status merged with configured peers (interface, handshakes, traffic; never private/preshared keys; degrades to `"status":"unavailable"`). |
-| `GET /v1/proxy/wireguard/config` | Local listener only: saved WireGuard/remote-access configuration plus helper and tunnel status. |
-| `POST /v1/proxy/wireguard/config` | Local listener only; requires `X-Freeside-Action: wireguard-config`; validates and atomically saves the WireGuard settings (server restart applies listener changes). |
+| `GET /v1/proxy/wireguard/config` | Local listener only: saved WireGuard/remote-access configuration plus helper and tunnel status (read-only). |
 | `GET /v1/proxy/wireguard/peers` | Configured peers and tunnel endpoint without private or preshared keys. |
 | `POST /v1/proxy/wireguard/peers` | Requires `X-Freeside-Action: wireguard-peer-create` (local listener only); body `{"name":"…","note":"…","presharedKey":true}`; creates keys/address and returns `{peer, profile, conf}`. |
 | `POST /v1/proxy/wireguard/peers/{name}/qr` | Requires `X-Freeside-Action: wireguard-peer-qr` (local listener only); returns the peer profile as QR PNG (contains the private key). |
 | `POST /v1/proxy/wireguard/peers/{name}/rotate` | Requires `X-Freeside-Action: wireguard-peer-rotate` (local listener only); new keys/PSK, returns updated `{peer, profile, conf}`. |
 | `DELETE /v1/proxy/wireguard/peers/{name}` | Requires `X-Freeside-Action: wireguard-peer-delete` (local listener only); removes the peer. |
 | `GET /v1/proxy/ddns` | DynDNS configuration and status as JSON (token is write-only: only `tokenSet`/`tokenSource` are exposed). |
-| `POST /v1/proxy/ddns` | Requires header `X-Freeside-Action: ddns-config`; updates and persists the DynDNS configuration (validated, atomic config write, applied live). |
-| `POST /v1/proxy/ddns/check` | Requires header `X-Freeside-Action: ddns-check`; fetches the current public IP without updating DNS. |
-| `POST /v1/proxy/ddns/update` | Requires header `X-Freeside-Action: ddns-update`; checks the IP and updates DNS when changed (`{"force":true}` sends regardless). |
+| `POST /v1/proxy/ddns/check` | Local listener only; requires header `X-Freeside-Action: ddns-check`; fetches the current public IP without updating DNS. |
+| `POST /v1/proxy/ddns/update` | Local listener only; requires header `X-Freeside-Action: ddns-update`; checks the IP and updates DNS when changed (`{"force":true}` sends regardless). |
 | `GET /v1/proxy/stats` | Session and overall statistics as JSON (`?range=day\|week\|month\|all`). |
 | `GET /v1/proxy/deps` | Runtime dependencies: Splash version/source/support and the local model inventory with sizes. |
 | `GET /v1/proxy/log` | Splash log of the current instance, paginated (`?after=<seq>&limit=<n>`). |
@@ -34,6 +32,21 @@
 | `GET /apple-touch-icon.svg` | Project icon as Apple touch icon. |
 | `GET /app-icon.svg` | Project icon. |
 | All other routes | `404` (OpenAI error format). |
+
+Host-level configuration is intentionally **not writable via HTTP**. The
+WireGuard listener/tunnel settings and the DynDNS configuration live in
+`config.json`, which the app (for the local profile) or an operator edits
+directly. The CLI only validates and signals a reload:
+`freeside --config PATH config validate` checks `config.json` together with
+the managed peer file, and `freeside --config PATH config reload` sends
+`SIGHUP` to the running server. The former `POST /v1/proxy/wireguard/config`
+and `POST /v1/proxy/ddns` endpoints do not exist (`404`). The server never
+writes `config.json`; WireGuard peers are stored in the server-managed
+`wireguard-peers.json`. A running server reads `config.json` only at startup
+and on `SIGHUP` (no polling): DDNS and tunnel state are applied on reload,
+while listener changes take effect after a server restart. See
+[configuration.md](configuration.md), [wireguard-server.md](wireguard-server.md)
+and [ddns.md](ddns.md).
 
 The API is deliberately limited to OpenAI routes; Anthropic routes
 (`/v1/messages*`) do not exist. Client request headers are filtered through an

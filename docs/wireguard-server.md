@@ -36,7 +36,25 @@ local socket and accepts no arbitrary commands or paths.
 The manual fallback remains possible for development; the helper runs as root
 because creating and configuring a `utun` interface requires root on macOS.
 
-## 2. Configure `config.json`
+## 2. Configure `config.json` / wireguard settings
+
+Host-level WireGuard settings live in `config.json` (`wireguard` and
+`wireguardAdmin`); the server never writes this file. Edit it in the macOS
+app (local profile) or directly, then validate and reload:
+
+```sh
+freeside --config PATH config validate   # config.json + wireguard-peers.json
+freeside --config PATH config reload     # validates, then SIGHUP to the server
+```
+
+The app writes through the `.config.json.lock` lock, a `0600` temporary file,
+runs `config validate`, replaces `config.json` atomically, and restarts the
+local server for listener changes. `POST /v1/proxy/wireguard/config` does not
+exist. The server reads `config.json` only at startup and on `SIGHUP` (no
+polling); `SIGHUP` reloads the WireGuard operator settings, managed peers and
+key state and updates the tunnel helper. Listener fields (`enabled`, `bind`,
+`port`, `allowedCidrs`, `interface`, `listenPort`, `serverAddress`) still take
+effect after a server restart.
 
 ```jsonc
 {
@@ -45,7 +63,7 @@ because creating and configuring a `utun` interface requires root on macOS.
     "bind": "0.0.0.0",
     "port": 8080,                    // Freeside API port inside the tunnel
     "allowedCidrs": ["10.77.0.0/24"],
-    "interface": "utun7",            // wireguard-go interface name
+    "interface": "utun7",            // preferred name; the helper picks a free utunN
     "listenPort": 51820,             // WireGuard UDP port
     "serverAddress": "10.77.0.1/24", // tunnel address + subnet
     "endpoint": "freeside.example.com:51820", // or use ddns.domain
@@ -61,6 +79,15 @@ because creating and configuring a `utun` interface requires root on macOS.
 `endpoint` is what clients use to reach the Mac's UDP port (public
 IP/DDNS hostname + port). If omitted, `ddns.domain` + `listenPort` is used.
 Peer creation fails with `409 endpoint_not_configured` while neither is set.
+`wireguard.interface` is only a preferred name: the bundled helper asks
+`wireguard-go` for a free `utunN` to avoid colliding with existing
+VPN/Apple interfaces; the name matters for the manual fallback below.
+
+Peer metadata is **not** stored in `config.json`: the server manages
+`wireguard-peers.json` (mode `0600`) next to the state files and keeps peer
+private keys in `wireguard.json`. Existing `wireguard.peers[]` entries in
+`config.json` are migrated once at startup into `wireguard-peers.json` and
+ignored afterwards; the server never rewrites `config.json`.
 
 ## 3. Generate the server configuration
 
@@ -91,11 +118,16 @@ subnet; `PersistentKeepalive` is set in the generated client profiles.
 
 ## 4. Tunnel lifecycle and peer changes
 
-With the helper installed, enabling **Remote-Zugang aktivieren** (or saving
-a configuration while the server runs) starts and applies the tunnel
-automatically; turning the toggle off stops the tunnel. Peer creation,
-rotation and deletion are pushed to the running tunnel immediately; no
-manual `wg setconf` is needed.
+With the helper installed, enabling **Remote-Zugang aktivieren** updates
+`config.json`, validates it, restarts the server and starts the tunnel;
+turning the toggle off stops the tunnel. Peer creation, rotation and deletion
+(via the local API or CLI) are written to `wireguard-peers.json` and pushed
+to the running tunnel immediately; CLI peer commands also signal a running
+server (`SIGHUP`) so it reloads the managed peer/key files. Changes to
+listener/interface settings still require a server restart (the app performs
+it automatically). The tunnel process is managed by the root LaunchDaemon and
+survives a server restart or reboot until it is disabled or the helper is
+uninstalled.
 
 Without the helper, the documented manual sequence requires **root** for
 both creating the `utun` device and applying the configuration. Running
@@ -143,9 +175,11 @@ freeside wireguard peer qr iphone
 freeside wireguard peer list
 ```
 
-Peer write operations (create, QR, rotate, delete) and the configuration API
-are local-listener only. Remote peer administration is intentionally deferred
-until an authentication/user model exists.
+Peer write operations (create, QR, rotate, delete) are local-listener only;
+`GET /v1/proxy/wireguard/config` is read-only and local-listener only.
+Host settings are edited in `config.json` (app/manual) and validated/reloaded
+via the CLI. Remote peer administration is intentionally deferred until an
+authentication/user model exists.
 
 ## 6. Read-only status and diagnostics
 

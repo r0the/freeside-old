@@ -276,8 +276,8 @@ struct RemoteAccessConfigDialog: View {
             listenPort: numericListen,
             serverAddress: serverAddress.trimmingCharacters(in: .whitespacesAndNewlines),
             endpoint: originalEndpoint,
-            presharedKey: true,
-            wireguardAdminEnabled: true
+            presharedKey: localServer.wireguardConfig?.presharedKey ?? true,
+            wireguardAdminEnabled: localServer.wireguardConfig?.wireguardAdminEnabled ?? true
         )
         isSaving = true
         defer { isSaving = false }

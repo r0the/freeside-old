@@ -13,7 +13,9 @@ are managed, and what to observe when running the server.
 ├── stats.jsonl                    # request statistics (0600)
 ├── ddns.json                      # last reported DDNS IP (0600)
 ├── wireguard.json                 # WireGuard server/peer keys (0600)
+├── wireguard-peers.json           # server-managed WireGuard peer metadata (0600)
 ├── freeside.lock                  # single-instance lock
+├── .config.json.lock              # advisory lock for app config edits
 ├── tools/                         # bundled wg + wireguard-go, licenses, VERSIONS
 └── runtime/
 │   └── splash/

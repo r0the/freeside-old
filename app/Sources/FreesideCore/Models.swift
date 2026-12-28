@@ -251,6 +251,7 @@ public enum FreesideError: Error, LocalizedError, Sendable {
     case httpStatus(Int)
     case api(status: Int, message: String)
     case decoding(String)
+    case configuration(String)
 
     public var errorDescription: String? {
         switch self {
@@ -260,6 +261,7 @@ public enum FreesideError: Error, LocalizedError, Sendable {
         case .api(let status, let message):
             return "Serverfehler (HTTP \(status)): \(message)"
         case .decoding(let detail): return "Antwort nicht lesbar: \(detail)"
+        case .configuration(let detail): return "Konfiguration fehlerhaft: \(detail)"
         }
     }
 }

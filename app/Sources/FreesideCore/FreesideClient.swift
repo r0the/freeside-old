@@ -2,6 +2,8 @@ import Foundation
 
 /// Thin async HTTP client for the freeside server. Read-only endpoints are
 /// plain GETs; control writes set the required `X-Freeside-Action` header.
+/// Host-level WireGuard and DynDNS configuration is changed via the local CLI
+/// instead (`LocalService`).
 public actor FreesideClient {
     private let session: URLSession
 
@@ -43,20 +45,6 @@ public actor FreesideClient {
         try await request(profile, path: "/v1/proxy/deps", type: DependencyStatus.self)
     }
 
-    public func updateDdns(
-        for profile: ServerProfile, update: DdnsConfigUpdate
-    ) async throws -> DdnsInfo {
-        let data = try JSONEncoder().encode(update)
-        return try await request(
-            profile,
-            path: "/v1/proxy/ddns",
-            method: "POST",
-            body: data,
-            headers: ["X-Freeside-Action": "ddns-config"],
-            type: DdnsInfo.self
-        )
-    }
-
     public func ddnsCheck(for profile: ServerProfile) async throws -> DdnsInfo {
         try await request(
             profile,
@@ -85,20 +73,6 @@ public actor FreesideClient {
     public func wireguardConfig(for profile: ServerProfile) async throws -> WireguardServerConfig {
         try await request(
             profile, path: "/v1/proxy/wireguard/config", type: WireguardServerConfig.self
-        )
-    }
-
-    public func updateWireguardConfig(
-        for profile: ServerProfile, update: WireguardConfigUpdate
-    ) async throws -> WireguardServerConfig {
-        let body = try JSONEncoder().encode(update)
-        return try await request(
-            profile,
-            path: "/v1/proxy/wireguard/config",
-            method: "POST",
-            body: body,
-            headers: ["X-Freeside-Action": "wireguard-config"],
-            type: WireguardServerConfig.self
         )
     }
 

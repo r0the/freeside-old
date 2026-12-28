@@ -373,6 +373,75 @@ public actor LocalService {
         return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Saves host-level WireGuard settings directly to config.json after the
+    /// CLI validated the temporary file. Listener changes take effect after a
+    /// server restart (the caller restarts the service).
+    public func saveWireguardConfig(_ update: WireguardConfigUpdate) async throws -> String {
+        try await mutateConfig { root in
+            ConfigFileEditor.applyingWireguard(to: root, update: update)
+        }
+    }
+
+    /// Saves host-level DDNS settings directly to config.json, then asks the
+    /// running server to reload via SIGHUP. The token stays in the file and
+    /// never passes through a command line.
+    public func saveDdnsConfig(_ update: DdnsConfigUpdate) async throws -> String {
+        _ = try await mutateConfig { root in
+            ConfigFileEditor.applyingDdns(to: root, update: update)
+        }
+        let reload = try await run(
+            binary.url, arguments: ["--config", configURL.path, "config", "reload"], timeout: 30)
+        guard reload.exitCode == 0 else {
+            throw FreesideError.configuration(Self.cliMessage(reload))
+        }
+        return reload.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Validates config.json with the CLI, including the managed peer data.
+    public func validateConfig() async throws {
+        let result = try await run(
+            binary.url, arguments: ["--config", configURL.path, "config", "validate"], timeout: 30)
+        guard result.exitCode == 0 else {
+            throw FreesideError.configuration(Self.cliMessage(result))
+        }
+    }
+
+    private func mutateConfig(
+        _ mutate: ([String: Any]) -> [String: Any]
+    ) async throws -> String {
+        let fd = try await ConfigFileLock.acquireExclusive(at: configURL)
+        defer { ConfigFileLock.release(fd) }
+        let root = try ConfigFileEditor.readObject(at: configURL)
+        let updated = mutate(root)
+        let data = try ConfigFileEditor.serialize(updated)
+        let temp = try ConfigFileEditor.writeTemporaryFile(data, nextTo: configURL)
+        do {
+            let result = try await run(
+                binary.url,
+                arguments: ["--config", temp.path, "config", "validate"],
+                timeout: 30
+            )
+            guard result.exitCode == 0 else {
+                throw FreesideError.configuration(Self.cliMessage(result))
+            }
+            try ConfigFileEditor.replace(configURL, with: temp)
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
+        }
+        return "Konfiguration gespeichert."
+    }
+
+    private static func cliMessage(_ result: ProcessResult) -> String {
+        let raw = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? result.stdout : result.stderr
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("Error: ") {
+            return String(trimmed.dropFirst("Error: ".count))
+        }
+        return trimmed.isEmpty ? "Konfiguration konnte nicht geprüft werden." : trimmed
+    }
+
     public func status() async throws -> ServiceStatus {
         let result = try await run(binary.url, arguments: ["--config", configURL.path, "service", "status"])
         guard result.exitCode == 0 else {
@@ -430,6 +499,7 @@ public actor LocalService {
             let stderrPipe = Pipe()
             process.standardOutput = stdoutPipe
             process.standardError = stderrPipe
+            process.standardInput = FileHandle.nullDevice
             // A hung helper process must not wedge the UI (buttons stay
             // enabled via isBusy only while an action actually runs).
             let timer = DispatchSource.makeTimerSource(queue: .global())

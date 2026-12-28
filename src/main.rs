@@ -47,6 +47,11 @@ struct Cli {
 enum Command {
     /// Proxy starten
     Serve,
+    /// Validate or reload the configuration file
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
     /// Check configuration and environment
     Doctor {
         /// Output format (human text for terminals, JSON for machines)
@@ -169,6 +174,14 @@ enum DdnsCommand {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum ConfigCommand {
+    /// Validate config.json together with the managed peer data
+    Validate,
+    /// Validate, then send SIGHUP to the running server to reload hot settings
+    Reload,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum DoctorFormat {
     Human,
@@ -241,6 +254,7 @@ fn main() {
         Command::Serve => tokio::runtime::Runtime::new()
             .context("Tokio-Runtime starten")
             .and_then(|rt| rt.block_on(serve(config_path))),
+        Command::Config { action } => config_command(config_path, action),
         Command::Ddns { action } => tokio::runtime::Runtime::new()
             .context("Tokio-Runtime starten")
             .and_then(|rt| rt.block_on(ddns_command(config_path, action))),
@@ -297,13 +311,10 @@ async fn serve(config_path: PathBuf) -> Result<()> {
 
     let manager = Manager::new(cfg.clone(), logger.clone()).await;
     let ddns_cfg = cfg.ddns.clone();
-    let ddns_path = cfg.config_path.clone();
     let ddns_logger = logger.clone();
-    let ddns = tokio::task::spawn_blocking(move || {
-        ddns::DdnsService::new(ddns_cfg, ddns_path, ddns_logger)
-    })
-    .await
-    .map_err(|err| anyhow::anyhow!("DDNS initialization task failed: {err}"))?;
+    let ddns = tokio::task::spawn_blocking(move || ddns::DdnsService::new(ddns_cfg, ddns_logger))
+        .await
+        .map_err(|err| anyhow::anyhow!("DDNS initialization task failed: {err}"))?;
     ddns.spawn(manager.subscribe_shutdown());
     let wg_cfg = cfg.clone();
     let wg_logger = logger.clone();
@@ -311,7 +322,14 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         tunnel::WireguardService::from_config(&wg_cfg, wg_logger)
     })
     .await
-    .map_err(|err| anyhow::anyhow!("WireGuard initialization task failed: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("WireGuard initialization task failed: {err}"))??;
+    spawn_config_reloader(
+        config_path.clone(),
+        ddns.clone(),
+        wireguard_service.clone(),
+        logger.clone(),
+        manager.subscribe_shutdown(),
+    );
     if let Err(err) = wireguard_service.sync_helper().await {
         logger.warn(
             "wireguard.helper_sync",
@@ -508,10 +526,124 @@ async fn wait_for_shutdown() {
     }
 }
 
+fn notify_running_server(cfg: &Config) -> Result<Option<u32>> {
+    let state_dir = cfg
+        .splash
+        .state_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let Some(pid) = instance::running_pid(state_dir)? else {
+        return Ok(None);
+    };
+    let rc = unsafe { libc::kill(pid as i32, libc::SIGHUP) };
+    if rc == 0 {
+        return Ok(Some(pid));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(None);
+    }
+    Err(err).with_context(|| format!("send SIGHUP to Freeside pid {pid}"))
+}
+
+fn config_command(config_path: PathBuf, action: ConfigCommand) -> Result<()> {
+    let cfg = Config::load(&config_path)?;
+    tunnel::validate_managed_peers(&cfg.wireguard)?;
+    match action {
+        ConfigCommand::Validate => {
+            println!("Configuration is valid: {}", config_path.display());
+            Ok(())
+        }
+        ConfigCommand::Reload => match notify_running_server(&cfg)? {
+            Some(pid) => {
+                println!("Reload signal sent to Freeside (pid {pid}).");
+                Ok(())
+            }
+            None => {
+                println!("Freeside is not running; configuration will be read on next start.");
+                Ok(())
+            }
+        },
+    }
+}
+
+fn spawn_config_reloader(
+    config_path: PathBuf,
+    ddns: Arc<ddns::DdnsService>,
+    wireguard: Arc<tunnel::WireguardService>,
+    logger: Logger,
+    mut shutdown: watch::Receiver<shutdown::ShutdownPhase>,
+) {
+    tokio::spawn(async move {
+        let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        {
+            Ok(signal) => signal,
+            Err(err) => {
+                logger.warn(
+                    "config.reload_unavailable",
+                    &format!("Could not register SIGHUP handler: {err}"),
+                    serde_json::Map::new(),
+                );
+                return;
+            }
+        };
+        loop {
+            tokio::select! {
+                _ = sighup.recv() => {
+                    let path = config_path.clone();
+                    let loaded = tokio::task::spawn_blocking(move || -> Result<Config> {
+                        let cfg = Config::load(&path)?;
+                        tunnel::validate_managed_peers(&cfg.wireguard)?;
+                        Ok(cfg)
+                    })
+                    .await;
+                    match loaded {
+                        Ok(Ok(cfg)) => {
+                            if let Err(err) = wireguard.reload_from_config(&cfg.wireguard).await {
+                                logger.warn(
+                                    "wireguard.reload_failed",
+                                    &format!("WireGuard configuration reload failed: {err}"),
+                                    serde_json::Map::new(),
+                                );
+                            } else if let Err(err) = wireguard.sync_helper().await {
+                                logger.warn(
+                                    "wireguard.helper_sync",
+                                    &format!("Tunnel helper not applied after reload: {err}"),
+                                    serde_json::Map::new(),
+                                );
+                            }
+                            ddns.reload_config(cfg.ddns).await;
+                            logger.info(
+                                "config.reloaded",
+                                "Configuration reloaded from config.json (DDNS and tunnel state applied; listener and startup settings require a restart)",
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            logger.warn(
+                                "config.reload_failed",
+                                &format!("Configuration reload failed: {err:#}"),
+                                serde_json::Map::new(),
+                            );
+                        }
+                        Err(err) => {
+                            logger.warn(
+                                "config.reload_failed",
+                                &format!("Configuration reload task failed: {err}"),
+                                serde_json::Map::new(),
+                            );
+                        }
+                    }
+                }
+                _ = crate::shutdown::wait_for_shutdown(&mut shutdown) => return,
+            }
+        }
+    });
+}
+
 async fn ddns_command(config_path: PathBuf, action: DdnsCommand) -> Result<()> {
     let cfg = Config::load(&config_path)?;
     let logger = Logger::new(cfg.splash.log_file.clone());
-    let service = ddns::DdnsService::new(cfg.ddns.clone(), cfg.config_path.clone(), logger);
+    let service = ddns::DdnsService::new(cfg.ddns.clone(), logger);
     match action {
         DdnsCommand::Check => {
             let ip = service
@@ -547,7 +679,7 @@ async fn ddns_command(config_path: PathBuf, action: DdnsCommand) -> Result<()> {
 async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Result<()> {
     let cfg = Config::load(&config_path)?;
     let logger = Logger::new(None);
-    let service = tunnel::WireguardService::from_config(&cfg, logger);
+    let service = tunnel::WireguardService::from_config(&cfg, logger)?;
     let peer_err = |err: tunnel::PeerError| anyhow::anyhow!("{err}");
     match action {
         WireguardCommand::Status { json } => {
@@ -636,6 +768,7 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
                     .await
                     .map_err(peer_err)?;
                 let _ = service.sync_helper().await;
+                let _ = notify_running_server(&cfg);
                 eprintln!(
                     "Peer '{}' created ({}). Save this configuration now; the private key is shown once:",
                     enrollment.peer.name,
@@ -647,6 +780,7 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
             WireguardPeerCommand::Rotate { name } => {
                 let enrollment = service.rotate_peer(&name).await.map_err(peer_err)?;
                 let _ = service.sync_helper().await;
+                let _ = notify_running_server(&cfg);
                 eprintln!(
                     "Peer '{}' rotated ({}). Import the new configuration; the old one is no longer valid:",
                     enrollment.peer.name,
@@ -658,6 +792,7 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
             WireguardPeerCommand::Remove { name } => {
                 service.remove_peer(&name).await.map_err(peer_err)?;
                 let _ = service.sync_helper().await;
+                let _ = notify_running_server(&cfg);
                 println!("Peer '{name}' removed.");
                 Ok(())
             }
@@ -1402,7 +1537,7 @@ fn doctor_json(report: &DoctorReport) -> serde_json::Value {
             "listenPort": cfg.wireguard.listen_port,
             "serverAddress": cfg.wireguard.server_address,
             "endpoint": cfg.wireguard.endpoint,
-            "peers": cfg.wireguard.peers.len(),
+            "peers": tunnel::peer_count(&cfg.wireguard),
         }))
     } else {
         Some(json!({
@@ -1411,7 +1546,7 @@ fn doctor_json(report: &DoctorReport) -> serde_json::Value {
             "listenPort": cfg.wireguard.listen_port,
             "serverAddress": cfg.wireguard.server_address,
             "endpoint": cfg.wireguard.endpoint,
-            "peers": cfg.wireguard.peers.len(),
+            "peers": tunnel::peer_count(&cfg.wireguard),
         }))
     };
     json!({

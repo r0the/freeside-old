@@ -52,8 +52,16 @@ The Freeside core owns peer management and is the single source of truth:
 - `src/tunnel.rs` — canonical profile format `freeside-tunnel` v1, key
   generation, `.conf`/QR export.
 - `src/wireguard_admin.rs` — read-only status via `wg show all dump`.
-- Config section `wireguard.peers[]`, endpoints under `/v1/proxy/wireguard/*`,
-  CLI `freeside wireguard …`.
+- Operator `wireguard` settings in `config.json`, managed peers in
+  `wireguard-peers.json`, endpoints under `/v1/proxy/wireguard/*`, CLI
+  `freeside wireguard …`.
+- Host-level WireGuard and DynDNS settings live in the operator-owned
+  `config.json` and are edited by the app or an operator; the CLI validates
+  and signals a reload (`freeside config validate`, `freeside config reload`
+  → `SIGHUP`), and the HTTP API exposes read-only views for these sections.
+  The server never writes `config.json`; peer metadata lives in the
+  server-managed `wireguard-peers.json`. Peer writes remain local-listener
+  only. See ADR 0006.
 - Crypto via `x25519-dalek` (RustCrypto, audited); QR via the `qrcode` crate.
 - WireGuard keys: the server private key and other peers' secrets are **never**
   forwarded to clients. A peer receives only its own profile — its own private
@@ -186,7 +194,7 @@ Implemented:
 
 1. `src/tunnel.rs` — profile format, key generation, `.conf`/QR export.
 2. `src/wireguard_admin.rs` — read-only status, `doctor` integration.
-3. `wireguard.peers[]` config section + `/v1/proxy/wireguard/*` endpoints.
+3. Peer management (`wireguard-peers.json`, legacy `wireguard.peers[]` migrated) + `/v1/proxy/wireguard/*` endpoints.
 4. `docs/tunnel-profile.md` — the profile format, versioned.
 5. `src/runtime.rs` — bundled Splash payload manager and model inventory.
 6. `deny_unknown_fields` on the config — a misspelled key is not silently

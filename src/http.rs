@@ -468,30 +468,14 @@ async fn handle_inner(
         return Ok(json_response(StatusCode::OK, ddns.config_json()));
     }
 
-    if path == "/v1/proxy/ddns" && method == Method::POST {
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "DDNS configuration is disabled on this listener",
-            ));
-        }
-        if !has_action_header(&headers, "ddns-config") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        ddns.update_config_payload(&payload)
-            .await
-            .map_err(|err| ApiError::new(400, "invalid_request_error", format!("{err:#}")))?;
-        return Ok(json_response(StatusCode::OK, ddns.config_json()));
-    }
-
     if path == "/v1/proxy/ddns/check" && method == Method::POST {
+        if !local_listener {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "DDNS control is only available on the local listener",
+            ));
+        }
         if !allow_control {
             return Err(ApiError::new(
                 403,
@@ -513,6 +497,13 @@ async fn handle_inner(
     }
 
     if path == "/v1/proxy/ddns/update" && method == Method::POST {
+        if !local_listener {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "DDNS control is only available on the local listener",
+            ));
+        }
         if !allow_control {
             return Err(ApiError::new(
                 403,
@@ -568,57 +559,6 @@ async fn handle_inner(
                 "WireGuard configuration is only available on the local listener",
             ));
         }
-        let helper_error = wireguard.helper_error();
-        let cfg_read = cfg.clone();
-        let value =
-            tokio::task::spawn_blocking(move || wireguard_config_response(&cfg_read, helper_error))
-                .await
-                .map_err(|err| {
-                    ApiError::new(
-                        500,
-                        "wireguard_config_error",
-                        format!("wireguard config task failed: {err}"),
-                    )
-                })?
-                .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
-        return Ok(json_response(StatusCode::OK, value));
-    }
-
-    if path == "/v1/proxy/wireguard/config" && method == Method::POST {
-        if !local_listener {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard configuration is only available on the local listener",
-            ));
-        }
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard configuration is disabled on this listener",
-            ));
-        }
-        if !has_action_header(&headers, "wireguard-config") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        let cfg_update = cfg.clone();
-        tokio::task::spawn_blocking(move || update_wireguard_config(&cfg_update, payload))
-            .await
-            .map_err(|err| {
-                ApiError::new(
-                    500,
-                    "internal_error",
-                    format!("wireguard config update task failed: {err}"),
-                )
-            })?
-            .map_err(|err| ApiError::new(400, "invalid_request_error", format!("{err:#}")))?;
         let helper_error = wireguard.helper_error();
         let cfg_read = cfg.clone();
         let value =
@@ -1538,92 +1478,8 @@ impl Stream for ObservedStream {
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WireguardConfigUpdate {
-    enabled: bool,
-    bind: String,
-    port: u16,
-    allowed_cidrs: Vec<String>,
-    interface: String,
-    listen_port: u16,
-    server_address: String,
-    #[serde(default)]
-    endpoint: Option<String>,
-    preshared_key: bool,
-    #[serde(default)]
-    wireguard_admin_enabled: Option<bool>,
-}
-
 fn read_raw_config(path: &std::path::Path) -> anyhow::Result<Value> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|err| anyhow::anyhow!("read {}: {err}", path.display()))?;
-    let value: Value = serde_json::from_str(&raw)
-        .map_err(|err| anyhow::anyhow!("config is not valid JSON: {err}"))?;
-    if !value.is_object() {
-        anyhow::bail!("config root must be a JSON object");
-    }
-    Ok(value)
-}
-
-fn update_wireguard_config(cfg: &crate::config::Config, payload: Value) -> anyhow::Result<()> {
-    use anyhow::Context;
-    let update: WireguardConfigUpdate =
-        serde_json::from_value(payload).context("invalid WireGuard configuration")?;
-    let mut root = read_raw_config(&cfg.config_path)?;
-    let root_obj = root.as_object_mut().unwrap();
-    let mut wg = root_obj
-        .get("wireguard")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    wg.insert("enabled".into(), json!(update.enabled));
-    wg.insert("bind".into(), json!(update.bind.trim()));
-    wg.insert("port".into(), json!(update.port));
-    wg.insert("allowedCidrs".into(), json!(update.allowed_cidrs));
-    wg.insert("interface".into(), json!(update.interface.trim()));
-    wg.insert("listenPort".into(), json!(update.listen_port));
-    wg.insert("serverAddress".into(), json!(update.server_address.trim()));
-    match update.endpoint.as_deref().map(str::trim) {
-        Some(value) if !value.is_empty() => {
-            wg.insert("endpoint".into(), json!(value));
-        }
-        _ => {
-            wg.remove("endpoint");
-        }
-    }
-    wg.insert("presharedKey".into(), json!(update.preshared_key));
-    root_obj.insert("wireguard".into(), Value::Object(wg));
-    let mut admin = root_obj
-        .get("wireguardAdmin")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(enabled) = update.wireguard_admin_enabled {
-        admin.insert("enabled".into(), json!(enabled));
-    }
-    root_obj.insert("wireguardAdmin".into(), Value::Object(admin));
-
-    let parent = cfg
-        .config_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    let bytes = serde_json::to_vec_pretty(&root)?;
-    temp.write_all(&bytes)?;
-    temp.write_all(b"\n")?;
-    temp.as_file().sync_all()?;
-    // Validate with the exact same loader the server uses before replacing
-    // the real configuration.
-    crate::config::Config::load(temp.path()).context("invalid configuration")?;
-    temp.persist(&cfg.config_path)
-        .map_err(|err| anyhow::anyhow!("replace configuration: {}", err.error))?;
-    Ok(())
+    crate::config::read_config_json(path)
 }
 
 fn wireguard_config_response(

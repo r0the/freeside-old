@@ -52,7 +52,7 @@ impl TokenSource {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DdnsConfig {
     pub enabled: bool,
     pub update_url: String,
@@ -339,16 +339,14 @@ struct DdnsInner {
 
 pub struct DdnsService {
     inner: RwLock<DdnsInner>,
-    config_path: PathBuf,
     client: reqwest::Client,
     logger: Logger,
     run_lock: tokio::sync::Mutex<()>,
-    write_lock: tokio::sync::Mutex<()>,
     wake: Notify,
 }
 
 impl DdnsService {
-    pub fn new(config: DdnsConfig, config_path: PathBuf, logger: Logger) -> Arc<Self> {
+    pub fn new(config: DdnsConfig, logger: Logger) -> Arc<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(HTTP_TIMEOUT)
@@ -380,11 +378,9 @@ impl DdnsService {
                 last_reported_ip,
                 signature,
             }),
-            config_path,
             client,
             logger,
             run_lock: tokio::sync::Mutex::new(()),
-            write_lock: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
         })
     }
@@ -609,82 +605,18 @@ impl DdnsService {
         }
     }
 
-    pub async fn update_config_payload(&self, payload: &Value) -> Result<()> {
-        let _write_guard = self.write_lock.lock().await;
-        let (current, state_file) = {
-            let inner = self.inner.read().unwrap();
-            (inner.config.clone(), inner.config.state_file.clone())
-        };
-        let obj = payload
-            .as_object()
-            .ok_or_else(|| anyhow!("request body must be a JSON object"))?;
-
-        let enabled = payload_bool(obj, "enabled", current.enabled)?;
-        let update_url = payload_string(obj, "updateUrl", &current.update_url)?;
-        let domain = payload_string(obj, "domain", &current.domain)?;
-        let ip_check_url = payload_string(obj, "ipCheckUrl", &current.ip_check_url)?;
-        let interval_seconds = payload_number(obj, "intervalSeconds", current.interval_seconds)?;
-
-        let raw = tokio::fs::read_to_string(&self.config_path)
-            .await
-            .map_err(|err| {
-                anyhow!(
-                    "Configuration not readable ({}): {err}",
-                    self.config_path.display()
-                )
-            })?;
-        let mut root: Value = serde_json::from_str(&raw).map_err(|_| {
-            anyhow!(
-                "Configuration is not valid JSON ({})",
-                self.config_path.display()
-            )
-        })?;
-        let root_obj = root
-            .as_object_mut()
-            .ok_or_else(|| anyhow!("Configuration root must be a JSON object"))?;
-        let mut ddns_obj = root_obj
-            .get("ddns")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-
-        let clear_token = match obj.get("clearToken") {
-            None => false,
-            Some(Value::Bool(value)) => *value,
-            Some(_) => bail!("ddns.clearToken must be a boolean"),
-        };
-        if clear_token {
-            ddns_obj.remove("token");
-        } else if let Some(token_value) = obj.get("token") {
-            match token_value {
-                Value::String(token) if !token.is_empty() => {
-                    ddns_obj.insert("token".into(), Value::String(token.clone()));
-                }
-                Value::String(_) | Value::Null => {
-                    ddns_obj.remove("token");
-                }
-                _ => bail!("ddns.token must be a string or null"),
-            }
+    /// Applies a configuration reloaded by the server (SIGHUP) when it
+    /// differs from the active one.
+    pub async fn reload_config(&self, new_config: DdnsConfig) {
+        let changed = self.inner.read().unwrap().config != new_config;
+        if !changed {
+            return;
         }
-
-        ddns_obj.insert("enabled".into(), json!(enabled));
-        ddns_obj.insert("updateUrl".into(), json!(update_url));
-        ddns_obj.insert("domain".into(), json!(domain));
-        ddns_obj.insert("ipCheckUrl".into(), json!(ip_check_url));
-        ddns_obj.insert("intervalSeconds".into(), json!(interval_seconds));
-
-        let ddns_file: DdnsFile = serde_json::from_value(Value::Object(ddns_obj.clone()))
-            .map_err(|err| anyhow!("Invalid ddns configuration: {err}"))?;
-        let new_config = DdnsConfig::from_file(&ddns_file, state_file.clone())?;
-
-        root_obj.insert("ddns".into(), Value::Object(ddns_obj));
-        let config_path = self.config_path.clone();
-        tokio::task::spawn_blocking(move || write_json_atomic(&config_path, &root))
-            .await
-            .map_err(|err| anyhow!("Configuration save task failed: {err}"))?
-            .map_err(|err| anyhow!("Could not save configuration: {err}"))?;
+        self.logger.info(
+            "ddns.config_reloaded",
+            "DDNS configuration reloaded from config.json",
+        );
         self.apply_config(new_config).await;
-        Ok(())
     }
 
     async fn apply_config(&self, new_config: DdnsConfig) {
@@ -836,32 +768,6 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|err| err.error)?;
     Ok(())
-}
-
-fn payload_bool(obj: &Map<String, Value>, key: &str, fallback: bool) -> Result<bool> {
-    match obj.get(key) {
-        None => Ok(fallback),
-        Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => bail!("ddns.{key} must be a boolean"),
-    }
-}
-
-fn payload_string(obj: &Map<String, Value>, key: &str, fallback: &str) -> Result<String> {
-    match obj.get(key) {
-        None => Ok(fallback.to_string()),
-        Some(Value::String(value)) => Ok(value.trim().to_string()),
-        Some(_) => bail!("ddns.{key} must be a string"),
-    }
-}
-
-fn payload_number(obj: &Map<String, Value>, key: &str, fallback: f64) -> Result<f64> {
-    match obj.get(key) {
-        None => Ok(fallback),
-        Some(Value::Number(value)) => value
-            .as_f64()
-            .ok_or_else(|| anyhow!("ddns.{key} must be a number")),
-        Some(_) => bail!("ddns.{key} must be a number"),
-    }
 }
 
 fn now_iso() -> String {
@@ -1098,12 +1004,12 @@ mod tests {
                 0o600
             );
         }
-        let reloaded = DdnsService::new(cfg.clone(), config_path.clone(), Logger::new(None));
+        let reloaded = DdnsService::new(cfg.clone(), Logger::new(None));
         let json = reloaded.status_json();
         assert_eq!(json["lastReportedIp"], "198.51.100.4");
         let mut other = cfg;
         other.domain = "other.example".into();
-        let mismatched = DdnsService::new(other, config_path, Logger::new(None));
+        let mismatched = DdnsService::new(other, Logger::new(None));
         assert_eq!(mismatched.status_json()["lastReportedIp"], Value::Null);
     }
 }
