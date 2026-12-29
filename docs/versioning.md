@@ -22,6 +22,21 @@ are not encoded in the Freeside version.
   and publish a new patch version instead of moving the tag.
 - The version is bumped as part of the release, not for every commit.
 
+## Branch workflow
+
+- `main` is the only long-lived branch. Protect it on GitHub and merge changes
+  through pull requests with green CI; do not push directly to `main`.
+- Feature and fix work uses short-lived `feature/<name>` or `fix/<name>`
+  branches from the current `main`. Open a pull request to `main` and delete
+  the branch after it is merged.
+- Releases do not need a separate release branch. Prepare the version bump and
+  changelog in a dedicated pull request to `main`; after the pull request is
+  merged, create the annotated release tag on `main`.
+- Release tags are immutable. Hotfixes use a new patch version and tag rather
+  than moving an existing tag.
+- Delete merged feature and fix branches locally and on GitHub, then prune
+  stale remote-tracking references.
+
 ## Single source of truth
 
 The version in `Cargo.toml` (`[package] version`) is authoritative;
@@ -49,17 +64,19 @@ User-visible changes are collected under `## [Unreleased]` in
 
 ## Release checklist
 
-1. Ensure `main` is green and contains all changes for the release.
-2. Set the new version in `Cargo.toml` and update `Cargo.lock` (for example by
-   running `cargo check`).
-3. Move the `Unreleased` changelog entries under the new version and date,
-   and update the comparison links.
-4. Run the checks from the README:
+1. Ensure `main` is green and contains all changes for the release through
+   pull requests.
+2. Open a release pull request to `main` with the new version in `Cargo.toml`
+   and the updated `Cargo.lock` (for example by running `cargo check`).
+3. In that pull request, move the `Unreleased` changelog entries under the new
+   version and date, and update the comparison links.
+4. Run the checks from the README on the release pull request:
    `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
    `cargo test`.
-5. Commit the release on `main` (for example
-   `chore(release): vX.Y.Z`).
-6. Create an annotated tag on that commit:
+5. Merge the release pull request into `main` and ensure `main` is green after
+   the merge. The release commit in the pull request uses a message such as
+   `chore(release): vX.Y.Z`.
+6. Create an annotated tag on the merged `main` commit:
    ```sh
    git tag -a vX.Y.Z -m "Freeside vX.Y.Z"
    ```
