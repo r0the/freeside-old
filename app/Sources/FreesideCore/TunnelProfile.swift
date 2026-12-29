@@ -158,9 +158,11 @@ public struct TunnelProfile: Codable, Sendable, Equatable {
     private static func validateCIDR(_ value: String, label: String) throws {
         let parts = value.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/")
         guard parts.count == 2, isValidIPv4(String(parts[0])),
-              let prefix = Int(parts[1]), (0...32).contains(prefix)
+              let prefix = Int(parts[1]), (16...32).contains(prefix)
         else {
-            throw FreesideError.configuration("\(label) enthält ein ungültiges CIDR: \(value)")
+            throw FreesideError.configuration(
+                "\(label) muss ein Client-Route zwischen /16 und /32 sein: \(value)"
+            )
         }
     }
 

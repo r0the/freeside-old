@@ -33,12 +33,22 @@ LaunchDaemon:
 - `/Library/PrivilegedHelperTools/freeside-tools/{wireguard-go,wg}`
 - `/Library/LaunchDaemons/dev.freeside.wireguard-helper.plist`
 
+Privileged installation accepts only root-owned source files and directories
+whose complete path is not group/other writable. The app uses its embedded
+bundle binary for this operation; user-owned development, download and
+home-directory paths are rejected. This is the trust anchor for the currently
+unsigned distribution.
+
 After that, saving the configuration and changing peers apply the tunnel
 settings without further password prompts. The helper starts the bundled
 `wireguard-go` as root, configures the interface address and route for the
 validated tunnel subnet, applies the server configuration with `wg setconf`,
-and restores the tunnel after a reboot. It listens only on a UID-checked
-local socket and accepts no arbitrary commands or paths.
+and restores the tunnel after a reboot. A supervisor checks the
+`wireguard-go` child and rebuilds the last desired configuration after an
+unexpected exit, with backoff; an explicit stop suppresses automatic restart.
+Sync and stop failures are reported instead of being hidden. The helper
+listens only on a UID-checked local socket and accepts no arbitrary commands
+or paths through its IPC API.
 
 The manual fallback remains possible for development; the helper runs as root
 because creating and configuring a `utun` interface requires root on macOS.

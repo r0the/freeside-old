@@ -792,7 +792,10 @@ async fn handle_inner(
             .create_peer(&name, note, preshared_key)
             .await
             .map_err(peer_api_error)?;
-        let _ = wireguard.sync_helper().await;
+        wireguard
+            .sync_helper()
+            .await
+            .map_err(|err| ApiError::new(502, "wireguard_helper_sync_failed", err))?;
         return Ok(json_response(
             StatusCode::CREATED,
             serde_json::to_value(&enrollment).unwrap_or(Value::Null),
@@ -904,7 +907,10 @@ async fn handle_inner(
         }
         let name = percent_decode(raw_name);
         let enrollment = wireguard.rotate_peer(&name).await.map_err(peer_api_error)?;
-        let _ = wireguard.sync_helper().await;
+        wireguard
+            .sync_helper()
+            .await
+            .map_err(|err| ApiError::new(502, "wireguard_helper_sync_failed", err))?;
         return Ok(json_response(
             StatusCode::OK,
             serde_json::to_value(&enrollment).unwrap_or(Value::Null),
@@ -939,7 +945,10 @@ async fn handle_inner(
         }
         let name = percent_decode(raw);
         wireguard.remove_peer(&name).await.map_err(peer_api_error)?;
-        let _ = wireguard.sync_helper().await;
+        wireguard
+            .sync_helper()
+            .await
+            .map_err(|err| ApiError::new(502, "wireguard_helper_sync_failed", err))?;
         return Ok(json_response(StatusCode::OK, json!({"removed": name})));
     }
 

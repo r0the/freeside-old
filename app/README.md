@@ -113,7 +113,10 @@ swift test
   [docs/tunnel-profile.md](../docs/tunnel-profile.md).
 - WireGuard tools are bundled in `Resources/Tools`; there is no Homebrew or
   PATH fallback. Enabling Remote-Zugang installs the root tunnel helper and
-  tools once after an admin prompt and keeps them in sync with the app.
+  tools once after an admin prompt and keeps them in sync with the app. The
+  privileged installer uses the embedded bundle binary and requires root-owned,
+  non-group/other-writable source paths; user-owned development bundles are
+  rejected.
 - Minimum deployment target: macOS 26 (Liquid Glass).
 - App Store distribution is deferred ([ADR 0005](../docs/adr/0005-app-distribution-and-sandbox.md)).
   Signing, notarization and Sparkle auto-update are not implemented and

@@ -602,12 +602,9 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     private func enableRemoteAccess(_ service: LocalService) async throws -> Bool {
-        guard let binary else {
-            throw FreesideError.unreachable("Kein freeside-Binary gefunden.")
-        }
         // 1./2. Install or update the root helper and bundled tools when missing
         // or outdated. The helper requests administrator privileges once.
-        if WireguardHelperInstallation.needsInstall(binary: binary) {
+        if WireguardHelperInstallation.needsInstall(binary: service.helperBinary) {
             wireguardMessage = "WireGuard wird installiert …"
             _ = try await service.installWireguardHelper()
             await loadState()
@@ -763,7 +760,9 @@ final class LocalServerViewModel: ObservableObject {
 
     var helperInstalled: Bool {
         guard let binary else { return false }
-        return !WireguardHelperInstallation.needsInstall(binary: binary)
+        return !WireguardHelperInstallation.needsInstall(
+            binary: service?.helperBinary ?? binary
+        )
     }
 
     func refreshHelperTunnelStatus() async {
@@ -775,10 +774,7 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     private func ensureHelperReady(_ service: LocalService) async throws {
-        guard let binary else {
-            throw FreesideError.unreachable("Kein freeside-Binary gefunden.")
-        }
-        var ready = !WireguardHelperInstallation.needsInstall(binary: binary)
+        var ready = !WireguardHelperInstallation.needsInstall(binary: service.helperBinary)
         if ready {
             do {
                 _ = try await service.helperTunnelStatus()

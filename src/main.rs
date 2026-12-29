@@ -895,8 +895,9 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
                     .create_peer(&name, note.as_deref(), psk_override)
                     .await
                     .map_err(peer_err)?;
-                let _ = service.sync_helper().await;
+                let sync_result = service.sync_helper().await;
                 let _ = notify_running_server(&cfg);
+                sync_result.map_err(|err| anyhow::anyhow!(err))?;
                 eprintln!(
                     "Peer '{}' created ({}). Save this configuration now; the private key is shown once:",
                     enrollment.peer.name,
@@ -907,8 +908,9 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
             }
             WireguardPeerCommand::Rotate { name } => {
                 let enrollment = service.rotate_peer(&name).await.map_err(peer_err)?;
-                let _ = service.sync_helper().await;
+                let sync_result = service.sync_helper().await;
                 let _ = notify_running_server(&cfg);
+                sync_result.map_err(|err| anyhow::anyhow!(err))?;
                 eprintln!(
                     "Peer '{}' rotated ({}). Import the new configuration; the old one is no longer valid:",
                     enrollment.peer.name,
@@ -919,8 +921,9 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
             }
             WireguardPeerCommand::Remove { name } => {
                 service.remove_peer(&name).await.map_err(peer_err)?;
-                let _ = service.sync_helper().await;
+                let sync_result = service.sync_helper().await;
                 let _ = notify_running_server(&cfg);
+                sync_result.map_err(|err| anyhow::anyhow!(err))?;
                 println!("Peer '{name}' removed.");
                 Ok(())
             }

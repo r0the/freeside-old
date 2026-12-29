@@ -1,15 +1,96 @@
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+/// A minimal helper used only by integration tests. It never touches the
+/// production socket or a real tunnel. Status requests deliberately fail so
+/// the existing fake-`wg` status tests remain in control of their fixtures.
+struct FakeHelper {
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeHelper {
+    fn start(directory: &Path) -> Self {
+        let socket = directory.join("wg.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = match stream.try_clone() {
+                            Ok(clone) => BufReader::new(clone),
+                            Err(_) => continue,
+                        };
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        let request: Value = match serde_json::from_str(&line) {
+                            Ok(request) => request,
+                            Err(_) => continue,
+                        };
+                        let response = match request.get("command").and_then(Value::as_str) {
+                            Some("apply") => json!({
+                                "ok": true,
+                                "running": true,
+                                "mode": "server",
+                                "interface": request.get("interface").cloned().unwrap_or(Value::Null),
+                            }),
+                            Some("stop") => json!({"ok": true, "stopped": false}),
+                            Some("status") | Some("client-status") => json!({
+                                "ok": false,
+                                "error": "status unavailable in isolated test helper",
+                            }),
+                            _ => json!({"ok": false, "error": "unknown test helper command"}),
+                        };
+                        let _ = writeln!(stream, "{response}");
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            socket,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FakeHelper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
 
 struct TestServer {
     child: Child,
     base: String,
     wg_base: Option<String>,
     event_log: Option<std::path::PathBuf>,
+    _helper: FakeHelper,
     _dir: TempDir,
     client: reqwest::Client,
 }
@@ -65,6 +146,8 @@ impl TestServer {
             .lock()
             .await;
         let dir = tempfile::tempdir().unwrap();
+        let helper = FakeHelper::start(dir.path());
+        let helper_socket = helper.socket.clone();
         let listen_port = free_port();
         let splash_port = free_port();
         let wg_port = free_port();
@@ -150,7 +233,8 @@ impl TestServer {
             .arg("--config")
             .arg(&cfg_path)
             .arg("serve")
-            .env("FREESIDE_SPLASH_RUNTIME_DIR", &runtime_dir);
+            .env("FREESIDE_SPLASH_RUNTIME_DIR", &runtime_dir)
+            .env("FREESIDE_WIREGUARD_HELPER_SOCKET", &helper_socket);
         if let Some(tools) = &opts.tools_dir {
             child_cmd.env("FREESIDE_TOOLS_DIR", tools);
         }
@@ -171,6 +255,7 @@ impl TestServer {
             base,
             wg_base,
             event_log: event_log_path,
+            _helper: helper,
             _dir: dir,
             client,
         };
@@ -889,10 +974,18 @@ async fn dependencies_api_reports_splash_and_models() {
     assert!(status["dependencies"]["splash"]["supported"].is_boolean());
 }
 
+fn isolated_helper_socket() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("missing-helper.sock");
+    (dir, socket)
+}
+
 fn run_freeside(args: &[&str], stdin: Option<&str>) -> std::process::Output {
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let mut command = Command::new(env!("CARGO_BIN_EXE_freeside"));
     command
         .args(args)
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -2206,10 +2299,12 @@ async fn idle_shutdown_is_bounded_and_removes_state() {
 #[tokio::test]
 async fn second_instance_on_the_same_config_exits_without_touching_the_running_core() {
     let srv = TestServer::start(Options::default()).await;
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(srv.config_path())
         .arg("serve")
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .expect("second freeside instance should run and exit");
     assert!(!output.status.success());
@@ -2857,11 +2952,13 @@ async fn wireguard_status_and_doctor_read_only_probe() {
         .unwrap(),
     )
     .unwrap();
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
         .env("FREESIDE_TOOLS_DIR", tools.path())
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .unwrap();
     let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
@@ -2915,11 +3012,13 @@ async fn doctor_does_not_create_log_directory_when_log_file_is_null() {
         .unwrap(),
     )
     .unwrap();
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
         .env("HOME", home.path())
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .unwrap();
     let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
@@ -2960,11 +3059,13 @@ async fn doctor_recommends_valid_deps_install_command_when_splash_missing() {
         .unwrap(),
     )
     .unwrap();
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
         .env("HOME", home.path())
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .unwrap();
     let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");

@@ -75,6 +75,16 @@ private func validProfileJSON() -> String {
     #expect(throws: Error.self) {
         _ = try TunnelProfile.decode(fromJSON: "not json")
     }
+    for unsafeRoute in ["0.0.0.0/0", "10.77.0.0/8", "127.0.0.0/8"] {
+        #expect(throws: Error.self) {
+            _ = try TunnelProfile.decode(
+                fromJSON: validProfileJSON().replacingOccurrences(
+                    of: "10.77.0.0/24",
+                    with: unsafeRoute
+                )
+            )
+        }
+    }
 }
 
 @Test func profileStoreRoundTripsWireguardMetadataAndLegacyProfiles() throws {
