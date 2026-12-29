@@ -662,6 +662,7 @@ async fn failed_start_returns_engine_failed_and_recovers() {
         ..Default::default()
     };
     let srv = TestServer::start(opts).await;
+    wait_for_availability(&srv, "Bad", "available").await;
     let res = srv.chat("Bad", json!({})).await;
     assert_eq!(res.status(), 503);
     let body: Value = res.json().await.unwrap();
