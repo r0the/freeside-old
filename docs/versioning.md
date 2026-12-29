@@ -51,8 +51,8 @@ All runtime output derives from Cargo's `CARGO_PKG_VERSION`:
 - release artifacts created from the matching tag
 
 The local release script verifies that the current commit is tagged with the
-version in `Cargo.toml` before it builds release artifacts, and rejects
-lightweight tags. Publication is handled separately in the GitHub web UI.
+version in `Cargo.toml`, rejects lightweight tags, and uses `gh` to create the
+GitHub Release automatically. `gh` must be authenticated before releasing.
 
 ## Changelog
 
@@ -83,17 +83,16 @@ User-visible changes are collected under `## [Unreleased]` in
    ```sh
    git push origin main vX.Y.Z
    ```
-8. Run `./scripts/release.sh` from the tagged `main` commit on an
+8. Authenticate `gh` (for example with `gh auth refresh -h github.com`) and run
+   `./scripts/release.sh` from the tagged `main` commit on an
    `aarch64-apple-darwin` Mac. It verifies the annotated tag matches
    `Cargo.toml`, builds the release binary, fetches the pinned Splash payload
    (`splash-payload.version`, checksum-verified), archives it with
    `README.md`, `LICENSE`, `CHANGELOG.md`, `config.example.json`,
    `splash-payload.tar.gz`, and `tools/` (bundled `wg`/`wireguard-go` with
-   their license files and `VERSIONS`), and generates `SHA256SUMS` and
-   `RELEASE_NOTES.md`. It does not publish anything.
-9. Publish manually in the GitHub web UI: select the tag, use
-   `RELEASE_NOTES.md` as the release notes, upload the release archive and
-   `SHA256SUMS`, and verify the published release and checksum file.
+   their license files and `VERSIONS`), generates `SHA256SUMS` and
+   `RELEASE_NOTES.md`, and creates the GitHub Release automatically.
+9. Verify the release and its checksum file on GitHub.
 
-Releases are built locally and published through the GitHub web UI, not with
+Releases are built locally and published automatically with `gh`, not with
 GitHub Actions. `CI` runs formatting, Clippy, and tests on pushes to `main`.
