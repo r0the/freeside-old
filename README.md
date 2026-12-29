@@ -23,9 +23,10 @@ WireGuard tunnel.
   structured logs, `doctor` checks, and Splash payload management.
 - **Bounded streaming and shutdown:** size-limited request bodies, bounded
   response streaming, and a graceful shutdown window for in-flight requests.
-- **Secure remote access:** loopback-only local listener (`127.0.0.1`) plus
-  optional WireGuard listener with a CIDR allowlist, generated peer profiles
-  (`.conf`/QR), and DynDNS.
+- **Secure remote access:** loopback-only inference listener (`127.0.0.1`),
+  Bearer-authenticated model management on loopback, WireGuard (with CIDR
+  allowlist) and an optional management-only LAN listener, plus generated peer
+  profiles (`.conf`/QR) and DynDNS.
 - **macOS app:** local server installation and control, dependencies, DynDNS,
   WireGuard configuration with a privileged helper, and peer management.
 

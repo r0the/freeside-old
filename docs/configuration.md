@@ -6,6 +6,8 @@ Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `listen.port` | `8000` | Port of the local listener, which always binds to `127.0.0.1` (loopback). `listen.host` is not configurable and is rejected as an unknown field. |
+| `management.bind` | – | Optional bind address of a separate management-only listener. No additional listener is started when omitted; set `0.0.0.0` only for an explicit LAN deployment. |
+| `management.port` | `8002` | Port of the optional management-only listener; must differ from the other HTTP listeners. Requires `management.bind`. Startup-only. |
 | `wireguard.enabled` | `false` | Enable the WireGuard listener. |
 | `wireguard.bind` / `wireguard.port` | `0.0.0.0` / `8080` | Bind address and port of the WireGuard listener. |
 | `wireguard.allowedCidrs` | `["10.77.0.0/24"]` | Allowed source networks (socket peer address, not `X-Forwarded-For`). |
@@ -30,10 +32,21 @@ Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 | `ddns.ipCheckUrl` | – | `https://` URL returning the current public IP as plain text. |
 | `ddns.intervalSeconds` | `300` | Check interval in seconds. The last reported IP is stored in `ddns.json` next to the state file. |
 | `splash.logFile` | `~/Library/Logs/Freeside/freeside.log` | JSON Lines log; `null` disables file logging. |
-| `splash.stateFile` | `~/Library/Application Support/Freeside/state.json` | PID/model of the running instance; `models.json`, `stats.jsonl`, `ddns.json`, `wireguard.json`, `wireguard-peers.json` and `freeside.lock` live alongside it (written with mode `0600`). |
+| `splash.stateFile` | `~/Library/Application Support/Freeside/state.json` | PID/model of the running instance; `models.json`, `stats.jsonl`, `ddns.json`, `wireguard.json`, `wireguard-peers.json`, `management-token` and `freeside.lock` live alongside it (written with mode `0600`). |
+| `FREESIDE_MANAGEMENT_TOKEN` | generated `management-token` file | Optional environment override for the management Bearer token. The token is never stored in `config.json` or returned by the API. |
 | `splash.env` | `{}` | Additional environment variables for Splash. `SPLASH_API_KEY` is reserved and always overwritten by the generated internal key. |
 | `dependencies.splashDir` | `~/Library/Application Support/Freeside/runtime/splash` | Where bundled Splash payloads are installed. |
 | `maxBodyBytes` | `"128M"` | Maximum request body size (number or `K`/`M`/`G`). |
+
+For an explicit local-network management listener, add for example:
+
+```json
+"management": {"bind": "0.0.0.0", "port": 8002}
+```
+
+This listener serves only `/v1/admin/*`; it does not expose inference or the
+other proxy routes. It uses HTTP without TLS, so use a trusted LAN or a TLS
+reverse proxy for untrusted networks.
 
 Unknown configuration keys are rejected with an error naming the field, so a
 misspelled setting is never silently ignored. The internal Splash API key is
@@ -50,7 +63,7 @@ rewrites responses back to the client-facing name or alias.
 ## Model catalog (`models.json`)
 
 The catalog is the single source of truth for models and is managed by
-`freeside models …` or the local model-management API (see
+`freeside models …` or the authenticated `/v1/admin/models` API (see
 [api.md](api.md)). Fields:
 
 | Field | Meaning |
@@ -63,12 +76,12 @@ The catalog is the single source of truth for models and is managed by
 | `models[].created` | Unix time for `/v1/models`. |
 | `models[].deletedAt` | Present on removed entries (tombstones); these stay in the file so keys are never reused and old log/stat references remain resolvable. |
 
-Removing a catalog entry (`freeside models remove` or `DELETE
-/v1/proxy/models/{key}`) keeps the weights and refuses while the model is
+Removing a catalog entry (`freeside models remove` or authenticated `DELETE
+/v1/admin/models/{key}`) keeps the weights and refuses while the model is
 loaded, preparing, has running requests or is the default model (pass a new
 default or choose one explicitly). Deleting weights is a separate, explicitly
-confirmed action (`freeside models delete-weights <key>` or
-`POST /v1/proxy/models/{key}/delete-weights` with `{"confirm":"<key>"}`); it is
+confirmed action (`freeside models delete-weights <key>` or authenticated
+`DELETE /v1/admin/models/{key}/weights` with `{"confirm":"<key>"}`); it is
 only allowed for removed entries, refuses shared upstream IDs still used by an
 active entry, and asks for confirmation in the CLI unless `--yes` is given.
 
@@ -103,9 +116,10 @@ operation.
 and the managed peer/key files are re-read on `SIGHUP` and the tunnel helper is
 updated (`DDNS` applies live; WireGuard listener fields `enabled`, `bind`,
 `port`, `allowedCidrs` still require a server restart). Model catalog changes
-applied through `freeside models` / the local model API take effect live in the
-running server; manual edits of `models.json` require a restart. Startup-only
-settings (`listen`, `splash`, `maxBodyBytes`) always require a restart.
+applied through `freeside models` / the authenticated model API take effect live
+in the running server; manual edits of `models.json` require a restart.
+Startup-only settings (`listen`, `management`, `splash`, `maxBodyBytes`) always
+require a restart. Token/listener changes are not applied by `SIGHUP`.
 
 **Server-managed resources** are not stored in `config.json`:
 
@@ -118,6 +132,9 @@ settings (`listen`, `splash`, `maxBodyBytes`) always require a restart.
 - `wireguard.json` holds the server/peer private keys.
 - `models.json` holds the model catalog (definitions, stable keys and
   removed-entry tombstones). It is written atomically with mode `0600`.
+- `management-token` holds the management API Bearer token. It is generated
+  atomically with mode `0600` on server startup and is never exposed through
+  the API or logs. Back it up together with the other state secrets.
 
 HTTP write endpoints for host configuration no longer exist:
 `POST /v1/proxy/wireguard/config` and `POST /v1/proxy/ddns` return `404`.
