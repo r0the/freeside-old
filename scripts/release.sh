@@ -33,6 +33,10 @@ host=$(rustc -vV | awk '/^host: / { print $2 }')
 [ "$host" = "aarch64-apple-darwin" ] ||
     fail "release artifacts must be built on aarch64-apple-darwin (host: $host)"
 
+if ! xcodebuild -version >/dev/null 2>&1; then
+    fail "Xcode is required to build Freeside.app and the .pkg"
+fi
+
 cargo build --locked --release
 
 target_dir=${CARGO_TARGET_DIR:-target}
@@ -53,6 +57,12 @@ for tool in wg wireguard-go LICENSE.wireguard-go LICENSE.wireguard-tools VERSION
     [ -f "$tools_src/$tool" ] || fail "bundled WireGuard file missing: $tools_src/$tool"
 done
 
+app_dir="$repo_root/app/build/Freeside.app"
+pkg_name="Freeside-$version.pkg"
+pkg="$dist_dir/$pkg_name"
+app/scripts/make-bundle.sh "$version" "$payload_archive"
+app/scripts/make-pkg.sh "$version" "$app_dir" "$pkg"
+
 rm -rf "$stage" "$dist_dir/$name.tar.gz" "$dist_dir/SHA256SUMS"
 mkdir -p "$stage/tools"
 cp "$binary" README.md LICENSE CHANGELOG.md config.example.json "$stage/"
@@ -62,7 +72,7 @@ cp "$tools_src/wg" "$tools_src/wireguard-go" \
     "$tools_src/VERSIONS" "$stage/tools/"
 chmod 755 "$stage/tools/wg" "$stage/tools/wireguard-go"
 tar -C "$dist_dir" -czf "$dist_dir/$name.tar.gz" "$name"
-(cd "$dist_dir" && shasum -a 256 "$name.tar.gz" >SHA256SUMS)
+(cd "$dist_dir" && shasum -a 256 "$name.tar.gz" "$pkg_name" >SHA256SUMS)
 
 notes="$dist_dir/RELEASE_NOTES.md"
 awk -v heading="## [$version]" '
@@ -82,7 +92,9 @@ git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null ||
     fail "tag $tag has not been pushed to origin"
 
 gh release create "$tag" \
-    "$dist_dir/$name.tar.gz" "$dist_dir/SHA256SUMS" \
+    "$dist_dir/$name.tar.gz" \
+    "$pkg" \
+    "$dist_dir/SHA256SUMS" \
     --verify-tag \
     --title "Freeside $tag" \
     --notes-file "$notes"
