@@ -7,15 +7,16 @@
 | `POST /v1/responses` | Same as `/v1/chat/completions` for the Responses API. |
 | `GET /v1/models` | Configured models (each with its `aliases`, `modelKey`) plus live metadata of the loaded model; unconfigured entries reported by Splash are appended as live entries (`configured: false`). |
 | `GET /v1/models/{id}` | Single configured model entry by name, upstream ID or alias (URL-encoded); live unconfigured entries are only listed by `GET /v1/models`. |
-| `POST /v1/proxy/switch` | Requires header `X-Freeside-Action: switch` (local listener and allowed WireGuard sources); body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): preload/switch the model. |
-| `POST /v1/proxy/download` | Requires header `X-Freeside-Action: download` (local listener and allowed WireGuard sources); body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): starts a separate Splash preparation process and returns `202 Accepted`. |
-| `GET /v1/proxy/models` | Model catalog (`models.json`): active models with their stable `key`, `default` flag, current `availability` and removed-entry tombstones. |
-| `POST /v1/proxy/models` | Local listener only; requires `X-Freeside-Action: model-add`; body `{"id":"…","name":"…","aliases":[…],"args":[…],"env":{…},"default":false}`; adds a model and returns `201 Created` with its generated `key`. |
-| `POST /v1/proxy/models/{key}/default` | Local listener only; requires `X-Freeside-Action: model-default`; sets the default model. |
-| `POST /v1/proxy/models/{key}/rename` | Local listener only; requires `X-Freeside-Action: model-rename`; body `{"name":"…","aliases":[…]}`; renames a model without changing its `key`. |
-| `DELETE /v1/proxy/models/{key}` | Local listener only; requires `X-Freeside-Action: model-remove`; body optional `{"newDefault":"<key|name>"}`; removes the entry from the catalog (keeps weights, leaves a tombstone). Refuses while loaded/preparing/busy or when the default model has no replacement. |
-| `POST /v1/proxy/models/{key}/delete-weights` | Local listener only; requires `X-Freeside-Action: model-delete-weights`; body `{"confirm":"<key>"}`; deletes weights of a previously removed entry. Refuses active entries, shared upstream IDs and models in use. |
-| `POST /v1/proxy/download/cancel` | Requires header `X-Freeside-Action: cancel` (local listener and allowed WireGuard sources); body `{"model":"…"}` (missing/empty `model` falls back to `defaultModel`): cancels a running check/download until finalization begins and returns `202 Accepted`; partial cache data is kept. |
+| `GET /v1/admin/models` | Authenticated model catalog: active models with stable `key`, `default`, current `availability` and removed-entry tombstones. |
+| `GET /v1/admin/models/{key}` | Authenticated single active catalog entry by stable key. |
+| `POST /v1/admin/models` | Authenticated add; body `{"id":"…","name":"…","aliases":[…],"args":[…],"env":{…},"default":false}`; returns `201 Created` with the generated `key`. |
+| `PATCH /v1/admin/models/{key}` | Authenticated rename/alias update; body `{"name":"…","aliases":[…]}`; the stable `key` does not change. |
+| `PUT /v1/admin/models/{key}/default` | Authenticated set-default operation. |
+| `DELETE /v1/admin/models/{key}` | Authenticated remove from catalog; optional body `{"newDefault":"<key|name>"}`; keeps weights and leaves a tombstone. Refuses while loaded/preparing/busy or when the default model has no replacement. |
+| `DELETE /v1/admin/models/{key}/weights` | Authenticated destructive weight deletion; body `{"confirm":"<key>"}`; only for a removed entry and refuses shared/upstream or active use. |
+| `POST /v1/admin/models/{key}/download` | Authenticated start preparation; `key` may be a stable key, name or alias; returns `202 Accepted`. |
+| `DELETE /v1/admin/models/{key}/download` | Authenticated cancel preparation; returns `202 Accepted`; partial cache data is kept. |
+| `POST /v1/admin/models/{key}/switch` | Authenticated preload/switch; `key` may be a stable key, name or alias. |
 | `GET /v1/responses/{id}` | Resolved/forwarded like a request without `model` (running model or `defaultModel`, started/switched as needed). |
 | `DELETE /v1/responses/{id}` | Resolved/forwarded like a request without `model` (running model or `defaultModel`, started/switched as needed). |
 | `GET /health` | `200` while Freeside is running (`status: "ok"`, includes the Freeside version and `ready`); `503` with `status: "shutting_down"` during shutdown. |
@@ -34,11 +35,37 @@
 | `POST /v1/proxy/ddns/update` | Local listener only; requires header `X-Freeside-Action: ddns-update`; checks the IP and updates DNS when changed (`{"force":true}` sends regardless); returns `409 ddns_disabled` when DDNS is disabled. |
 | `GET /v1/proxy/stats` | Session and overall statistics as JSON (`?range=day\|week\|month\|all`, invalid/missing falls back to `all`). |
 | `GET /v1/proxy/deps` | Runtime dependencies: Splash version/source/support and the local model inventory with sizes. |
-| `GET /v1/proxy/log` | Splash log of the current instance, paginated (`?after=<seq>&limit=<n>`; default limit 5000, max 20000). |
+| `GET /v1/proxy/log` | Splash log of the current instance, paginated (`?after=<seq>&limit=<n>`; `after` is exclusive, default limit 5000, max 20000). Returns `lines`, `nextAfter`, `hasMore`, `instanceId`, `truncated` and `droppedLines`. |
 | `GET /favicon.svg` | Project icon as favicon. |
 | `GET /apple-touch-icon.svg` | Project icon as Apple touch icon. |
 | `GET /app-icon.svg` | Project icon. |
 | All other routes | `404` (OpenAI error format). |
+
+## Management authentication and listeners
+
+Every `/v1/admin/*` route, including reads, requires exactly one
+`Authorization: Bearer <token>` header. Missing, malformed, duplicate or invalid
+credentials return `401 unauthorized`. The token is generated on server startup
+in `management-token` next to `splash.stateFile` with mode `0600`, or supplied
+through `FREESIDE_MANAGEMENT_TOKEN`. It is never written to `config.json`, logs,
+or API responses. The CLI reads it internally; the macOS app uses the local
+state file or a separate Keychain entry for remote profiles.
+
+The API is available on the loopback listener, on allowlisted WireGuard sources,
+and on the optional management-only local-network listener. WireGuard CIDR
+allowlisting is an additional network boundary, not a substitute for the Bearer
+token. The former `/v1/proxy/models…`, `/v1/proxy/download…` and
+`/v1/proxy/switch` routes have been removed and return `404`. The OpenAI-compatible
+`/v1/models` and inference routes are unchanged and do not use the management
+token.
+
+The JSON status response contains `splashLog` metadata only (`instanceId`,
+`model`, `modelId`, `seq`, `total`, `truncated`, `droppedLines`); it never contains log lines or
+`recentOutput`. Fetch log lines exclusively from `GET /v1/proxy/log`, following
+`nextAfter` while `hasMore` is true. When `instanceId` changes, reset the cursor
+and start again with `after=0`; `droppedLines` reports lines no longer retained
+by the server. The HTML status page and the macOS app use this paginated
+endpoint rather than reading log lines from the status response.
 
 On the WireGuard listener, requests from sources outside
 `wireguard.allowedCidrs` are rejected with `403` before routing; routes marked
@@ -60,8 +87,8 @@ while listener changes take effect after a server restart. See
 [configuration.md](configuration.md), [wireguard-server.md](wireguard-server.md)
 and [ddns.md](ddns.md).
 
-The API is deliberately limited to OpenAI routes; Anthropic routes
-(`/v1/messages*`) do not exist. Client request headers are filtered through an
+Next to the management API, the inference API is deliberately limited to
+OpenAI routes; Anthropic routes (`/v1/messages*`) do not exist. Client request headers are filtered through an
 explicit allowlist: only single-valued `Content-Type` and `Content-Encoding`
 are forwarded (duplicates are dropped), while Freeside generates the upstream
 `Host`, the final `Content-Length` and an internal
@@ -74,6 +101,9 @@ key. Client `Authorization`,
 ## HTTPS
 
 HTTPS is not implemented in the current version. The server listens on HTTP
-on loopback and on the WireGuard listener. For public access, terminate TLS
-with a reverse proxy such as Caddy or add native TLS support (for example
-with `rustls`).
+on loopback, on the WireGuard listener and, when explicitly configured, on the
+management-only local-network listener. WireGuard provides encrypted transport
+for tunnel clients. A local-network HTTP listener does **not** provide TLS:
+use a trusted LAN and a Bearer token, or terminate TLS with a reverse proxy such
+as Caddy before exposing it to untrusted networks. For public access, terminate
+TLS with a reverse proxy or add native TLS support (for example with `rustls`).

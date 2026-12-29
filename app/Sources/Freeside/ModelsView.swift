@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Model catalog management for the local server (`models.json`):
 /// add, rename, set default, remove from catalog, and explicitly delete
-/// weights of removed entries. Mutation endpoints are local-listener-only.
+/// weights of removed entries. Mutation endpoints require the management token.
 struct ModelsView: View {
     @EnvironmentObject private var localServer: LocalServerViewModel
 
@@ -303,7 +303,7 @@ struct ModelsView: View {
         if state == "downloading" || state == "checking" {
             Button(role: .destructive) {
                 localServer.clearModelCatalogFeedback()
-                Task { await localServer.cancelModelDownload(name: model.name) }
+                Task { await localServer.cancelModelDownload(key: model.key) }
             } label: {
                 Label("Abbrechen", systemImage: "xmark.circle")
             }
@@ -319,7 +319,7 @@ struct ModelsView: View {
         } else {
             Button {
                 localServer.clearModelCatalogFeedback()
-                Task { await localServer.downloadModel(name: model.name) }
+                Task { await localServer.downloadModel(key: model.key) }
             } label: {
                 Label(
                     state == "failed" ? "Erneut herunterladen" : "Herunterladen",

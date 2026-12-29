@@ -85,14 +85,14 @@ User-visible changes are collected under `## [Unreleased]` in
    ```
 8. Authenticate `gh` (for example with `gh auth refresh -h github.com`) and run
    `./scripts/release.sh` from the tagged `main` commit on an
-   `aarch64-apple-darwin` Mac. It verifies the annotated tag matches
-   `Cargo.toml`, builds the release binary, fetches the pinned Splash payload
-   (`splash-payload.version`, checksum-verified), archives it with
-   `README.md`, `LICENSE`, `CHANGELOG.md`, `config.example.json`,
-   `splash-payload.tar.gz`, and `tools/` (bundled `wg`/`wireguard-go` with
-   their license files and `VERSIONS`), generates `SHA256SUMS` and
-   `RELEASE_NOTES.md`, and creates the GitHub Release automatically.
-9. Verify the release and its checksum file on GitHub.
+   `aarch64-apple-darwin` Mac with Xcode installed. It verifies the annotated
+   tag matches `Cargo.toml`, builds the release binary and `Freeside.app`,
+   creates `Freeside-<version>.pkg` with `make-pkg.sh`, fetches the pinned
+   Splash payload (`splash-payload.version`, checksum-verified), archives the
+   server files, generates `SHA256SUMS` for the archive and package, creates
+   `RELEASE_NOTES.md`, and creates the GitHub Release automatically with the
+   archive, package, and checksum file.
+9. Verify the release, package, and checksum file on GitHub.
 
 Releases are built locally and published automatically with `gh`, not with
 GitHub Actions. `CI` runs formatting, Clippy, and tests on pushes to `main`.

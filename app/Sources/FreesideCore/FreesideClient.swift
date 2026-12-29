@@ -1,7 +1,7 @@
 import Foundation
 
-/// Thin async HTTP client for the freeside server. Read-only endpoints are
-/// plain GETs; control writes set the required `X-Freeside-Action` header.
+/// Thin async HTTP client for the freeside server. The management API uses
+/// `Authorization: Bearer`; other control writes retain their action header.
 /// Host-level WireGuard and DynDNS configuration is changed via the local CLI
 /// instead (`LocalService`).
 public actor FreesideClient {
@@ -68,10 +68,10 @@ public actor FreesideClient {
         )
     }
 
-    // MARK: - Model catalog (local listener for mutations)
+    // MARK: - Model catalog (authenticated management API)
 
     public func modelCatalog(for profile: ServerProfile) async throws -> ModelCatalog {
-        try await request(profile, path: "/v1/proxy/models", type: ModelCatalog.self)
+        try await request(profile, path: "/v1/admin/models", type: ModelCatalog.self)
     }
 
     public func addModel(
@@ -80,10 +80,10 @@ public actor FreesideClient {
         let body = try JSONEncoder().encode(model)
         return try await request(
             profile,
-            path: "/v1/proxy/models",
+            path: "/v1/admin/models",
             method: "POST",
             body: body,
-            headers: ["X-Freeside-Action": "model-add"],
+            headers: [:],
             type: CatalogModel.self
         )
     }
@@ -94,10 +94,10 @@ public actor FreesideClient {
         let encoded = Self.pathComponent(key)
         return try await request(
             profile,
-            path: "/v1/proxy/models/\(encoded)/default",
-            method: "POST",
+            path: "/v1/admin/models/\(encoded)/default",
+            method: "PUT",
             body: nil,
-            headers: ["X-Freeside-Action": "model-default"],
+            headers: [:],
             type: CatalogModel.self
         )
     }
@@ -109,10 +109,10 @@ public actor FreesideClient {
         let body = try JSONEncoder().encode(update)
         return try await request(
             profile,
-            path: "/v1/proxy/models/\(encoded)/rename",
-            method: "POST",
+            path: "/v1/admin/models/\(encoded)",
+            method: "PATCH",
             body: body,
-            headers: ["X-Freeside-Action": "model-rename"],
+            headers: [:],
             type: CatalogModel.self
         )
     }
@@ -124,10 +124,10 @@ public actor FreesideClient {
         let body = try JSONEncoder().encode(ModelRemoveRequest(newDefault: newDefault))
         return try await request(
             profile,
-            path: "/v1/proxy/models/\(encoded)",
+            path: "/v1/admin/models/\(encoded)",
             method: "DELETE",
             body: body,
-            headers: ["X-Freeside-Action": "model-remove"],
+            headers: [:],
             type: CatalogModel.self
         )
     }
@@ -139,10 +139,10 @@ public actor FreesideClient {
         let body = try JSONEncoder().encode(["confirm": key])
         return try await request(
             profile,
-            path: "/v1/proxy/models/\(encoded)/delete-weights",
-            method: "POST",
+            path: "/v1/admin/models/\(encoded)/weights",
+            method: "DELETE",
             body: body,
-            headers: ["X-Freeside-Action": "model-delete-weights"],
+            headers: [:],
             type: ModelWeightsDeletion.self
         )
     }
@@ -150,13 +150,13 @@ public actor FreesideClient {
     public func downloadModel(
         for profile: ServerProfile, model: String
     ) async throws -> ModelDownloadResponse {
-        let body = try JSONEncoder().encode(["model": model])
+        let encoded = Self.pathComponent(model)
         return try await request(
             profile,
-            path: "/v1/proxy/download",
+            path: "/v1/admin/models/\(encoded)/download",
             method: "POST",
-            body: body,
-            headers: ["X-Freeside-Action": "download"],
+            body: nil,
+            headers: [:],
             type: ModelDownloadResponse.self
         )
     }
@@ -164,13 +164,13 @@ public actor FreesideClient {
     public func cancelModelDownload(
         for profile: ServerProfile, model: String
     ) async throws -> ModelDownloadResponse {
-        let body = try JSONEncoder().encode(["model": model])
+        let encoded = Self.pathComponent(model)
         return try await request(
             profile,
-            path: "/v1/proxy/download/cancel",
-            method: "POST",
-            body: body,
-            headers: ["X-Freeside-Action": "cancel"],
+            path: "/v1/admin/models/\(encoded)/download",
+            method: "DELETE",
+            body: nil,
+            headers: [:],
             type: ModelDownloadResponse.self
         )
     }
@@ -312,6 +312,14 @@ public actor FreesideClient {
         }
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
+        }
+        // The management credential is only sent to the management API, never
+        // to health/status or to the upstream Splash inference API.
+        if path.hasPrefix("/v1/admin/"),
+           let token = profile.managementToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !token.isEmpty
+        {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
         let (data, response): (Data, URLResponse)

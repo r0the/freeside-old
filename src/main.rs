@@ -7,6 +7,7 @@ mod http;
 mod instance;
 mod json_stream;
 mod logger;
+mod management;
 mod manager;
 mod runtime;
 mod shutdown;
@@ -421,6 +422,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         .parent()
         .unwrap_or_else(|| Path::new("."));
     let instance_lock = instance::InstanceLock::acquire(state_dir)?;
+    let management_auth = Arc::new(management::ManagementAuth::load_for_config(cfg.as_ref())?);
     let logger = Logger::new(cfg.splash.log_file.clone());
     logger.event(
         "info",
@@ -491,12 +493,30 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         wg_listener = Some(listener);
     }
 
+    // A separate listener is used for explicit local-network access. It is
+    // management-only, so enabling LAN management cannot expose inference or
+    // the other proxy control routes on that address.
+    let mut management_listener = None;
+    if let Some(bind) = cfg.management.bind.as_deref() {
+        let management_addr = format!("{bind}:{}", cfg.management.port);
+        let listener = TcpListener::bind(&management_addr)
+            .await
+            .with_context(|| format!("Could not bind management listener {management_addr}"))?;
+        logger.info(
+            "proxy.listen",
+            &format!("Listening for management API only on {management_addr}"),
+        );
+        management_listener = Some(listener);
+    }
+
     let local_state = Arc::new(http::AppState {
         manager: manager.clone(),
         ddns: ddns.clone(),
         wireguard: wireguard_service.clone(),
+        management_auth: management_auth.clone(),
         require_allowlist: false,
         allow_control: true,
+        management_only: false,
     });
     let local_router = http::build_router(local_state);
     let wg_router = if wg_listener.is_some() {
@@ -504,10 +524,26 @@ async fn serve(config_path: PathBuf) -> Result<()> {
             manager: manager.clone(),
             ddns: ddns.clone(),
             wireguard: wireguard_service.clone(),
+            management_auth: management_auth.clone(),
             require_allowlist: true,
             allow_control: true,
+            management_only: false,
         });
         Some(http::build_router(wg_state))
+    } else {
+        None
+    };
+    let management_router = if management_listener.is_some() {
+        let management_state = Arc::new(http::AppState {
+            manager: manager.clone(),
+            ddns: ddns.clone(),
+            wireguard: wireguard_service.clone(),
+            management_auth: management_auth.clone(),
+            require_allowlist: false,
+            allow_control: true,
+            management_only: true,
+        });
+        Some(http::build_router(management_state))
     } else {
         None
     };
@@ -515,6 +551,13 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     let (tx, rx) = watch::channel(false);
     let local_task = tokio::spawn(serve_listener(local_listener, local_router, rx.clone()));
     let wg_task = match (wg_listener, wg_router) {
+        (Some(listener), Some(router)) => {
+            let rx2 = rx.clone();
+            Some(tokio::spawn(serve_listener(listener, router, rx2)))
+        }
+        _ => None,
+    };
+    let management_task = match (management_listener, management_router) {
         (Some(listener), Some(router)) => {
             let rx2 = rx.clone();
             Some(tokio::spawn(serve_listener(listener, router, rx2)))
@@ -539,13 +582,18 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     let grace = Duration::from_millis(cfg.shutdown.grace_ms);
     let local_abort = local_task.abort_handle();
     let wg_abort = wg_task.as_ref().map(|task| task.abort_handle());
+    let management_abort = management_task.as_ref().map(|task| task.abort_handle());
     let mut join_fut = Box::pin(async move {
         let local_result = local_task.await;
         let wg_result = match wg_task {
             Some(task) => Some(task.await),
             None => None,
         };
-        (local_result, wg_result)
+        let management_result = match management_task {
+            Some(task) => Some(task.await),
+            None => None,
+        };
+        (local_result, wg_result, management_result)
     });
 
     let mut listener_timeout = false;
@@ -566,6 +614,9 @@ async fn serve(config_path: PathBuf) -> Result<()> {
                 Err(_) => {
                     local_abort.abort();
                     if let Some(abort) = wg_abort {
+                        abort.abort();
+                    }
+                    if let Some(abort) = management_abort {
                         abort.abort();
                     }
                     listener_timeout = true;
@@ -599,9 +650,10 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         );
     }
 
-    if let Some((local_result, wg_result)) = joined {
+    if let Some((local_result, wg_result, management_result)) = joined {
         let local = local_result.context("Lokaler Listener-Task fehlgeschlagen")?;
         let _ = wg_result;
+        let _ = management_result;
         local?;
     }
     if cleanup_timed_out {
@@ -895,8 +947,9 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
                     .create_peer(&name, note.as_deref(), psk_override)
                     .await
                     .map_err(peer_err)?;
-                let _ = service.sync_helper().await;
+                let sync_result = service.sync_helper().await;
                 let _ = notify_running_server(&cfg);
+                sync_result.map_err(|err| anyhow::anyhow!(err))?;
                 eprintln!(
                     "Peer '{}' created ({}). Save this configuration now; the private key is shown once:",
                     enrollment.peer.name,
@@ -907,8 +960,9 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
             }
             WireguardPeerCommand::Rotate { name } => {
                 let enrollment = service.rotate_peer(&name).await.map_err(peer_err)?;
-                let _ = service.sync_helper().await;
+                let sync_result = service.sync_helper().await;
                 let _ = notify_running_server(&cfg);
+                sync_result.map_err(|err| anyhow::anyhow!(err))?;
                 eprintln!(
                     "Peer '{}' rotated ({}). Import the new configuration; the old one is no longer valid:",
                     enrollment.peer.name,
@@ -919,8 +973,9 @@ async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Re
             }
             WireguardPeerCommand::Remove { name } => {
                 service.remove_peer(&name).await.map_err(peer_err)?;
-                let _ = service.sync_helper().await;
+                let sync_result = service.sync_helper().await;
                 let _ = notify_running_server(&cfg);
+                sync_result.map_err(|err| anyhow::anyhow!(err))?;
                 println!("Peer '{name}' removed.");
                 Ok(())
             }
@@ -1072,7 +1127,7 @@ async fn running_server_port(cfg: &Config) -> Option<u16> {
         .build()
         .ok()?;
     let res = client
-        .get(format!("http://127.0.0.1:{port}/v1/proxy/models"))
+        .get(format!("http://127.0.0.1:{port}/health"))
         .send()
         .await
         .ok()?;
@@ -1080,16 +1135,17 @@ async fn running_server_port(cfg: &Config) -> Option<u16> {
 }
 
 async fn server_model_request(
+    cfg: &Config,
     port: u16,
     method: reqwest::Method,
     path: &str,
-    action: &str,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value> {
+    let auth = management::ManagementAuth::load_for_config(cfg)?;
     let client = reqwest::Client::new();
     let mut req = client
         .request(method, format!("http://127.0.0.1:{port}{path}"))
-        .header("X-Freeside-Action", action);
+        .bearer_auth(auth.token());
     if let Some(body) = body {
         req = req.json(&body);
     }
@@ -1160,14 +1216,9 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
             if let Ok(cfg) = &cfg
                 && let Some(port) = running_server_port(cfg).await
             {
-                let catalog = server_model_request(
-                    port,
-                    reqwest::Method::GET,
-                    "/v1/proxy/models",
-                    "model-list",
-                    None,
-                )
-                .await?;
+                let catalog =
+                    server_model_request(cfg, port, reqwest::Method::GET, "/v1/admin/models", None)
+                        .await?;
                 print_model_catalog(&catalog);
                 return Ok(());
             }
@@ -1231,10 +1282,10 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
                     body.as_object_mut().unwrap().remove("name");
                 }
                 let model = server_model_request(
+                    &cfg,
                     port,
                     reqwest::Method::POST,
-                    "/v1/proxy/models",
-                    "model-add",
+                    "/v1/admin/models",
                     Some(body),
                 )
                 .await?;
@@ -1282,10 +1333,10 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
                     body["aliases"] = json!(alias_list);
                 }
                 let updated = server_model_request(
+                    &cfg,
                     port,
-                    reqwest::Method::POST,
-                    &format!("/v1/proxy/models/{key}/rename"),
-                    "model-rename",
+                    reqwest::Method::PATCH,
+                    &format!("/v1/admin/models/{key}"),
                     Some(body),
                 )
                 .await?;
@@ -1308,10 +1359,10 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
             let key = cfg.require_model(slot).key.clone();
             if let Some(port) = running_server_port(&cfg).await {
                 let updated = server_model_request(
+                    &cfg,
                     port,
-                    reqwest::Method::POST,
-                    &format!("/v1/proxy/models/{key}/default"),
-                    "model-default",
+                    reqwest::Method::PUT,
+                    &format!("/v1/admin/models/{key}/default"),
                     None,
                 )
                 .await?;
@@ -1343,10 +1394,10 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
                 let body =
                     new_default_slot.map(|s| json!({"newDefault": cfg.require_model(s).key}));
                 let removed = server_model_request(
+                    &cfg,
                     port,
                     reqwest::Method::DELETE,
-                    &format!("/v1/proxy/models/{key}"),
-                    "model-remove",
+                    &format!("/v1/admin/models/{key}"),
                     body,
                 )
                 .await?;
@@ -1388,10 +1439,10 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
             }
             if let Some(port) = running_server_port(&cfg).await {
                 let result = server_model_request(
+                    &cfg,
                     port,
-                    reqwest::Method::POST,
-                    &format!("/v1/proxy/models/{key}/delete-weights"),
-                    "model-delete-weights",
+                    reqwest::Method::DELETE,
+                    &format!("/v1/admin/models/{key}/weights"),
                     Some(json!({"confirm": key})),
                 )
                 .await?;

@@ -75,6 +75,16 @@ private func validProfileJSON() -> String {
     #expect(throws: Error.self) {
         _ = try TunnelProfile.decode(fromJSON: "not json")
     }
+    for unsafeRoute in ["0.0.0.0/0", "10.77.0.0/8", "127.0.0.0/8"] {
+        #expect(throws: Error.self) {
+            _ = try TunnelProfile.decode(
+                fromJSON: validProfileJSON().replacingOccurrences(
+                    of: "10.77.0.0/24",
+                    with: unsafeRoute
+                )
+            )
+        }
+    }
 }
 
 @Test func profileStoreRoundTripsWireguardMetadataAndLegacyProfiles() throws {
@@ -137,6 +147,15 @@ private final class MemorySecretStore: SecretStore, @unchecked Sendable {
     let id = UUID()
     try store.save(profile, for: id)
     #expect(try store.load(for: id) == profile)
+    try store.delete(for: id)
+    #expect(try store.load(for: id) == nil)
+}
+
+@Test func managementTokenStoreRoundTripsAndDeletes() throws {
+    let store = ManagementTokenStore(store: MemorySecretStore())
+    let id = UUID()
+    try store.save("  secret-token\n", for: id)
+    #expect(try store.load(for: id) == "secret-token")
     try store.delete(for: id)
     #expect(try store.load(for: id) == nil)
 }

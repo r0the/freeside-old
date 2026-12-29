@@ -16,25 +16,54 @@ public struct ServerProfile: Codable, Identifiable, Hashable, Sendable {
     /// Present when this remote profile uses a WireGuard client tunnel. The
     /// actual profile (including keys) lives in the Keychain under `id`.
     public var wireguard: WireguardProfileInfo?
+    /// In-memory only. It is never written to profiles.json; remote tokens are
+    /// stored separately in the Keychain and local tokens come from the
+    /// server's private state file.
+    public var managementToken: String?
 
     public init(
         id: UUID = UUID(),
         name: String,
         baseURL: String,
         kind: ProfileKind,
-        wireguard: WireguardProfileInfo? = nil
+        wireguard: WireguardProfileInfo? = nil,
+        managementToken: String? = nil
     ) {
         self.id = id
         self.name = name
         self.baseURL = baseURL
         self.kind = kind
         self.wireguard = wireguard
+        self.managementToken = managementToken
     }
 
     public var usesWireguard: Bool { wireguard != nil }
 
     public static var localDefault: ServerProfile {
         ServerProfile(name: "Lokal", baseURL: "http://127.0.0.1:8000", kind: .local)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, baseURL, kind, wireguard
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        baseURL = try c.decode(String.self, forKey: .baseURL)
+        kind = try c.decode(ProfileKind.self, forKey: .kind)
+        wireguard = try c.decodeIfPresent(WireguardProfileInfo.self, forKey: .wireguard)
+        managementToken = nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(baseURL, forKey: .baseURL)
+        try c.encode(kind, forKey: .kind)
+        try c.encodeIfPresent(wireguard, forKey: .wireguard)
     }
 
     /// The base URL without trailing slashes, or `nil` when it is not a
@@ -233,7 +262,7 @@ public struct ServerStatus: Decodable, Sendable {
     public var upstream: JSONValue?
     public var memory: MemoryInfo?
     public var stats: StatsInfo?
-    public var splashLog: SplashLogPage?
+    public var splashLog: SplashLogStatus?
     public var ddns: DdnsStatus?
     public var dependencies: DependencyStatus?
 
@@ -248,7 +277,7 @@ public struct ServerStatus: Decodable, Sendable {
         upstream = try? c.decodeIfPresent(JSONValue.self, forKey: .upstream)
         memory = try? c.decodeIfPresent(MemoryInfo.self, forKey: .memory)
         stats = try? c.decodeIfPresent(StatsInfo.self, forKey: .stats)
-        splashLog = try? c.decodeIfPresent(SplashLogPage.self, forKey: .splashLog)
+        splashLog = try? c.decodeIfPresent(SplashLogStatus.self, forKey: .splashLog)
         ddns = try? c.decodeIfPresent(DdnsStatus.self, forKey: .ddns)
         dependencies = try? c.decodeIfPresent(DependencyStatus.self, forKey: .dependencies)
     }

@@ -52,8 +52,8 @@ import Testing
         "overall": {"range": "all", "totals": {"requests": 20}},
         "modelStarts": []
       },
-      "splashLog": {"instanceId": 1, "seq": 2, "nextAfter": 2, "hasMore": false,
-                     "lines": [{"seq": 1, "line": "one"}, {"seq": 2, "line": "two"}]}
+      "splashLog": {"instanceId": 1, "seq": 2, "total": 2,
+                     "truncated": false, "droppedLines": 0}
     }
     """.data(using: .utf8)!
     let status = try JSONDecoder().decode(ServerStatus.self, from: json)
@@ -81,8 +81,10 @@ import Testing
     #expect(status.memory?.samples.count == 1)
     #expect(status.memory?.latest?.memoryPressure == "normal")
     #expect(status.stats?.overall?.totals?.requests == 20)
-    #expect(status.splashLog?.lines.map(\.line) == ["one", "two"])
-    #expect(status.splashLog?.nextAfter == 2)
+    #expect(status.splashLog?.instanceId == 1)
+    #expect(status.splashLog?.seq == 2)
+    #expect(status.splashLog?.total == 2)
+    #expect(status.splashLog?.droppedLines == 0)
 }
 
 @Test func decodesSplashLogPage() throws {

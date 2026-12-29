@@ -6,6 +6,7 @@
 //! route, and exposes a narrow authenticated local socket. It never runs a
 //! shell and never accepts arbitrary command paths.
 
+use crate::config::Cidr4;
 use crate::wireguard_admin::{WgDump, parse_dump};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -13,20 +14,29 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const HELPER_LABEL: &str = "dev.freeside.wireguard-helper";
 pub const HELPER_SOCKET: &str = "/var/run/freeside-wireguard.sock";
+/// Client-side socket override, primarily for isolated tests and helper instances.
+/// The production default remains `HELPER_SOCKET`.
+pub const HELPER_SOCKET_ENV: &str = "FREESIDE_WIREGUARD_HELPER_SOCKET";
 pub const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/dev.freeside.wireguard-helper";
 pub const ROOT_TOOLS_DIR: &str = "/Library/PrivilegedHelperTools/freeside-tools";
 const PLIST_PATH: &str = "/Library/LaunchDaemons/dev.freeside.wireguard-helper.plist";
 const WIREGUARD_RUN_DIR: &str = "/var/run/wireguard";
 const DESIRED_STATE_PATH: &str = "/Library/Application Support/Freeside/wireguard-helper.json";
+
+fn sanitized_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    command
+}
 
 fn is_executable(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
@@ -85,8 +95,15 @@ fn helper_health_at(
     }
 }
 
+fn socket_path_from_override(override_path: Option<std::ffi::OsString>) -> PathBuf {
+    override_path
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(HELPER_SOCKET))
+}
+
 fn socket_path() -> PathBuf {
-    PathBuf::from(HELPER_SOCKET)
+    socket_path_from_override(std::env::var_os(HELPER_SOCKET_ENV))
 }
 
 fn send_command(command: Value) -> Result<Value> {
@@ -187,12 +204,97 @@ pub fn client_status(id: &str) -> Result<Value> {
     send_command(json!({"command": "client-status", "id": id}))
 }
 
+/// Privileged installation uses root ownership as its trust anchor. This
+/// keeps the currently unsigned app distribution usable from /Applications,
+/// while refusing user-owned development, download and home-directory paths.
+fn ensure_trusted_path(path: &Path, executable: bool) -> Result<PathBuf> {
+    let original = fs::symlink_metadata(path)
+        .with_context(|| format!("could not inspect privileged source {}", path.display()))?;
+    if original.file_type().is_symlink() {
+        bail!(
+            "privileged source must not be a symlink: {}",
+            path.display()
+        );
+    }
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("could not resolve privileged source {}", path.display()))?;
+    let metadata = fs::symlink_metadata(&canonical)?;
+    if executable {
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            bail!(
+                "privileged source is not an executable file: {}",
+                canonical.display()
+            );
+        }
+    } else if !metadata.is_dir() {
+        bail!(
+            "privileged source is not a directory: {}",
+            canonical.display()
+        );
+    }
+    if metadata.uid() != 0 {
+        bail!(
+            "privileged source is not root-owned: {}",
+            canonical.display()
+        );
+    }
+    if metadata.permissions().mode() & 0o022 != 0 {
+        bail!(
+            "privileged source is group/other writable: {}",
+            canonical.display()
+        );
+    }
+    let mut ancestor = canonical.parent();
+    while let Some(directory) = ancestor {
+        let metadata = fs::symlink_metadata(directory)?;
+        if metadata.uid() != 0 || metadata.permissions().mode() & 0o022 != 0 {
+            bail!(
+                "privileged source has an unsafe parent directory: {}",
+                directory.display()
+            );
+        }
+        ancestor = directory.parent();
+    }
+    Ok(canonical)
+}
+
+fn ensure_trusted_file(path: &Path) -> Result<PathBuf> {
+    ensure_trusted_path(path, true)
+}
+
+fn ensure_trusted_dir(path: &Path) -> Result<PathBuf> {
+    ensure_trusted_path(path, false)
+}
+
+fn trusted_installer_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("determine own binary path")?;
+    ensure_trusted_file(&exe)
+}
+
+fn trusted_tools_dir(exe: &Path) -> Result<PathBuf> {
+    let exe = ensure_trusted_file(exe)?;
+    let directory = exe.parent().context("executable has no parent directory")?;
+    let mut candidates = vec![directory.join("tools")];
+    if let Some(parent) = directory.parent() {
+        candidates.push(parent.join("Resources").join("tools"));
+    }
+    candidates.push(PathBuf::from(
+        "/Applications/Freeside.app/Contents/Resources/tools",
+    ));
+    for candidate in candidates {
+        if candidate.is_dir() {
+            return ensure_trusted_dir(&candidate);
+        }
+    }
+    bail!("no trusted bundled WireGuard tools directory found")
+}
+
 fn osascript_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn elevate(args: &[String]) -> Result<()> {
-    let exe = std::env::current_exe().context("determine own binary path")?;
+    let exe = trusted_installer_exe()?;
     let mut command = osascript_quote(&exe.to_string_lossy());
     for arg in args {
         command.push(' ');
@@ -280,15 +382,11 @@ pub fn install_helper(client_uid: Option<u32>, elevated: bool) -> Result<()> {
         ];
         return elevate(&args);
     }
-    let tools_src = crate::wireguard_admin::bundled_tools_dir()
-        .context("bundled WireGuard tools not found next to freeside")?;
+    let exe = trusted_installer_exe()?;
+    let tools_src = trusted_tools_dir(&exe)?;
     for tool in ["wireguard-go", "wg"] {
-        let path = tools_src.join(tool);
-        if !path.is_file() {
-            bail!("bundled tool missing: {}", path.display());
-        }
+        ensure_trusted_file(&tools_src.join(tool))?;
     }
-    let exe = std::env::current_exe().context("determine own binary path")?;
     // Wait for launchd to finish unloading the old job before replacing the
     // binary and bootstrapping the new one; bootstrapping too early returns
     // EIO (5: Input/output error) on macOS.
@@ -297,6 +395,8 @@ pub fn install_helper(client_uid: Option<u32>, elevated: bool) -> Result<()> {
     // replacing the helper; the restarted Freeside server applies it again.
     let _ = Command::new("/usr/bin/pkill")
         .args([
+            "-u",
+            "root",
             "-f",
             "^/Library/PrivilegedHelperTools/freeside-tools/wireguard-go ",
         ])
@@ -386,6 +486,8 @@ pub fn uninstall_helper(elevated: bool) -> Result<()> {
     bootout_helper_and_wait();
     let _ = Command::new("/usr/bin/pkill")
         .args([
+            "-u",
+            "root",
             "-f",
             "^/Library/PrivilegedHelperTools/freeside-tools/wireguard-go ",
         ])
@@ -407,6 +509,25 @@ fn xml_escape(input: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn monitor_helper(state: Arc<Mutex<HelperState>>) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        std::thread::sleep(backoff);
+        let result = {
+            let mut guard = state.lock().unwrap();
+            guard.restart_dead_active()
+        };
+        match result {
+            Ok(true) => backoff = Duration::from_secs(1),
+            Ok(false) => backoff = Duration::from_secs(2),
+            Err(err) => {
+                eprintln!("wireguard.helper_restart_failed: {err:#}");
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
 pub fn run_helper(socket: PathBuf, allowed_uid: u32, tools_dir: PathBuf) -> Result<()> {
     let _ = fs::create_dir_all(WIREGUARD_RUN_DIR);
     let _ = fs::remove_file(&socket);
@@ -415,6 +536,8 @@ pub fn run_helper(socket: PathBuf, allowed_uid: u32, tools_dir: PathBuf) -> Resu
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o666))?;
     let state = Arc::new(Mutex::new(HelperState::new(tools_dir)));
     restore_desired_state(&state);
+    let monitor_state = state.clone();
+    std::thread::spawn(move || monitor_helper(monitor_state));
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(stream) => stream,
@@ -510,27 +633,38 @@ impl ClientTunnelRequest {
         if self.allowed_ips.is_empty() {
             bail!("allowedIps must not be empty");
         }
-        for cidr in &self.allowed_ips {
-            crate::config::Cidr4::parse(cidr)?;
+        if self.allowed_ips.len() > 16 {
+            bail!("allowedIps contains too many routes");
         }
+        self.routes()?;
         Ok(())
     }
 
     fn routes(&self) -> Result<Vec<String>> {
-        self.allowed_ips
-            .iter()
-            .map(|cidr| {
-                let parsed = crate::config::Cidr4::parse(cidr)?;
-                Ok(format!(
-                    "{}/{}",
-                    Ipv4Addr::from(parsed.network),
-                    parsed.prefix
-                ))
-            })
-            .collect()
+        let peer_ip = parse_client_address(&self.address)?;
+        let mut routes: Vec<crate::config::Cidr4> = Vec::new();
+        for cidr in &self.allowed_ips {
+            let route = crate::config::Cidr4::parse(cidr)?;
+            validate_route_for_add(&route)?;
+            if routes
+                .iter()
+                .any(|existing| cidr_overlaps(existing, &route))
+            {
+                bail!("allowedIps contains duplicate or overlapping routes");
+            }
+            routes.push(route);
+        }
+        if !routes.iter().any(|route| cidr_contains_ip(route, peer_ip)) {
+            bail!("client address must be inside at least one allowedIps route");
+        }
+        Ok(routes
+            .into_iter()
+            .map(|route| format!("{}/{}", Ipv4Addr::from(route.network), route.prefix))
+            .collect())
     }
 
-    fn render_config(&self) -> String {
+    fn render_config(&self) -> Result<String> {
+        let allowed_ips = self.routes()?;
         let mut out = String::new();
         out.push_str("[Interface]\n");
         out.push_str(&format!("PrivateKey = {}\n", self.private_key));
@@ -540,9 +674,9 @@ impl ClientTunnelRequest {
             out.push_str(&format!("PresharedKey = {psk}\n"));
         }
         out.push_str(&format!("Endpoint = {}\n", self.endpoint));
-        out.push_str(&format!("AllowedIPs = {}\n", self.allowed_ips.join(", ")));
+        out.push_str(&format!("AllowedIPs = {}\n", allowed_ips.join(", ")));
         out.push_str(&format!("PersistentKeepalive = {}\n", self.keepalive));
-        out
+        Ok(out)
     }
 }
 
@@ -579,9 +713,133 @@ fn parse_client_address(address: &str) -> Result<Ipv4Addr> {
     Ok(ip)
 }
 
+enum RouteLookup {
+    Missing,
+    Owner(String),
+    Unknown,
+}
+
+fn parse_route_interface(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("interface:")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn lookup_route(route: &str) -> Result<RouteLookup> {
+    let output = sanitized_command(Path::new("/sbin/route"))
+        .args(["-n", "get", route])
+        .output()
+        .context("could not look up route owner")?;
+    if !output.status.success() {
+        let diagnostic = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if diagnostic.contains("not in table")
+            || diagnostic.contains("no such")
+            || diagnostic.contains("not found")
+            || diagnostic.contains("unknown")
+        {
+            return Ok(RouteLookup::Missing);
+        }
+        return Ok(RouteLookup::Unknown);
+    }
+    Ok(
+        parse_route_interface(&String::from_utf8_lossy(&output.stdout))
+            .map(RouteLookup::Owner)
+            .unwrap_or(RouteLookup::Unknown),
+    )
+}
+
+fn is_utun_interface(name: &str) -> bool {
+    name.strip_prefix("utun")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_uapi_socket(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_socket())
+        .unwrap_or(false)
+}
+
+fn interface_exists(name: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    unsafe { libc::if_nametoindex(name.as_ptr()) != 0 }
+}
+
+fn cidr_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+fn cidr_contains_ip(route: &Cidr4, ip: Ipv4Addr) -> bool {
+    (u32::from(ip) & cidr_mask(route.prefix)) == route.network
+}
+
+fn cidr_overlaps(left: &Cidr4, right: &Cidr4) -> bool {
+    let prefix = left.prefix.min(right.prefix);
+    let mask = cidr_mask(prefix);
+    (left.network & mask) == (right.network & mask)
+}
+
+/// Client routes must be small, explicitly tunnel-like networks. In
+/// particular, never turn an imported profile into a default route or a route
+/// for loopback, link-local, multicast or other special address ranges. /16
+/// and longer keep customary tunnel subnets such as /22 and /24 working while
+/// rejecting broad routes. Operator-owned server routes retain their existing
+/// /1-/30 configuration policy; their cleanup is still ownership-checked.
+fn validate_route_for_add(route: &Cidr4) -> Result<()> {
+    if route.prefix < 16 {
+        bail!("route prefix must be between /16 and /32");
+    }
+    let special_networks = [
+        Cidr4 {
+            network: u32::from(Ipv4Addr::new(0, 0, 0, 0)),
+            prefix: 8,
+        },
+        Cidr4 {
+            network: u32::from(Ipv4Addr::new(127, 0, 0, 0)),
+            prefix: 8,
+        },
+        Cidr4 {
+            network: u32::from(Ipv4Addr::new(169, 254, 0, 0)),
+            prefix: 16,
+        },
+        Cidr4 {
+            network: u32::from(Ipv4Addr::new(224, 0, 0, 0)),
+            prefix: 4,
+        },
+        Cidr4 {
+            network: u32::from(Ipv4Addr::new(240, 0, 0, 0)),
+            prefix: 4,
+        },
+        Cidr4 {
+            network: u32::from(Ipv4Addr::new(255, 255, 255, 255)),
+            prefix: 32,
+        },
+    ];
+    if special_networks
+        .iter()
+        .any(|special| cidr_overlaps(route, special))
+    {
+        bail!("route uses a special or non-routable address range");
+    }
+    Ok(())
+}
+
 struct HelperState {
     tools_dir: PathBuf,
     active: Option<ActiveTunnel>,
+    /// Desired configuration is retained even when setup failed before an
+    /// ActiveTunnel could be installed. The supervisor can then retry it.
+    desired_spec: Option<ApplySpec>,
+    /// Explicit stops suppress automatic restart.
+    auto_restart: bool,
 }
 
 struct ActiveTunnel {
@@ -590,10 +848,17 @@ struct ActiveTunnel {
     interface: String,
     address: String,
     mtu: Option<u16>,
+    /// Desired routes, used to decide whether an apply can reuse the tunnel.
     routes: Vec<String>,
+    /// Only routes whose `route add` completed successfully. Cleanup must
+    /// never iterate over this desired list.
+    added_routes: Vec<String>,
+    /// Last complete apply, retained for supervised restarts.
+    spec: ApplySpec,
     child: Child,
 }
 
+#[derive(Clone)]
 struct ApplySpec {
     mode: TunnelMode,
     client_id: Option<String>,
@@ -603,24 +868,202 @@ struct ApplySpec {
     config: String,
 }
 
+impl ApplySpec {
+    fn server(address: String, config: String) -> Result<Self> {
+        Ok(Self {
+            mode: TunnelMode::Server,
+            client_id: None,
+            routes: vec![route_network(&address)?],
+            address,
+            mtu: None,
+            config,
+        })
+    }
+
+    fn client(request: &ClientTunnelRequest) -> Result<Self> {
+        Ok(Self {
+            mode: TunnelMode::Client,
+            client_id: Some(request.id.clone()),
+            address: request.address.clone(),
+            mtu: Some(request.mtu),
+            routes: request.routes()?,
+            config: request.render_config()?,
+        })
+    }
+}
+
+impl ActiveTunnel {
+    fn needs_restart(&mut self) -> Result<bool> {
+        if self
+            .child
+            .try_wait()
+            .context("could not inspect wireguard-go process")?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        if self.interface.is_empty()
+            || !is_utun_interface(&self.interface)
+            || !interface_exists(&self.interface)
+        {
+            return Ok(true);
+        }
+        let socket = Path::new(WIREGUARD_RUN_DIR).join(format!("{}.sock", self.interface));
+        Ok(!is_uapi_socket(&socket))
+    }
+
+    fn terminate_child(&mut self) -> Result<()> {
+        if self
+            .child
+            .try_wait()
+            .context("could not inspect wireguard-go process")?
+            .is_some()
+        {
+            return Ok(());
+        }
+        if let Err(err) = self.child.kill() {
+            // The process may have exited between try_wait and kill.
+            if self
+                .child
+                .try_wait()
+                .context("could not inspect wireguard-go process")?
+                .is_some()
+            {
+                return Ok(());
+            }
+            return Err(anyhow!(err)).context("could not kill wireguard-go");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if self
+                .child
+                .try_wait()
+                .context("could not inspect wireguard-go process")?
+                .is_some()
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("wireguard-go did not exit after kill");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn delete_added_routes(&mut self) -> Result<()> {
+        let mut remaining = Vec::new();
+        let mut errors = Vec::new();
+        for route in self.added_routes.drain(..) {
+            match lookup_route(&route) {
+                Ok(RouteLookup::Missing) => continue,
+                Ok(RouteLookup::Owner(owner)) if owner != self.interface => {
+                    // The route is no longer owned by this tunnel. Never delete
+                    // a route belonging to another interface.
+                    eprintln!("wireguard.route_cleanup_skipped_foreign_route: {route} ({owner})");
+                    continue;
+                }
+                Ok(RouteLookup::Owner(_)) => {}
+                Ok(RouteLookup::Unknown) => {
+                    remaining.push(route.clone());
+                    errors.push(format!("route {route} owner could not be verified"));
+                    continue;
+                }
+                Err(err) => {
+                    remaining.push(route.clone());
+                    errors.push(format!("route {route} lookup failed: {err}"));
+                    continue;
+                }
+            }
+            match sanitized_command(Path::new("/sbin/route"))
+                .args(["delete", "-inet", &route, "-interface", &self.interface])
+                .output()
+            {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    remaining.push(route.clone());
+                    errors.push(format!(
+                        "route {route} could not be deleted: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+                Err(err) => {
+                    remaining.push(route.clone());
+                    errors.push(format!("route {route} cleanup failed: {err}"));
+                }
+            }
+        }
+        self.added_routes = remaining;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(errors.join("; ")))
+        }
+    }
+
+    fn remove_stale_interface_socket(&self) -> Result<()> {
+        if self.interface.is_empty()
+            || !is_utun_interface(&self.interface)
+            || interface_exists(&self.interface)
+        {
+            return Ok(());
+        }
+        let socket = Path::new(WIREGUARD_RUN_DIR).join(format!("{}.sock", self.interface));
+        match fs::remove_file(socket) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).context("could not remove stale WireGuard UAPI socket"),
+        }
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        self.terminate_child()?;
+        self.delete_added_routes()?;
+        self.remove_stale_interface_socket()
+    }
+}
+
 impl HelperState {
     fn new(tools_dir: PathBuf) -> Self {
         Self {
             tools_dir,
             active: None,
+            desired_spec: None,
+            auto_restart: false,
         }
     }
 
-    fn stop_active(&mut self) {
-        if let Some(mut active) = self.active.take() {
-            let _ = active.child.kill();
-            let _ = active.child.wait();
-            for route in &active.routes {
-                let _ = Command::new("/sbin/route")
-                    .args(["delete", "-inet", route, "-interface", &active.interface])
-                    .output();
-            }
+    fn stop_active(&mut self) -> Result<()> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(());
+        };
+        active.cleanup()?;
+        self.active.take();
+        Ok(())
+    }
+
+    /// Restarts when the child exited or its interface/UAPI socket disappeared.
+    /// The complete last apply is retained so interface, routes and WireGuard
+    /// config are rebuilt together instead of leaving a socket without a live
+    /// tunnel.
+    fn restart_dead_active(&mut self) -> Result<bool> {
+        if !self.auto_restart {
+            return Ok(false);
         }
+        let Some(spec) = self.desired_spec.clone() else {
+            return Ok(false);
+        };
+        let needs_restart = match self.active.as_mut() {
+            Some(active) => active.needs_restart()?,
+            None => true,
+        };
+        if !needs_restart {
+            return Ok(false);
+        }
+        if self.active.is_some() {
+            self.stop_active()?;
+        }
+        self.apply_spec(spec)?;
+        Ok(true)
     }
 }
 
@@ -632,6 +1075,17 @@ enum DesiredState {
         config: String,
     },
     Client(ClientTunnelRequest),
+}
+
+impl DesiredState {
+    fn spec(&self) -> Result<ApplySpec> {
+        match self {
+            DesiredState::Server {
+                address, config, ..
+            } => ApplySpec::server(address.clone(), config.clone()),
+            DesiredState::Client(request) => ApplySpec::client(request),
+        }
+    }
 }
 
 fn persist_desired_state(desired: &DesiredState) -> Result<()> {
@@ -700,27 +1154,37 @@ fn restore_desired_state(state: &Arc<Mutex<HelperState>>) {
         return;
     };
     let mut guard = state.lock().unwrap();
-    match desired {
-        DesiredState::Server {
-            interface,
-            address,
-            listen_port,
-            config,
-        } => {
-            let _ = guard.apply_server(interface, address, listen_port, config);
+    guard.desired_spec = None;
+    guard.auto_restart = false;
+    let spec = match desired.spec() {
+        Ok(spec) => spec,
+        Err(err) => {
+            eprintln!("wireguard.helper_restore_failed: {err:#}");
+            return;
         }
-        DesiredState::Client(request) => {
-            let _ = guard.apply_client(&request);
-        }
+    };
+    guard.desired_spec = Some(spec.clone());
+    guard.auto_restart = true;
+    if let Err(err) = guard.apply_spec(spec) {
+        eprintln!("wireguard.helper_restore_failed: {err:#}");
     }
 }
 
-fn clear_desired_matching(matches: impl Fn(&DesiredState) -> bool) {
+fn remove_desired_state() -> Result<()> {
+    match fs::remove_file(DESIRED_STATE_PATH) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).context("could not remove WireGuard desired state"),
+    }
+}
+
+fn clear_desired_matching(matches: impl Fn(&DesiredState) -> bool) -> Result<()> {
     if let Some(desired) = read_desired_state()
         && matches(&desired)
     {
-        let _ = fs::remove_file(DESIRED_STATE_PATH);
+        remove_desired_state()?;
     }
+    Ok(())
 }
 
 fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Value> {
@@ -733,10 +1197,14 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
             let requested_mode = value.get("mode").and_then(Value::as_str);
             let requested_id = value.get("id").and_then(Value::as_str);
             let mut guard = state.lock().unwrap();
+            // A failed stop must not be undone by the process supervisor.
+            guard.desired_spec = None;
+            guard.auto_restart = false;
             match requested_mode {
                 None => {
-                    guard.stop_active();
-                    let _ = fs::remove_file(DESIRED_STATE_PATH);
+                    let clear_result = remove_desired_state();
+                    let stop_result = guard.stop_active();
+                    clear_result.and(stop_result)?;
                     Ok(json!({"ok": true, "running": false}))
                 }
                 Some("server") => {
@@ -745,14 +1213,15 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
                         .as_ref()
                         .map(|active| active.mode == TunnelMode::Server)
                         .unwrap_or(false);
-                    if was_server {
-                        guard.stop_active();
-                    }
-                    if guard.active.is_none() {
-                        clear_desired_matching(|desired| {
-                            matches!(desired, DesiredState::Server { .. })
-                        });
-                    }
+                    let clear_result = clear_desired_matching(|desired| {
+                        matches!(desired, DesiredState::Server { .. })
+                    });
+                    let stop_result = if was_server {
+                        guard.stop_active()
+                    } else {
+                        Ok(())
+                    };
+                    clear_result.and(stop_result)?;
                     Ok(json!({"ok": true, "stopped": was_server}))
                 }
                 Some("client") => {
@@ -765,17 +1234,18 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
                                     .is_none_or(|id| active.client_id.as_deref() == Some(id))
                         })
                         .unwrap_or(false);
-                    if was_match {
-                        guard.stop_active();
-                    }
-                    if guard.active.is_none() {
-                        clear_desired_matching(|desired| match desired {
-                            DesiredState::Client(request) => {
-                                requested_id.is_none_or(|id| request.id == id)
-                            }
-                            _ => false,
-                        });
-                    }
+                    let clear_result = clear_desired_matching(|desired| match desired {
+                        DesiredState::Client(request) => {
+                            requested_id.is_none_or(|id| request.id == id)
+                        }
+                        _ => false,
+                    });
+                    let stop_result = if was_match {
+                        guard.stop_active()
+                    } else {
+                        Ok(())
+                    };
+                    clear_result.and(stop_result)?;
                     Ok(json!({"ok": true, "stopped": was_match}))
                 }
                 Some(other) => bail!("unknown tunnel mode '{other}'"),
@@ -798,18 +1268,30 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
             {
                 bail!("WireGuard helper is in client mode; stop the client tunnel first");
             }
+            guard.desired_spec = None;
+            guard.auto_restart = false;
             guard.apply_server(
                 interface.to_string(),
                 address.to_string(),
                 listen_port as u16,
                 config.to_string(),
             )?;
-            persist_desired_state(&DesiredState::Server {
+            if let Err(err) = persist_desired_state(&DesiredState::Server {
                 interface: interface.to_string(),
                 address: address.to_string(),
                 listen_port: listen_port as u16,
                 config: config.to_string(),
-            })?;
+            }) {
+                return match guard.stop_active() {
+                    Ok(()) => Err(err),
+                    Err(stop_err) => Err(err.context(format!(
+                        "could not persist desired state; stopping new tunnel also failed: {stop_err}"
+                    ))),
+                };
+            }
+            let desired_spec = guard.active.as_ref().map(|active| active.spec.clone());
+            guard.desired_spec = desired_spec;
+            guard.auto_restart = guard.desired_spec.is_some();
             Ok(json!({"ok": true, "running": true, "mode": "server", "interface": interface}))
         }
         "client-apply" => {
@@ -828,8 +1310,20 @@ fn handle_command(state: &Arc<Mutex<HelperState>>, value: &Value) -> Result<Valu
             {
                 bail!("WireGuard helper is in server mode; disable Remote-Zugang first");
             }
+            guard.desired_spec = None;
+            guard.auto_restart = false;
             guard.apply_client(&request)?;
-            persist_desired_state(&DesiredState::Client(request.clone()))?;
+            if let Err(err) = persist_desired_state(&DesiredState::Client(request.clone())) {
+                return match guard.stop_active() {
+                    Ok(()) => Err(err),
+                    Err(stop_err) => Err(err.context(format!(
+                        "could not persist desired state; stopping new tunnel also failed: {stop_err}"
+                    ))),
+                };
+            }
+            let desired_spec = guard.active.as_ref().map(|active| active.spec.clone());
+            guard.desired_spec = desired_spec;
+            guard.auto_restart = guard.desired_spec.is_some();
             Ok(json!({
                 "ok": true,
                 "running": true,
@@ -971,10 +1465,17 @@ fn parse_address(address: &str) -> Result<(Ipv4Addr, u8)> {
     Ok((ip, prefix))
 }
 
-fn route_network(address: &str) -> String {
-    let (ip, prefix) = parse_address(address).unwrap_or((Ipv4Addr::new(10, 77, 0, 1), 24));
-    let mask = u32::MAX << (32 - prefix);
-    format!("{}/{}", Ipv4Addr::from(u32::from(ip) & mask), prefix)
+fn route_network(address: &str) -> Result<String> {
+    let (ip, prefix) = parse_address(address)?;
+    let route = Cidr4 {
+        network: u32::from(ip) & cidr_mask(prefix),
+        prefix,
+    };
+    Ok(format!(
+        "{}/{}",
+        Ipv4Addr::from(route.network),
+        route.prefix
+    ))
 }
 
 impl HelperState {
@@ -985,29 +1486,11 @@ impl HelperState {
         _listen_port: u16,
         config: String,
     ) -> Result<()> {
-        let routes = vec![route_network(&address)];
-        let spec = ApplySpec {
-            mode: TunnelMode::Server,
-            client_id: None,
-            address,
-            mtu: None,
-            routes,
-            config,
-        };
-        self.apply_spec(spec)
+        self.apply_spec(ApplySpec::server(address, config)?)
     }
 
     fn apply_client(&mut self, request: &ClientTunnelRequest) -> Result<()> {
-        let routes = request.routes()?;
-        let spec = ApplySpec {
-            mode: TunnelMode::Client,
-            client_id: Some(request.id.clone()),
-            address: request.address.clone(),
-            mtu: Some(request.mtu),
-            routes,
-            config: request.render_config(),
-        };
-        self.apply_spec(spec)
+        self.apply_spec(ApplySpec::client(request)?)
     }
 
     fn apply_spec(&mut self, spec: ApplySpec) -> Result<()> {
@@ -1034,7 +1517,7 @@ impl HelperState {
             };
             return setconf(&tools, &iface, &spec.config);
         }
-        self.stop_active();
+        self.stop_active()?;
         let wireguard_go = self.tools_dir.join("wireguard-go");
         let wg = self.tools_dir.join("wg");
         if !wireguard_go.is_file() || !wg.is_file() {
@@ -1045,7 +1528,7 @@ impl HelperState {
         // interfaces already present on the machine.
         let name_file = Path::new(WIREGUARD_RUN_DIR).join("freeside-wg.name");
         let _ = fs::remove_file(&name_file);
-        let child = Command::new(&wireguard_go)
+        let child = sanitized_command(&wireguard_go)
             .arg("utun")
             .env("WG_TUN_NAME_FILE", &name_file)
             .env("WG_PROCESS_FOREGROUND", "1")
@@ -1061,6 +1544,8 @@ impl HelperState {
             address: spec.address.clone(),
             mtu: spec.mtu,
             routes: spec.routes.clone(),
+            added_routes: Vec::new(),
+            spec: spec.clone(),
             child,
         };
         let setup = (|| -> Result<()> {
@@ -1068,6 +1553,9 @@ impl HelperState {
                 if let Ok(name) = fs::read_to_string(&name_file) {
                     let name = name.trim().to_string();
                     if !name.is_empty() {
+                        if !is_utun_interface(&name) {
+                            bail!("wireguard-go reported an invalid interface name");
+                        }
                         active.interface = name;
                         break;
                     }
@@ -1084,7 +1572,7 @@ impl HelperState {
             let interface = active.interface.as_str();
             let sock = Path::new(WIREGUARD_RUN_DIR).join(format!("{interface}.sock"));
             for _ in 0..40 {
-                if sock.exists() {
+                if is_uapi_socket(&sock) {
                     break;
                 }
                 if active.child.try_wait()?.is_some() {
@@ -1092,14 +1580,14 @@ impl HelperState {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if !sock.exists() {
+            if !is_uapi_socket(&sock) {
                 bail!("wireguard-go did not create {interface}");
             }
             let ip = match spec.mode {
                 TunnelMode::Server => parse_address(&spec.address)?.0,
                 TunnelMode::Client => parse_client_address(&spec.address)?,
             };
-            let output = Command::new("/sbin/ifconfig")
+            let output = sanitized_command(Path::new("/sbin/ifconfig"))
                 .args([
                     interface,
                     "inet",
@@ -1117,7 +1605,7 @@ impl HelperState {
                 );
             }
             if let Some(mtu) = spec.mtu {
-                let output = Command::new("/sbin/ifconfig")
+                let output = sanitized_command(Path::new("/sbin/ifconfig"))
                     .args([interface, "mtu", &mtu.to_string()])
                     .output()
                     .context("set interface MTU")?;
@@ -1129,7 +1617,11 @@ impl HelperState {
                 }
             }
             for route in &spec.routes {
-                let output = Command::new("/sbin/route")
+                if spec.mode == TunnelMode::Client {
+                    let parsed = Cidr4::parse(route)?;
+                    validate_route_for_add(&parsed)?;
+                }
+                let output = sanitized_command(Path::new("/sbin/route"))
                     .args(["add", "-inet", route, "-interface", interface])
                     .output()
                     .context("run route add")?;
@@ -1139,22 +1631,25 @@ impl HelperState {
                         String::from_utf8_lossy(&output.stderr).trim()
                     );
                 }
+                active.added_routes.push(route.clone());
             }
             setconf(&self.tools_dir, interface, &spec.config)?;
             Ok(())
         })();
         if let Err(err) = setup {
-            let _ = active.child.kill();
-            let _ = active.child.wait();
-            if !active.interface.is_empty() {
-                for route in &active.routes {
-                    let _ = Command::new("/sbin/route")
-                        .args(["delete", "-inet", route, "-interface", &active.interface])
-                        .output();
-                }
-            }
+            let cleanup_result = active.cleanup();
             let _ = fs::remove_file(&name_file);
-            return Err(err);
+            return match cleanup_result {
+                Ok(()) => Err(err),
+                Err(cleanup_err) => {
+                    // Keep the partial state so a later stop/supervision pass
+                    // can retry the remaining cleanup instead of losing it.
+                    self.active = Some(active);
+                    Err(err.context(format!(
+                        "tunnel cleanup failed; partial tunnel retained for retry: {cleanup_err}"
+                    )))
+                }
+            };
         }
         self.active = Some(active);
         Ok(())
@@ -1163,7 +1658,7 @@ impl HelperState {
 
 fn setconf(tools_dir: &Path, interface: &str, config: &str) -> Result<()> {
     let wg = tools_dir.join("wg");
-    let mut child = Command::new(&wg)
+    let mut child = sanitized_command(&wg)
         .args(["setconf", interface, "/dev/stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -1185,7 +1680,7 @@ fn setconf(tools_dir: &Path, interface: &str, config: &str) -> Result<()> {
 
 fn run_wg_dump(tools_dir: &Path) -> Result<WgDump> {
     let wg = tools_dir.join("wg");
-    let output = Command::new(&wg)
+    let output = sanitized_command(&wg)
         .args(["show", "all", "dump"])
         .output()
         .context("run bundled wg show")?;
@@ -1201,6 +1696,23 @@ fn run_wg_dump(tools_dir: &Path) -> Result<WgDump> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_override_selects_an_isolated_path() {
+        let isolated = std::ffi::OsString::from("isolated-helper.sock");
+        assert_eq!(
+            socket_path_from_override(Some(isolated)),
+            PathBuf::from("isolated-helper.sock")
+        );
+        assert_eq!(
+            socket_path_from_override(None),
+            PathBuf::from(HELPER_SOCKET)
+        );
+        assert_eq!(
+            socket_path_from_override(Some(std::ffi::OsString::new())),
+            PathBuf::from(HELPER_SOCKET)
+        );
+    }
 
     #[test]
     fn validates_only_narrow_wireguard_configs() {
@@ -1221,8 +1733,43 @@ mod tests {
 
     #[test]
     fn computes_route_network_from_cidr() {
-        assert_eq!(route_network("10.77.0.1/24"), "10.77.0.0/24");
-        assert_eq!(route_network("10.88.4.1/22"), "10.88.4.0/22");
+        assert_eq!(route_network("10.77.0.1/24").unwrap(), "10.77.0.0/24");
+        assert_eq!(route_network("10.88.4.1/22").unwrap(), "10.88.4.0/22");
+        assert_eq!(route_network("10.77.0.1/8").unwrap(), "10.0.0.0/8");
+    }
+
+    #[test]
+    fn rejects_unsafe_client_routes_and_overlaps() {
+        let keys = crate::tunnel::generate_keypair();
+        let server = crate::tunnel::generate_keypair();
+        let request = ClientTunnelRequest {
+            id: "client".into(),
+            address: "10.77.0.5/32".into(),
+            mtu: 1420,
+            private_key: keys.private_key,
+            public_key: server.public_key,
+            preshared_key: None,
+            endpoint: "freeside.example.com:51820".into(),
+            allowed_ips: vec!["10.77.0.0/24".into()],
+            keepalive: 25,
+        };
+        for unsafe_route in [
+            "0.0.0.0/0",
+            "10.77.0.0/8",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+        ] {
+            let mut invalid = request.clone();
+            invalid.allowed_ips = vec![unsafe_route.into()];
+            assert!(invalid.validate().is_err(), "accepted {unsafe_route}");
+        }
+        let mut outside = request.clone();
+        outside.allowed_ips = vec!["10.88.0.0/24".into()];
+        assert!(outside.validate().is_err());
+        let mut overlapping = request.clone();
+        overlapping.allowed_ips = vec!["10.77.0.0/24".into(), "10.77.0.0/25".into()];
+        assert!(overlapping.validate().is_err());
     }
 
     #[test]
@@ -1243,7 +1790,7 @@ mod tests {
         };
         request.validate().unwrap();
         assert_eq!(request.routes().unwrap(), vec!["10.77.0.0/24"]);
-        let config = request.render_config();
+        let config = request.render_config().unwrap();
         assert!(config.contains("[Interface]\nPrivateKey = "));
         assert!(config.contains("[Peer]\nPublicKey = "));
         assert!(config.contains("Endpoint = freeside.example.com:51820"));
@@ -1266,6 +1813,67 @@ mod tests {
         bad.allowed_ips = vec!["10.77.0.0/33".into()];
         assert!(bad.validate().is_err());
         assert!(parse_client_address("10.77.0.5/32").is_ok());
+    }
+
+    #[test]
+    fn supervisor_retains_desired_spec_and_honors_explicit_stop() {
+        let spec = ApplySpec {
+            mode: TunnelMode::Server,
+            client_id: None,
+            address: "10.77.0.1/24".into(),
+            mtu: None,
+            routes: vec!["10.77.0.0/24".into()],
+            config: "[Interface]\nListenPort = 51820\n".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = HelperState::new(dir.path().join("missing-tools"));
+        state.desired_spec = Some(spec);
+        state.auto_restart = true;
+        // The missing tools make apply fail before any process is spawned;
+        // the desired spec must remain available for a later retry.
+        assert!(state.restart_dead_active().is_err());
+        assert!(state.desired_spec.is_some());
+        assert!(state.auto_restart);
+
+        state.auto_restart = false;
+        assert!(!state.restart_dead_active().unwrap());
+    }
+
+    #[test]
+    fn uapi_socket_check_rejects_regular_files_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(is_uapi_socket(&socket));
+        let regular = dir.path().join("regular");
+        fs::write(&regular, "not a socket").unwrap();
+        assert!(!is_uapi_socket(&regular));
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        assert!(!is_uapi_socket(&link));
+    }
+
+    #[test]
+    fn privileged_sources_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, "binary").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_trusted_file(&link).is_err());
+    }
+
+    #[test]
+    fn validates_interface_names_and_route_owner_output() {
+        assert!(is_utun_interface("utun13"));
+        assert!(!is_utun_interface("utun"));
+        assert!(!is_utun_interface("utun13.sock"));
+        assert!(!is_utun_interface("../utun13"));
+        assert_eq!(
+            parse_route_interface("route: \ninterface: utun13\n"),
+            Some("utun13".into())
+        );
+        assert_eq!(parse_route_interface("route: no interface"), None);
     }
 
     #[test]

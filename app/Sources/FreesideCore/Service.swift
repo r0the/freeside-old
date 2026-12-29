@@ -278,6 +278,7 @@ public enum LocalServerVersion {
 
 public actor LocalService {
     private let binary: FreesideBinary
+    private nonisolated let helperBinaryValue: FreesideBinary
     private let installURL: URL
     private let configURL: URL
     private let payloadURL: URL?
@@ -289,6 +290,11 @@ public actor LocalService {
         payloadURL: URL? = nil
     ) {
         self.binary = binary
+        if let bundled = Bundle.main.url(forResource: "freeside", withExtension: nil) {
+            self.helperBinaryValue = FreesideBinary(url: bundled)
+        } else {
+            self.helperBinaryValue = binary
+        }
         self.installURL = installURL ?? FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Freeside/freeside")
@@ -296,6 +302,14 @@ public actor LocalService {
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Freeside/config.json")
         self.payloadURL = payloadURL ?? BundledPayload.resolve(binary: binary)
+    }
+
+    /// The embedded server binary is the only binary used for privileged
+    /// helper installation. Environment/PATH-selected development binaries
+    /// remain available for normal server management, but cannot select the
+    /// code that runs with administrator privileges.
+    nonisolated public var helperBinary: FreesideBinary {
+        helperBinaryValue
     }
 
     public func version() async throws -> String {
@@ -388,7 +402,7 @@ public actor LocalService {
     /// Installs the root WireGuard helper via a one-time macOS admin prompt.
     public func installWireguardHelper() async throws -> String {
         let result = try await run(
-            binary.url, arguments: ["wireguard-helper", "install"], timeout: 180)
+            helperBinary.url, arguments: ["wireguard-helper", "install"], timeout: 180)
         guard result.exitCode == 0 else {
             throw FreesideError.unreachable(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
@@ -397,7 +411,7 @@ public actor LocalService {
 
     public func uninstallWireguardHelper() async throws -> String {
         let result = try await run(
-            binary.url, arguments: ["wireguard-helper", "uninstall"], timeout: 180)
+            helperBinary.url, arguments: ["wireguard-helper", "uninstall"], timeout: 180)
         guard result.exitCode == 0 else {
             throw FreesideError.unreachable(result.stderr.isEmpty ? result.stdout : result.stderr)
         }

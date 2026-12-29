@@ -506,6 +506,51 @@ mod tests {
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Keeps both tool and helper lookups inside the test directory and restores
+    /// the process environment afterwards. In particular, status tests must
+    /// never contact the real privileged helper socket.
+    struct TestEnvGuard {
+        tools_dir: Option<std::ffi::OsString>,
+        helper_socket: Option<std::ffi::OsString>,
+    }
+
+    impl TestEnvGuard {
+        fn new(dir: &Path) -> Self {
+            let tools_dir = std::env::var_os("FREESIDE_TOOLS_DIR");
+            let helper_socket = std::env::var_os(crate::wireguard_helper::HELPER_SOCKET_ENV);
+            unsafe {
+                std::env::set_var("FREESIDE_TOOLS_DIR", dir);
+                std::env::set_var(
+                    crate::wireguard_helper::HELPER_SOCKET_ENV,
+                    dir.join("missing-helper.sock"),
+                );
+            }
+            Self {
+                tools_dir,
+                helper_socket,
+            }
+        }
+    }
+
+    fn restore_env(name: &str, value: Option<std::ffi::OsString>) {
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            restore_env("FREESIDE_TOOLS_DIR", self.tools_dir.take());
+            restore_env(
+                crate::wireguard_helper::HELPER_SOCKET_ENV,
+                self.helper_socket.take(),
+            );
+        }
+    }
+
     fn fake_wg(dir: &Path, dump: &str) -> PathBuf {
         let dump_path = dir.join("dump.txt");
         std::fs::write(&dump_path, dump).unwrap();
@@ -526,9 +571,9 @@ mod tests {
     async fn status_reads_dump_and_merges_configured_peers() {
         let _env = ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
+        let _env_guard = TestEnvGuard::new(dir.path());
         let dump = sample_dump();
         let script = fake_wg(dir.path(), &dump);
-        unsafe { std::env::set_var("FREESIDE_TOOLS_DIR", dir.path()) };
         let admin = WireguardAdminConfig { enabled: true };
         let wg_cfg = WireguardConfig {
             enabled: true,
@@ -579,7 +624,7 @@ mod tests {
     async fn status_degrades_gracefully_when_wg_is_unavailable() {
         let _env = ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("FREESIDE_TOOLS_DIR", dir.path()) };
+        let _env_guard = TestEnvGuard::new(dir.path());
         let admin = WireguardAdminConfig { enabled: true };
         let wg_cfg = WireguardConfig {
             enabled: true,

@@ -9,6 +9,18 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+### Added
+
+- Authenticated model-management REST API under `/v1/admin/models` for local,
+  WireGuard and optional management-only LAN access.
+- Generated `0600` management token file with `FREESIDE_MANAGEMENT_TOKEN`
+  override; CLI, macOS app and status-page actions use Bearer authentication.
+
+### Changed
+
+- Removed the old `/v1/proxy/models…`, `/v1/proxy/download…` and
+  `/v1/proxy/switch` routes; OpenAI-compatible `/v1/models` remains unchanged.
+
 ## [0.8.2] - 2026-12-28
 
 ### Added

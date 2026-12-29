@@ -1016,10 +1016,27 @@ impl WireguardService {
         *self.helper_error.lock().unwrap() = error;
     }
 
+    fn helper_unavailable(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::NotConnected
+                )
+            })
+        })
+    }
+
     /// Applies the current server configuration to the privileged tunnel
     /// helper. When remote access is disabled the helper is asked to stop
-    /// the tunnel. A missing helper is reported to the caller and stored for
-    /// the Remote-Zugang status, but never changes peer/state behaviour.
+    /// the tunnel. A missing helper is treated as already stopped, but a
+    /// real stop failure is returned instead of being hidden.
+    ///
+    /// A failed apply is returned without stopping an existing tunnel. Stopping
+    /// is only an explicit consequence of disabled configuration or an explicit
+    /// helper command; a synchronization error must not destroy a live tunnel.
     pub async fn sync_helper(self: &Arc<Self>) -> Result<(), String> {
         let _guard = self.write_lock.lock().await;
         let service = self.clone();
@@ -1043,11 +1060,22 @@ impl WireguardService {
         };
         if !enabled {
             *self.helper_interface.lock().unwrap() = None;
-            let result = crate::wireguard_helper::stop_tunnel()
-                .map(|_| ())
-                .or(Ok(()));
-            self.set_helper_error(None);
-            return result;
+            return match crate::wireguard_helper::stop_tunnel() {
+                Ok(_) => {
+                    self.set_helper_error(None);
+                    Ok(())
+                }
+                Err(err) if Self::helper_unavailable(&err) => {
+                    // No running helper means there is no tunnel left to stop.
+                    self.set_helper_error(None);
+                    Ok(())
+                }
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    self.set_helper_error(Some(message.clone()));
+                    Err(message)
+                }
+            };
         }
         let conf = self
             .server_config_blocking()
@@ -1304,6 +1332,18 @@ mod tests {
         });
         fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
         Config::load(&path).unwrap()
+    }
+
+    #[test]
+    fn helper_unavailable_distinguishes_socket_errors_from_command_errors() {
+        let err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "socket unavailable",
+        ))
+        .context("connect helper");
+        assert!(WireguardService::helper_unavailable(&err));
+        let err = anyhow!("unauthorized client");
+        assert!(!WireguardService::helper_unavailable(&err));
     }
 
     #[test]

@@ -91,8 +91,12 @@ pub struct AppState {
     pub manager: Arc<Manager>,
     pub ddns: Arc<crate::ddns::DdnsService>,
     pub wireguard: Arc<crate::tunnel::WireguardService>,
+    pub management_auth: Arc<crate::management::ManagementAuth>,
     pub require_allowlist: bool,
     pub allow_control: bool,
+    /// Restricts a listener to the new management API. Used for the optional
+    /// local-network listener so inference cannot be exposed accidentally.
+    pub management_only: bool,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -191,15 +195,6 @@ async fn read_control_payload(
     }
 }
 
-fn control_model_name(payload: &Value, default_name: &str) -> String {
-    payload
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_name.to_string())
-}
-
 fn normalize_stats_range(value: Option<&String>) -> String {
     match value.map(|s| s.as_str()) {
         Some("day") => "day".into(),
@@ -221,9 +216,13 @@ async fn handle(
         .map(|q| q.0)
         .unwrap_or_default();
     let path = uri.path().to_string();
+    if state.management_only && !path.starts_with("/v1/admin/") {
+        return ApiError::new(404, "not_found", "route not found").into_response();
+    }
     let manager = state.manager.clone();
     let ddns = state.ddns.clone();
     let wireguard = state.wireguard.clone();
+    let management_auth = state.management_auth.clone();
     let allow_control = state.allow_control;
     let local_listener = !state.require_allowlist;
     let started = Instant::now();
@@ -233,6 +232,7 @@ async fn handle(
         wireguard,
         allow_control,
         local_listener,
+        management_auth,
         method.clone(),
         uri,
         path.clone(),
@@ -300,6 +300,7 @@ async fn handle_inner(
     wireguard: Arc<crate::tunnel::WireguardService>,
     allow_control: bool,
     local_listener: bool,
+    management_auth: Arc<crate::management::ManagementAuth>,
     method: Method,
     uri: Uri,
     path: String,
@@ -540,136 +541,172 @@ async fn handle_inner(
         return Ok(json_response(StatusCode::OK, ddns.config_json()));
     }
 
-    if path == "/v1/proxy/models" && method == Method::GET {
-        return Ok(json_response(
-            StatusCode::OK,
-            manager.catalog_models_json().await,
-        ));
-    }
-
-    if path == "/v1/proxy/models" && method == Method::POST {
-        if !local_listener || !allow_control {
+    // New, authenticated model-management REST API. It is available on every
+    // listener; WireGuard sources still pass the independent CIDR allowlist.
+    if path == "/v1/admin/models" || path.starts_with("/v1/admin/models/") {
+        if !allow_control {
             return Err(ApiError::new(
                 403,
                 "forbidden",
-                "model management is only available on the local listener",
+                "model management is disabled on this listener",
             ));
         }
-        if !has_action_header(&headers, "model-add") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        let input = crate::catalog::NewModel {
-            id: payload
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            name: payload
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            aliases: string_list(&payload, "aliases")?,
-            args: string_list(&payload, "args")?,
-            env: string_map(&payload, "env")?,
-            created: payload.get("created").and_then(Value::as_f64),
-        };
-        let make_default = payload
-            .get("default")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let created = manager.add_model(input).await?;
-        if make_default {
-            let slot = created["slot"].as_u64().unwrap_or(0) as usize;
-            let model = manager.set_default_model(slot).await?;
-            return Ok(json_response(StatusCode::CREATED, model));
-        }
-        return Ok(json_response(StatusCode::CREATED, created));
-    }
+        management_auth.authenticate(&headers)?;
 
-    if let Some(rest) = path.strip_prefix("/v1/proxy/models/") {
-        let segments: Vec<&str> = rest.split('/').collect();
-        let key = percent_decode(segments[0]);
-        match (method.clone(), segments.as_slice()) {
-            (Method::POST, [_, "default"]) => {
-                require_model_control(local_listener, allow_control, &headers, "model-default")?;
-                let slot = cfg
-                    .catalog
-                    .model_by_key(&key)
-                    .map(|m| m.slot)
-                    .ok_or_else(|| ApiError::new(404, "model_not_found", "model not found"))?;
-                let model = manager.set_default_model(slot).await?;
-                return Ok(json_response(StatusCode::OK, model));
+        if path == "/v1/admin/models" {
+            match method {
+                Method::GET => {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        manager.catalog_models_json().await,
+                    ));
+                }
+                Method::POST => {
+                    let limit = cfg.max_body_bytes.min(1024 * 1024);
+                    let payload =
+                        read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                    let input = crate::catalog::NewModel {
+                        id: payload
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        name: payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        aliases: string_list(&payload, "aliases")?,
+                        args: string_list(&payload, "args")?,
+                        env: string_map(&payload, "env")?,
+                        created: payload.get("created").and_then(Value::as_f64),
+                    };
+                    let make_default = payload
+                        .get("default")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let created = manager.add_model(input).await?;
+                    if make_default {
+                        let slot = created["slot"].as_u64().unwrap_or(0) as usize;
+                        let model = manager.set_default_model(slot).await?;
+                        return Ok(json_response(StatusCode::CREATED, model));
+                    }
+                    return Ok(json_response(StatusCode::CREATED, created));
+                }
+                _ => {}
             }
-            (Method::POST, [_, "rename"]) => {
-                require_model_control(local_listener, allow_control, &headers, "model-rename")?;
-                let slot = cfg
-                    .catalog
-                    .model_by_key(&key)
-                    .map(|m| m.slot)
-                    .ok_or_else(|| ApiError::new(404, "model_not_found", "model not found"))?;
-                let limit = cfg.max_body_bytes.min(1024 * 1024);
-                let payload =
-                    read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-                let name = payload
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let aliases = if payload.get("aliases").is_some() {
-                    Some(string_list(&payload, "aliases")?)
-                } else {
-                    None
-                };
-                let model = manager.rename_model(slot, name, aliases).await?;
-                return Ok(json_response(StatusCode::OK, model));
+        }
+
+        if let Some(rest) = path.strip_prefix("/v1/admin/models/") {
+            let segments: Vec<&str> = rest.split('/').collect();
+            let key = percent_decode(segments[0]);
+            match (method.clone(), segments.as_slice()) {
+                (Method::GET, [_]) => {
+                    let model = cfg
+                        .model_by_key(&key)
+                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    return Ok(json_response(StatusCode::OK, manager.model_json(&model)));
+                }
+                (Method::PATCH, [_]) => {
+                    let slot = cfg
+                        .model_by_key(&key)
+                        .map(|m| m.slot)
+                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let limit = cfg.max_body_bytes.min(1024 * 1024);
+                    let payload =
+                        read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                    let name = optional_string(&payload, "name")?;
+                    let aliases = if payload.get("aliases").is_some() {
+                        Some(string_list(&payload, "aliases")?)
+                    } else {
+                        None
+                    };
+                    let model = manager.rename_model(slot, name, aliases).await?;
+                    return Ok(json_response(StatusCode::OK, model));
+                }
+                (Method::PUT, [_, "default"]) => {
+                    let slot = cfg
+                        .model_by_key(&key)
+                        .map(|m| m.slot)
+                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let model = manager.set_default_model(slot).await?;
+                    return Ok(json_response(StatusCode::OK, model));
+                }
+                (Method::DELETE, [_]) => {
+                    let slot = cfg
+                        .model_by_key(&key)
+                        .map(|m| m.slot)
+                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let limit = cfg.max_body_bytes.min(1024 * 1024);
+                    let payload =
+                        read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                    let new_default = match payload.get("newDefault") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(name)) => {
+                            Some(cfg.resolve_ref(name).ok_or_else(|| {
+                                ApiError::new(
+                                    400,
+                                    "model_not_found",
+                                    "newDefault is not a configured model",
+                                )
+                            })?)
+                        }
+                        Some(_) => {
+                            return Err(ApiError::new(
+                                400,
+                                "invalid_request_error",
+                                "newDefault must be a string",
+                            ));
+                        }
+                    };
+                    let model = manager.remove_model(slot, new_default).await?;
+                    return Ok(json_response(StatusCode::OK, model));
+                }
+                (Method::DELETE, [_, "weights"]) => {
+                    let slot = cfg
+                        .catalog
+                        .slot_for_key(&key)
+                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let limit = cfg.max_body_bytes.min(1024 * 1024);
+                    let payload =
+                        read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                    let confirmation = optional_string(&payload, "confirm")?.unwrap_or_default();
+                    let result = manager.delete_model_weights(slot, &confirmation).await?;
+                    return Ok(json_response(StatusCode::OK, result));
+                }
+                (Method::POST, [_, "download"]) => {
+                    let slot = cfg
+                        .resolve_ref(&key)
+                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let result = manager.start_download(slot).await?;
+                    return Ok(json_response(StatusCode::ACCEPTED, result));
+                }
+                (Method::DELETE, [_, "download"]) => {
+                    let slot = cfg
+                        .resolve_ref(&key)
+                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let result = manager.cancel_download(slot).await?;
+                    return Ok(json_response(StatusCode::ACCEPTED, result));
+                }
+                (Method::POST, [_, "switch"]) => {
+                    let slot = cfg
+                        .resolve_ref(&key)
+                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let grant = manager.acquire(slot, QueueKind::Switch).await?;
+                    drop(grant.lease);
+                    let model = &cfg.require_model(slot);
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        json!({
+                            "object": "proxy.switch",
+                            "model": model.name,
+                            "upstreamModel": model.id,
+                            "previousModel": grant.previous_model,
+                            "phase": manager.phase().await.as_str(),
+                        }),
+                    ));
+                }
+                _ => {}
             }
-            (Method::DELETE, [_]) => {
-                require_model_control(local_listener, allow_control, &headers, "model-remove")?;
-                let slot = cfg
-                    .catalog
-                    .model_by_key(&key)
-                    .map(|m| m.slot)
-                    .ok_or_else(|| ApiError::new(404, "model_not_found", "model not found"))?;
-                let limit = cfg.max_body_bytes.min(1024 * 1024);
-                let payload =
-                    read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-                let new_default = match payload.get("newDefault").and_then(Value::as_str) {
-                    Some(name) => Some(cfg.resolve_ref(name).ok_or_else(|| {
-                        ApiError::new(
-                            400,
-                            "model_not_found",
-                            "newDefault is not a configured model",
-                        )
-                    })?),
-                    None => None,
-                };
-                let model = manager.remove_model(slot, new_default).await?;
-                return Ok(json_response(StatusCode::OK, model));
-            }
-            (Method::POST, [_, "delete-weights"]) => {
-                require_model_control(
-                    local_listener,
-                    allow_control,
-                    &headers,
-                    "model-delete-weights",
-                )?;
-                let slot = cfg
-                    .catalog
-                    .slot_for_key(&key)
-                    .ok_or_else(|| ApiError::new(404, "model_not_found", "model not found"))?;
-                let limit = cfg.max_body_bytes.min(1024 * 1024);
-                let payload =
-                    read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-                let confirmation = payload.get("confirm").and_then(Value::as_str).unwrap_or("");
-                let result = manager.delete_model_weights(slot, confirmation).await?;
-                return Ok(json_response(StatusCode::OK, result));
-            }
-            _ => {}
         }
     }
 
@@ -792,7 +829,10 @@ async fn handle_inner(
             .create_peer(&name, note, preshared_key)
             .await
             .map_err(peer_api_error)?;
-        let _ = wireguard.sync_helper().await;
+        wireguard
+            .sync_helper()
+            .await
+            .map_err(|err| ApiError::new(502, "wireguard_helper_sync_failed", err))?;
         return Ok(json_response(
             StatusCode::CREATED,
             serde_json::to_value(&enrollment).unwrap_or(Value::Null),
@@ -904,7 +944,10 @@ async fn handle_inner(
         }
         let name = percent_decode(raw_name);
         let enrollment = wireguard.rotate_peer(&name).await.map_err(peer_api_error)?;
-        let _ = wireguard.sync_helper().await;
+        wireguard
+            .sync_helper()
+            .await
+            .map_err(|err| ApiError::new(502, "wireguard_helper_sync_failed", err))?;
         return Ok(json_response(
             StatusCode::OK,
             serde_json::to_value(&enrollment).unwrap_or(Value::Null),
@@ -939,7 +982,10 @@ async fn handle_inner(
         }
         let name = percent_decode(raw);
         wireguard.remove_peer(&name).await.map_err(peer_api_error)?;
-        let _ = wireguard.sync_helper().await;
+        wireguard
+            .sync_helper()
+            .await
+            .map_err(|err| ApiError::new(502, "wireguard_helper_sync_failed", err))?;
         return Ok(json_response(StatusCode::OK, json!({"removed": name})));
     }
 
@@ -978,94 +1024,6 @@ async fn handle_inner(
             .cloned()
             .unwrap_or(Value::Null);
         return Ok(json_response(StatusCode::OK, entry));
-    }
-
-    if path == "/v1/proxy/download" && method == Method::POST {
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "model downloads are disabled on this listener",
-            ));
-        }
-        // A custom header cannot be sent by a cross-origin HTML form and
-        // forces a CORS preflight, which this server never allows.
-        if !has_action_header(&headers, "download") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        let requested = control_model_name(&payload, &cfg.require_model(cfg.default_model()).name);
-        let Some(model_key) = cfg.resolve(&requested) else {
-            return Err(ApiError::model_not_found(&requested));
-        };
-        let result = manager.start_download(model_key).await?;
-        return Ok(json_response(StatusCode::ACCEPTED, result));
-    }
-
-    if path == "/v1/proxy/download/cancel" && method == Method::POST {
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "model downloads are disabled on this listener",
-            ));
-        }
-        if !has_action_header(&headers, "cancel") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        let requested = control_model_name(&payload, &cfg.require_model(cfg.default_model()).name);
-        let Some(model_key) = cfg.resolve(&requested) else {
-            return Err(ApiError::model_not_found(&requested));
-        };
-        let result = manager.cancel_download(model_key).await?;
-        return Ok(json_response(StatusCode::ACCEPTED, result));
-    }
-
-    if path == "/v1/proxy/switch" && method == Method::POST {
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "model control is disabled on this listener",
-            ));
-        }
-        if !has_action_header(&headers, "switch") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        let requested = control_model_name(&payload, &cfg.require_model(cfg.default_model()).name);
-        let Some(model_key) = cfg.resolve(&requested) else {
-            return Err(ApiError::model_not_found(&requested));
-        };
-        let grant = manager.acquire(model_key, QueueKind::Switch).await?;
-        drop(grant.lease);
-        let model = &cfg.require_model(model_key);
-        return Ok(json_response(
-            StatusCode::OK,
-            json!({
-                "object": "proxy.switch",
-                "model": model.name,
-                "upstreamModel": model.id,
-                "previousModel": grant.previous_model,
-                "phase": manager.phase().await.as_str(),
-            }),
-        ));
     }
 
     // Explicit API routes (OpenAI). Everything else is 404.
@@ -1651,27 +1609,16 @@ impl Stream for ObservedStream {
     }
 }
 
-fn require_model_control(
-    local_listener: bool,
-    allow_control: bool,
-    headers: &HeaderMap,
-    action: &str,
-) -> Result<(), ApiError> {
-    if !local_listener || !allow_control {
-        return Err(ApiError::new(
-            403,
-            "forbidden",
-            "model management is only available on the local listener",
-        ));
+fn optional_string(payload: &Value, field: &str) -> Result<Option<String>, ApiError> {
+    match payload.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ApiError::new(
+            400,
+            "invalid_request_error",
+            format!("{field} must be a string"),
+        )),
     }
-    if !has_action_header(headers, action) {
-        return Err(ApiError::new(
-            403,
-            "forbidden",
-            "missing X-Freeside-Action header",
-        ));
-    }
-    Ok(())
 }
 
 fn string_list(payload: &Value, field: &str) -> Result<Vec<String>, ApiError> {

@@ -222,7 +222,10 @@ The macOS app manages at most **one** WireGuard tunnel per machine. The
   API URL) is kept in `profiles.json`. The client mode starts `wireguard-go`
   with the peer address (`/32`), MTU, peer private key, server public key,
   optional PSK, endpoint, AllowedIPs routes and PersistentKeepalive through
-  the privileged helper.
+  the privileged helper. Client routes must be non-overlapping /16-/32
+  tunnel networks, must not use special address ranges, and must contain the
+  peer address in at least one route. Cleanup deletes only routes that were
+  successfully added and still owned by the tunnel interface.
 - In client mode there is no local WireGuard listener and no peer
   management. The local Freeside server runs at most on loopback with
   `wireguard.enabled = false`.

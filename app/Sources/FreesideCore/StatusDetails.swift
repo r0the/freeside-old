@@ -425,6 +425,29 @@ public struct SplashLogLine: Decodable, Sendable {
     }
 }
 
+/// Log metadata included in the status response. Log lines are deliberately
+/// kept out of this payload and are fetched from `/v1/proxy/log` instead.
+public struct SplashLogStatus: Decodable, Sendable {
+    public var instanceId: Int?
+    public var seq: Int64?
+    public var total: Int?
+    public var truncated: Bool?
+    public var droppedLines: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case instanceId, seq, total, truncated, droppedLines
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instanceId = try c.decodeIfPresent(Int.self, forKey: .instanceId)
+        seq = try c.decodeIfPresent(Int64.self, forKey: .seq)
+        total = try c.decodeIfPresent(Int.self, forKey: .total)
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated)
+        droppedLines = try c.decodeIfPresent(Int.self, forKey: .droppedLines)
+    }
+}
+
 public struct SplashLogPage: Decodable, Sendable {
     public var instanceId: Int?
     public var seq: Int64?

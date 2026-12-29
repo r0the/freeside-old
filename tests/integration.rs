@@ -1,17 +1,100 @@
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+/// A minimal helper used only by integration tests. It never touches the
+/// production socket or a real tunnel. Status requests deliberately fail so
+/// the existing fake-`wg` status tests remain in control of their fixtures.
+struct FakeHelper {
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeHelper {
+    fn start(directory: &Path) -> Self {
+        let socket = directory.join("wg.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = match stream.try_clone() {
+                            Ok(clone) => BufReader::new(clone),
+                            Err(_) => continue,
+                        };
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        let request: Value = match serde_json::from_str(&line) {
+                            Ok(request) => request,
+                            Err(_) => continue,
+                        };
+                        let response = match request.get("command").and_then(Value::as_str) {
+                            Some("apply") => json!({
+                                "ok": true,
+                                "running": true,
+                                "mode": "server",
+                                "interface": request.get("interface").cloned().unwrap_or(Value::Null),
+                            }),
+                            Some("stop") => json!({"ok": true, "stopped": false}),
+                            Some("status") | Some("client-status") => json!({
+                                "ok": false,
+                                "error": "status unavailable in isolated test helper",
+                            }),
+                            _ => json!({"ok": false, "error": "unknown test helper command"}),
+                        };
+                        let _ = writeln!(stream, "{response}");
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            socket,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FakeHelper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
 
 struct TestServer {
     child: Child,
     base: String,
     wg_base: Option<String>,
+    management_base: Option<String>,
     event_log: Option<std::path::PathBuf>,
+    _helper: FakeHelper,
     _dir: TempDir,
     client: reqwest::Client,
+    management_token: String,
 }
 
 fn free_port() -> u16 {
@@ -25,6 +108,7 @@ struct Options {
     default_model: Option<String>,
     wireguard: Option<Value>,
     wireguard_admin: Option<Value>,
+    management: Option<Value>,
     drain_wait_seconds: Option<f64>,
     shutdown_grace_seconds: Option<f64>,
     default_args: Vec<String>,
@@ -44,6 +128,7 @@ impl Default for Options {
             default_model: Some("Model-A".into()),
             wireguard: None,
             wireguard_admin: None,
+            management: None,
             drain_wait_seconds: Some(5.0),
             shutdown_grace_seconds: None,
             default_args: Vec::new(),
@@ -65,9 +150,12 @@ impl TestServer {
             .lock()
             .await;
         let dir = tempfile::tempdir().unwrap();
+        let helper = FakeHelper::start(dir.path());
+        let helper_socket = helper.socket.clone();
         let listen_port = free_port();
         let splash_port = free_port();
         let wg_port = free_port();
+        let management_port = free_port();
         let splash_command = if opts.bundled_splash {
             "freeside-missing-splash"
         } else {
@@ -105,6 +193,12 @@ impl TestServer {
             "splash": splash,
             "models": opts.models,
         });
+        if let Some(mut management) = opts.management {
+            if management.get("bind").is_some() && management.get("port").is_none() {
+                management["port"] = json!(management_port);
+            }
+            cfg["management"] = management;
+        }
         if let Some(admin) = opts.wireguard_admin {
             cfg["wireguardAdmin"] = admin;
         }
@@ -150,7 +244,8 @@ impl TestServer {
             .arg("--config")
             .arg(&cfg_path)
             .arg("serve")
-            .env("FREESIDE_SPLASH_RUNTIME_DIR", &runtime_dir);
+            .env("FREESIDE_SPLASH_RUNTIME_DIR", &runtime_dir)
+            .env("FREESIDE_WIREGUARD_HELPER_SOCKET", &helper_socket);
         if let Some(tools) = &opts.tools_dir {
             child_cmd.env("FREESIDE_TOOLS_DIR", tools);
         }
@@ -166,13 +261,23 @@ impl TestServer {
         let base = format!("http://127.0.0.1:{listen_port}");
         let wg_enabled = cfg["wireguard"]["enabled"].as_bool().unwrap_or(false);
         let wg_base = wg_enabled.then_some(format!("http://127.0.0.1:{wg_port}"));
-        let srv = Self {
+        let management_enabled = cfg
+            .get("management")
+            .and_then(|value| value.get("bind"))
+            .and_then(Value::as_str)
+            .is_some();
+        let management_base =
+            management_enabled.then_some(format!("http://127.0.0.1:{management_port}"));
+        let mut srv = Self {
             child,
             base,
             wg_base,
+            management_base,
             event_log: event_log_path,
+            _helper: helper,
             _dir: dir,
             client,
+            management_token: String::new(),
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -186,11 +291,31 @@ impl TestServer {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        srv.management_token = std::env::var("FREESIDE_MANAGEMENT_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                std::fs::read_to_string(srv._dir.path().join("management-token"))
+                    .ok()
+                    .map(|value| value.trim().to_string())
+            })
+            .expect("management token was generated at server startup");
         srv
     }
 
     fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    fn admin(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.admin_on(&self.base, method, path)
+    }
+
+    fn admin_on(&self, base: &str, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(&self.management_token)
     }
 
     fn recorded_requests(&self) -> Vec<Value> {
@@ -262,13 +387,13 @@ impl TestServer {
     }
 
     async fn switch(&self, model: &str) -> reqwest::Response {
-        self.client
-            .post(format!("{}/v1/proxy/switch", self.base))
-            .header("x-freeside-action", "switch")
-            .json(&json!({"model": model}))
-            .send()
-            .await
-            .unwrap()
+        self.admin(
+            reqwest::Method::POST,
+            &format!("/v1/admin/models/{model}/switch"),
+        )
+        .send()
+        .await
+        .unwrap()
     }
 }
 
@@ -425,15 +550,14 @@ async fn switch_and_streaming() {
     let res = srv.chat("a", json!({})).await;
     assert_eq!(res.status(), 200);
 
-    // Control routes reject requests without the action header.
+    // Management routes reject requests without a Bearer token.
     let res = srv
         .client()
-        .post(format!("{}/v1/proxy/switch", srv.base))
-        .json(&json!({"model": "b"}))
+        .post(format!("{}/v1/admin/models/b/switch", srv.base))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403);
+    assert_eq!(res.status(), 401);
 
     let res = srv.switch("b").await;
     assert_eq!(res.status(), 200);
@@ -701,26 +825,27 @@ async fn wireguard_allowlist_allows_listed_source() {
     assert_eq!(res.status(), 200);
     let res = srv
         .client()
-        .post(format!("{wg}/v1/proxy/download"))
-        .json(&json!({"model": "Model-A"}))
+        .post(format!("{wg}/v1/admin/models/Model-A/download"))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403);
+    assert_eq!(res.status(), 401);
     let res = srv
-        .client()
-        .post(format!("{wg}/v1/proxy/download"))
-        .header("x-freeside-action", "download")
-        .json(&json!({"model": "Model-A"}))
+        .admin_on(
+            &wg,
+            reqwest::Method::POST,
+            "/v1/admin/models/Model-A/download",
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 202);
     let res = srv
-        .client()
-        .post(format!("{wg}/v1/proxy/download/cancel"))
-        .header("x-freeside-action", "cancel")
-        .json(&json!({"model": "Model-A"}))
+        .admin_on(
+            &wg,
+            reqwest::Method::DELETE,
+            "/v1/admin/models/Model-A/download",
+        )
         .send()
         .await
         .unwrap();
@@ -751,6 +876,9 @@ async fn status_html_and_icon() {
     let html = res.text().await.unwrap();
     assert!(html.contains("Freeside"));
     assert!(html.contains("id=\"version\""));
+    assert!(html.contains("/v1/proxy/log?after="));
+    assert!(html.contains("data.nextAfter"));
+    assert!(html.contains("data.hasMore"));
     let status: Value = srv
         .client()
         .get(format!("{}/status?format=json", srv.base))
@@ -769,6 +897,86 @@ async fn status_html_and_icon() {
         .unwrap();
     assert_eq!(res.status(), 200);
     assert!(res.text().await.unwrap().contains("<svg"));
+}
+
+#[tokio::test]
+async fn status_omits_log_lines_and_log_endpoint_paginates() {
+    let srv = TestServer::start(Options::default()).await;
+    let res = srv.chat("a", json!({})).await;
+    assert_eq!(res.status(), 200);
+
+    let status: Value = srv
+        .client()
+        .get(format!("{}/status?format=json", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["splashLog"].get("lines").is_none());
+    assert!(status["proxy"].get("recentOutput").is_none());
+    let old_instance = status["splashLog"]["instanceId"].as_u64().unwrap();
+    assert!(status["splashLog"]["seq"].is_u64());
+
+    // A limit of one forces the client to follow nextAfter instead of
+    // receiving the complete log in the status response.
+    let mut after = 0;
+    let mut received = 0;
+    for _ in 0..100 {
+        let page: Value = srv
+            .client()
+            .get(format!("{}/v1/proxy/log?after={after}&limit=1", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lines = page["lines"].as_array().unwrap();
+        assert!(lines.len() <= 1);
+        let previous = after;
+        if let Some(line) = lines.first() {
+            let seq = line["seq"].as_u64().unwrap();
+            assert!(seq > previous, "log cursor must move forward");
+            after = seq;
+            received += 1;
+        }
+        let next = page["nextAfter"].as_u64().unwrap();
+        assert!(next >= after);
+        after = next;
+        if page["hasMore"].as_bool() != Some(true) {
+            break;
+        }
+        assert!(after > previous, "hasMore must have a forward cursor");
+    }
+    assert!(received >= 2, "fake Splash should emit multiple log lines");
+
+    // A new Splash instance invalidates the old cursor. Clients must observe
+    // the new instanceId and restart at zero rather than mixing log lines.
+    let res = srv.switch("b").await;
+    assert_eq!(res.status(), 200);
+    let new_status: Value = srv
+        .client()
+        .get(format!("{}/status?format=json", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_instance = new_status["splashLog"]["instanceId"].as_u64().unwrap();
+    assert_ne!(new_instance, old_instance);
+    let page: Value = srv
+        .client()
+        .get(format!("{}/v1/proxy/log?after=0&limit=1", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["instanceId"].as_u64(), Some(new_instance));
 }
 
 #[tokio::test]
@@ -806,10 +1014,18 @@ async fn dependencies_api_reports_splash_and_models() {
     assert!(status["dependencies"]["splash"]["supported"].is_boolean());
 }
 
+fn isolated_helper_socket() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("missing-helper.sock");
+    (dir, socket)
+}
+
 fn run_freeside(args: &[&str], stdin: Option<&str>) -> std::process::Output {
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let mut command = Command::new(env!("CARGO_BIN_EXE_freeside"));
     command
         .args(args)
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -1329,15 +1545,14 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
     };
     let server = TestServer::start(opts).await;
 
-    // Without the action header, the control route is forbidden.
+    // Without a Bearer token, the management route is unauthorized.
     let forbidden = server
         .client()
-        .post(format!("{}/v1/proxy/download", server.base))
-        .json(&json!({"model": "Model-A"}))
+        .post(format!("{}/v1/admin/models/Model-A/download", server.base))
         .send()
         .await
         .unwrap();
-    assert_eq!(forbidden.status(), 403);
+    assert_eq!(forbidden.status(), 401);
 
     // The first request probes offline, discovers the missing model, and
     // fails instead of waiting for a Splash download.
@@ -1385,9 +1600,8 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
     // Start the background preparation from the status page action.
     let started_download = server
         .client()
-        .post(format!("{}/v1/proxy/download", server.base))
-        .header("x-freeside-action", "download")
-        .json(&json!({"model": "Model-A"}))
+        .post(format!("{}/v1/admin/models/Model-A/download", server.base))
+        .bearer_auth(&server.management_token)
         .send()
         .await
         .unwrap();
@@ -1396,9 +1610,8 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
     // A second click is rejected while the process is running.
     let duplicate = server
         .client()
-        .post(format!("{}/v1/proxy/download", server.base))
-        .header("x-freeside-action", "download")
-        .json(&json!({"model": "Model-A"}))
+        .post(format!("{}/v1/admin/models/Model-A/download", server.base))
+        .bearer_auth(&server.management_token)
         .send()
         .await
         .unwrap();
@@ -1426,9 +1639,8 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
     // The running preparation can be cancelled.
     let cancelled = server
         .client()
-        .post(format!("{}/v1/proxy/download/cancel", server.base))
-        .header("x-freeside-action", "cancel")
-        .json(&json!({"model": "Model-A"}))
+        .delete(format!("{}/v1/admin/models/Model-A/download", server.base))
+        .bearer_auth(&server.management_token)
         .send()
         .await
         .unwrap();
@@ -1436,9 +1648,8 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
     // Cancelling an already cancelling download is idempotent.
     let cancelled_again = server
         .client()
-        .post(format!("{}/v1/proxy/download/cancel", server.base))
-        .header("x-freeside-action", "cancel")
-        .json(&json!({"model": "Model-A"}))
+        .delete(format!("{}/v1/admin/models/Model-A/download", server.base))
+        .bearer_auth(&server.management_token)
         .send()
         .await
         .unwrap();
@@ -1470,9 +1681,8 @@ async fn missing_model_returns_fast_and_download_button_prepares_it() {
     }
     let restarted = server
         .client()
-        .post(format!("{}/v1/proxy/download", server.base))
-        .header("x-freeside-action", "download")
-        .json(&json!({"model": "Model-A"}))
+        .post(format!("{}/v1/admin/models/Model-A/download", server.base))
+        .bearer_auth(&server.management_token)
         .send()
         .await
         .unwrap();
@@ -1557,12 +1767,12 @@ async fn json_event_lines_drive_download_and_availability() {
     let server = TestServer::start(opts).await;
     let response = server.chat("Model-A", json!({})).await;
     assert_eq!(response.status(), 409);
+    wait_for_availability(&server, "Model-A", "missing").await;
 
     let started = server
         .client()
-        .post(format!("{}/v1/proxy/download", server.base))
-        .header("x-freeside-action", "download")
-        .json(&json!({"model": "Model-A"}))
+        .post(format!("{}/v1/admin/models/Model-A/download", server.base))
+        .bearer_auth(&server.management_token)
         .send()
         .await
         .unwrap();
@@ -1591,9 +1801,8 @@ async fn serve_record_drives_missing_detection_and_download_without_log_markers(
 
     let started = server
         .client()
-        .post(format!("{}/v1/proxy/download", server.base))
-        .header("x-freeside-action", "download")
-        .json(&json!({"model": "Model-A"}))
+        .post(format!("{}/v1/admin/models/Model-A/download", server.base))
+        .bearer_auth(&server.management_token)
         .send()
         .await
         .unwrap();
@@ -2123,10 +2332,12 @@ async fn idle_shutdown_is_bounded_and_removes_state() {
 #[tokio::test]
 async fn second_instance_on_the_same_config_exits_without_touching_the_running_core() {
     let srv = TestServer::start(Options::default()).await;
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(srv.config_path())
         .arg("serve")
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .expect("second freeside instance should run and exit");
     assert!(!output.status.success());
@@ -2774,11 +2985,13 @@ async fn wireguard_status_and_doctor_read_only_probe() {
         .unwrap(),
     )
     .unwrap();
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
         .env("FREESIDE_TOOLS_DIR", tools.path())
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .unwrap();
     let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
@@ -2832,11 +3045,13 @@ async fn doctor_does_not_create_log_directory_when_log_file_is_null() {
         .unwrap(),
     )
     .unwrap();
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
         .env("HOME", home.path())
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .unwrap();
     let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
@@ -2877,11 +3092,13 @@ async fn doctor_recommends_valid_deps_install_command_when_splash_missing() {
         .unwrap(),
     )
     .unwrap();
+    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
         .env("HOME", home.path())
+        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .unwrap();
     let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
@@ -2917,7 +3134,8 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
 
     let catalog: Value = srv
         .client()
-        .get(format!("{}/v1/proxy/models", srv.base))
+        .get(format!("{}/v1/admin/models", srv.base))
+        .bearer_auth(&srv.management_token)
         .send()
         .await
         .unwrap()
@@ -2932,8 +3150,8 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
     // Add a new model.
     let added: Value = srv
         .client()
-        .post(format!("{}/v1/proxy/models", srv.base))
-        .header("X-Freeside-Action", "model-add")
+        .post(format!("{}/v1/admin/models", srv.base))
+        .bearer_auth(&srv.management_token)
         .json(&json!({
             "id": "owner/Model-C",
             "name": "Model-C",
@@ -2952,8 +3170,8 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
     // Rename keeps the stable key.
     let renamed: Value = srv
         .client()
-        .post(format!("{}/v1/proxy/models/{key_c}/rename", srv.base))
-        .header("X-Freeside-Action", "model-rename")
+        .patch(format!("{}/v1/admin/models/{key_c}", srv.base))
+        .bearer_auth(&srv.management_token)
         .json(&json!({"name": "Model-C Renamed"}))
         .send()
         .await
@@ -3012,8 +3230,8 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
     // Removing the default model requires an explicit new default.
     let res = srv
         .client()
-        .delete(format!("{}/v1/proxy/models/{key_a}", srv.base))
-        .header("X-Freeside-Action", "model-remove")
+        .delete(format!("{}/v1/admin/models/{key_a}", srv.base))
+        .bearer_auth(&srv.management_token)
         .json(&json!({}))
         .send()
         .await
@@ -3023,8 +3241,8 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
     // Removing a non-default model keeps the weights and leaves a tombstone.
     let res = srv
         .client()
-        .delete(format!("{}/v1/proxy/models/{key_c}", srv.base))
-        .header("X-Freeside-Action", "model-remove")
+        .delete(format!("{}/v1/admin/models/{key_c}", srv.base))
+        .bearer_auth(&srv.management_token)
         .json(&json!({}))
         .send()
         .await
@@ -3032,7 +3250,8 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
     assert_eq!(res.status(), 200);
     let catalog: Value = srv
         .client()
-        .get(format!("{}/v1/proxy/models", srv.base))
+        .get(format!("{}/v1/admin/models", srv.base))
+        .bearer_auth(&srv.management_token)
         .send()
         .await
         .unwrap()
@@ -3051,11 +3270,8 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
     // Deleting weights requires the explicit key confirmation.
     let res = srv
         .client()
-        .post(format!(
-            "{}/v1/proxy/models/{key_c}/delete-weights",
-            srv.base
-        ))
-        .header("X-Freeside-Action", "model-delete-weights")
+        .delete(format!("{}/v1/admin/models/{key_c}/weights", srv.base))
+        .bearer_auth(&srv.management_token)
         .json(&json!({"confirm": "wrong"}))
         .send()
         .await
@@ -3066,11 +3282,8 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
     // rejected (it is not a removed catalog slot).
     let res = srv
         .client()
-        .post(format!(
-            "{}/v1/proxy/models/{key_a}/delete-weights",
-            srv.base
-        ))
-        .header("X-Freeside-Action", "model-delete-weights")
+        .delete(format!("{}/v1/admin/models/{key_a}/weights", srv.base))
+        .bearer_auth(&srv.management_token)
         .json(&json!({"confirm": key_a}))
         .send()
         .await
@@ -3087,4 +3300,177 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
         .find(|event| event["event"] == "model.start")
         .expect("model.start log");
     assert_eq!(start["modelKey"], key_a);
+}
+
+#[tokio::test]
+async fn management_api_requires_bearer_and_removes_legacy_routes() {
+    let srv = TestServer::start(Options::default()).await;
+
+    let missing = srv
+        .client()
+        .get(format!("{}/v1/admin/models", srv.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 401);
+    let wrong = srv
+        .client()
+        .get(format!("{}/v1/admin/models", srv.base))
+        .bearer_auth("wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+    let valid = srv
+        .admin(reqwest::Method::GET, "/v1/admin/models")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid.status(), 200);
+    let catalog: Value = valid.json().await.unwrap();
+    let key = catalog["models"][1]["key"].as_str().unwrap();
+    let single = srv
+        .admin(reqwest::Method::GET, &format!("/v1/admin/models/{key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single.status(), 200);
+    let default = srv
+        .admin(
+            reqwest::Method::PUT,
+            &format!("/v1/admin/models/{key}/default"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(default.status(), 200);
+
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/proxy/models"),
+        (reqwest::Method::POST, "/v1/proxy/download"),
+        (reqwest::Method::POST, "/v1/proxy/switch"),
+    ] {
+        let response = srv
+            .client()
+            .request(method, format!("{}{path}", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            404,
+            "legacy route {path} must be removed"
+        );
+    }
+    // The OpenAI-compatible inference catalog remains public and unchanged.
+    let inference = srv
+        .client()
+        .get(format!("{}/v1/models", srv.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inference.status(), 200);
+
+    let log = std::fs::read_to_string(srv._dir.path().join("freeside.log")).unwrap();
+    assert!(
+        !log.contains(&srv.management_token),
+        "token must not be logged"
+    );
+}
+
+#[tokio::test]
+async fn wireguard_management_mutation_uses_bearer_auth() {
+    let srv = TestServer::start(Options {
+        wireguard: Some(json!({
+            "enabled": true,
+            "allowedCidrs": ["127.0.0.0/8"]
+        })),
+        ..Default::default()
+    })
+    .await;
+    let wg = srv.wg_base.clone().unwrap();
+
+    let missing = srv
+        .client()
+        .get(format!("{wg}/v1/admin/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 401);
+    let catalog = srv
+        .admin_on(&wg, reqwest::Method::GET, "/v1/admin/models")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(catalog.status(), 200);
+
+    let added = srv
+        .admin_on(&wg, reqwest::Method::POST, "/v1/admin/models")
+        .json(&json!({"id": "owner/Remote-C", "name": "Remote-C"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 201);
+}
+
+#[tokio::test]
+async fn management_listener_does_not_expose_inference() {
+    let srv = TestServer::start(Options {
+        management: Some(json!({"bind": "127.0.0.1"})),
+        ..Default::default()
+    })
+    .await;
+    let management = srv.management_base.clone().unwrap();
+
+    let catalog = srv
+        .admin_on(&management, reqwest::Method::GET, "/v1/admin/models")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(catalog.status(), 200);
+    let missing = srv
+        .client()
+        .get(format!("{management}/v1/admin/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 401);
+
+    for path in ["/health", "/v1/models", "/status"] {
+        let response = srv
+            .client()
+            .get(format!("{management}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "management listener exposed {path}");
+    }
+    let local_inference = srv
+        .client()
+        .get(format!("{}/v1/models", srv.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_inference.status(), 200);
+}
+
+#[tokio::test]
+async fn cli_models_list_uses_authenticated_management_api() {
+    let srv = TestServer::start(Options::default()).await;
+    let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
+        .arg("--config")
+        .arg(srv.config_path())
+        .args(["models", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "CLI models list failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Model-A"),
+        "unexpected CLI output: {stdout}"
+    );
 }

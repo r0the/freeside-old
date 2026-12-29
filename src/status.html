@@ -469,14 +469,14 @@
     }
     if (canControl && m.configured !== false) {
       if (state === 'checking' || state === 'downloading') {
-        html += `<div class="local-actions"><button class="small" data-cancel-model="${esc(m.name || m.id)}">Cancel</button></div>`;
+        html += `<div class="local-actions"><button class="small" data-cancel-model="${esc(m.modelKey || m.name || m.id)}">Cancel</button></div>`;
       } else if (state === 'cancelling') {
         html += '<div class="local-actions"><button class="small" disabled>Cancelling …</button></div>';
       } else if (state === 'finalizing') {
         html += '<div class="local-actions"><button class="small" disabled>Finalizing …</button></div>';
       } else if (state === 'unknown' || state === 'missing' || state === 'failed') {
         const label = state === 'failed' ? 'Retry' : 'Download';
-        html += `<div class="local-actions"><button class="small" data-download-model="${esc(m.name || m.id)}"${anyDownloading ? ' disabled title="Another download is running"' : ''}>${label}</button></div>`;
+        html += `<div class="local-actions"><button class="small" data-download-model="${esc(m.modelKey || m.name || m.id)}"${anyDownloading ? ' disabled title="Another download is running"' : ''}>${label}</button></div>`;
       }
     }
     return `<td class="local-cell">${html}</td>`;
@@ -918,12 +918,13 @@
     if (!cancelBtn || cancelBtn.disabled) return;
     const model = cancelBtn.dataset.cancelModel;
     if (!window.confirm(`Cancel the download of ${model}?`)) return;
+    const token = window.prompt('Management Bearer token (not saved):');
+    if (!token) return;
     cancelBtn.disabled = true;
     try {
-      const res = await fetch('/v1/proxy/download/cancel', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-freeside-action': 'cancel' },
-        body: JSON.stringify({ model }),
+      const res = await fetch(`/v1/admin/models/${encodeURIComponent(model)}/download`, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
@@ -946,12 +947,13 @@
     const model = btn.dataset.downloadModel;
     const activeOther = latestProxy && latestProxy.model && latestProxy.model !== model && Number(latestProxy.activeRequests) > 0;
     if (activeOther && !window.confirm(`Preparing ${model} may briefly stop the currently loaded model ${latestProxy.model}. Continue?`)) return;
+    const token = window.prompt('Management Bearer token (not saved):');
+    if (!token) return;
     btn.disabled = true;
     try {
-      const res = await fetch('/v1/proxy/download', {
+      const res = await fetch(`/v1/admin/models/${encodeURIComponent(model)}/download`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-freeside-action': 'download' },
-        body: JSON.stringify({ model }),
+        headers: { authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
