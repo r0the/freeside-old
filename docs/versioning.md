@@ -24,14 +24,13 @@ are not encoded in the Freeside version.
 
 ## Branch workflow
 
-- `main` is the only long-lived branch. Protect it on GitHub and merge changes
-  through pull requests with green CI; do not push directly to `main`.
-- Feature and fix work uses short-lived `feature/<name>` or `fix/<name>`
-  branches from the current `main`. Open a pull request to `main` and delete
-  the branch after it is merged.
+- `main` is the only long-lived branch. Feature and fix work uses short-lived
+  `feature/<name>` or `fix/<name>` branches from the current `main`.
+- Merge changes locally into `main`; pull requests are not used. Run the
+  relevant checks before merging and push `main` to `origin` when ready.
 - Releases do not need a separate release branch. Prepare the version bump and
-  changelog in a dedicated pull request to `main`; after the pull request is
-  merged, create the annotated release tag on `main`.
+  changelog locally, merge them into `main`, and create the annotated release
+  tag on the merged `main` commit.
 - Release tags are immutable. Hotfixes use a new patch version and tag rather
   than moving an existing tag.
 - Delete merged feature and fix branches locally and on GitHub, then prune
@@ -52,8 +51,8 @@ All runtime output derives from Cargo's `CARGO_PKG_VERSION`:
 - release artifacts created from the matching tag
 
 The local release script verifies that the current commit is tagged with the
-version in `Cargo.toml` before it builds or publishes anything, and rejects
-lightweight tags.
+version in `Cargo.toml` before it builds release artifacts, and rejects
+lightweight tags. Publication is handled separately in the GitHub web UI.
 
 ## Changelog
 
@@ -65,16 +64,16 @@ User-visible changes are collected under `## [Unreleased]` in
 ## Release checklist
 
 1. Ensure `main` is green and contains all changes for the release through
-   pull requests.
-2. Open a release pull request to `main` with the new version in `Cargo.toml`
-   and the updated `Cargo.lock` (for example by running `cargo check`).
-3. In that pull request, move the `Unreleased` changelog entries under the new
-   version and date, and update the comparison links.
-4. Run the checks from the README on the release pull request:
+   local merges.
+2. Prepare the new version in `Cargo.toml` and update `Cargo.lock` locally
+   (for example by running `cargo check`).
+3. Move the `Unreleased` changelog entries under the new version and date,
+   and update the comparison links.
+4. Run the checks from the README before merging:
    `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
    `cargo test`.
-5. Merge the release pull request into `main` and ensure `main` is green after
-   the merge. The release commit in the pull request uses a message such as
+5. Merge the release changes locally into `main` and ensure `main` is green
+   after the merge. The release commit uses a message such as
    `chore(release): vX.Y.Z`.
 6. Create an annotated tag on the merged `main` commit:
    ```sh
@@ -96,5 +95,5 @@ User-visible changes are collected under `## [Unreleased]` in
    `RELEASE_NOTES.md` as the release notes, upload the release archive and
    `SHA256SUMS`, and verify the published release and checksum file.
 
-Releases are built and published locally, not with GitHub Actions. `CI` runs
-formatting, Clippy, and tests for pull requests and pushes to `main`.
+Releases are built locally and published through the GitHub web UI, not with
+GitHub Actions. `CI` runs formatting, Clippy, and tests on pushes to `main`.
