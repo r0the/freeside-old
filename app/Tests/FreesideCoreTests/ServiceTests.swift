@@ -238,3 +238,60 @@ import Testing
     let resolved = BundledPayload.resolve(binary: binary, bundle: Bundle(path: dir.path) ?? .main)
     #expect(resolved?.standardizedFileURL == payload.standardizedFileURL)
 }
+
+@Test func helperOperationsUseTrustedHelperBinary() async throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("freeside-helper-binary-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let untrusted = dir.appendingPathComponent("untrusted-freeside")
+    let trusted = dir.appendingPathComponent("trusted-freeside")
+    let untrustedScript = """
+    #!/bin/sh
+    echo 'untrusted binary called' >&2
+    exit 97
+    """
+    let trustedScript = """
+    #!/bin/sh
+    cat >/dev/null
+    printf '%s\\n' '{"running":true,"mode":"client","clientId":"test-client"}'
+    """
+    try Data(untrustedScript.utf8).write(to: untrusted)
+    try Data(trustedScript.utf8).write(to: trusted)
+    for executable in [untrusted, trusted] {
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: executable.path)
+    }
+
+    let service = LocalService(
+        binary: FreesideBinary(url: untrusted),
+        helperBinary: FreesideBinary(url: trusted),
+        installURL: dir.appendingPathComponent("installed-freeside"),
+        configURL: dir.appendingPathComponent("config.json")
+    )
+    #expect(service.helperBinary?.url == trusted)
+
+    _ = try await service.installWireguardHelper()
+    _ = try await service.uninstallWireguardHelper()
+    let status = try await service.helperTunnelStatus()
+    #expect(status.running)
+    #expect(status.mode == "client")
+    _ = try await service.helperStopServerTunnel()
+
+    let request = WireguardClientTunnelRequest(
+        id: "test-client",
+        address: "10.0.0.2/32",
+        mtu: 1420,
+        privateKey: "private",
+        publicKey: "public",
+        presharedKey: nil,
+        endpoint: "example.com:51820",
+        allowedIps: ["10.0.0.0/24"],
+        keepalive: 25
+    )
+    _ = try await service.applyClientTunnel(request)
+    let id = UUID()
+    _ = try await service.stopClientTunnel(id: id)
+    _ = try await service.clientTunnelStatus(id: id)
+}

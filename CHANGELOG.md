@@ -9,6 +9,17 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+### Fixed
+
+- At server startup and before every model start, Freeside now detects an old or
+  foreign Splash instance listening on the configured Splash port and
+  terminates it (SIGTERM, escalating to SIGKILL) so the port is free for the
+  new per-process internal API key. A `401` from such an instance is logged as
+  `cleanup.splash_key_mismatch`; processes that are not recognizable as Splash
+  are left untouched and reported with `cleanup.foreign_port_unrecognized`.
+  A `401 authentication_error` from Splash during inference is now reported as
+  `splash.auth_rejected` instead of a generic `upstream_error`.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added

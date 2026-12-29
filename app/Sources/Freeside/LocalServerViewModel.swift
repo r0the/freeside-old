@@ -630,9 +630,12 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     private func enableRemoteAccess(_ service: LocalService) async throws -> Bool {
+        guard let helperBinary = service.helperBinary else {
+            throw FreesideError.configuration("Kein trusted WireGuard-Helper-Binary verfügbar.")
+        }
         // 1./2. Install or update the root helper and bundled tools when missing
         // or outdated. The helper requests administrator privileges once.
-        if WireguardHelperInstallation.needsInstall(binary: service.helperBinary) {
+        if WireguardHelperInstallation.needsInstall(binary: helperBinary) {
             wireguardMessage = "WireGuard wird installiert …"
             _ = try await service.installWireguardHelper()
             await loadState()
@@ -787,10 +790,8 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     var helperInstalled: Bool {
-        guard let binary else { return false }
-        return !WireguardHelperInstallation.needsInstall(
-            binary: service?.helperBinary ?? binary
-        )
+        guard let helperBinary = service?.helperBinary else { return false }
+        return !WireguardHelperInstallation.needsInstall(binary: helperBinary)
     }
 
     func refreshHelperTunnelStatus() async {
@@ -802,7 +803,10 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     private func ensureHelperReady(_ service: LocalService) async throws {
-        var ready = !WireguardHelperInstallation.needsInstall(binary: service.helperBinary)
+        guard let helperBinary = service.helperBinary else {
+            throw FreesideError.configuration("Kein trusted WireGuard-Helper-Binary verfügbar.")
+        }
+        var ready = !WireguardHelperInstallation.needsInstall(binary: helperBinary)
         if ready {
             do {
                 _ = try await service.helperTunnelStatus()

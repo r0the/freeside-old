@@ -278,22 +278,25 @@ public enum LocalServerVersion {
 
 public actor LocalService {
     private let binary: FreesideBinary
-    private nonisolated let helperBinaryValue: FreesideBinary
+    private nonisolated let helperBinaryValue: FreesideBinary?
     private let installURL: URL
     private let configURL: URL
     private let payloadURL: URL?
 
     public init(
         binary: FreesideBinary,
+        helperBinary: FreesideBinary? = nil,
         installURL: URL? = nil,
         configURL: URL? = nil,
         payloadURL: URL? = nil
     ) {
         self.binary = binary
-        if let bundled = Bundle.main.url(forResource: "freeside", withExtension: nil) {
+        if let helperBinary {
+            self.helperBinaryValue = helperBinary
+        } else if let bundled = Bundle.main.url(forResource: "freeside", withExtension: nil) {
             self.helperBinaryValue = FreesideBinary(url: bundled)
         } else {
-            self.helperBinaryValue = binary
+            self.helperBinaryValue = nil
         }
         self.installURL = installURL ?? FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -304,12 +307,20 @@ public actor LocalService {
         self.payloadURL = payloadURL ?? BundledPayload.resolve(binary: binary)
     }
 
-    /// The embedded server binary is the only binary used for privileged
-    /// helper installation. Environment/PATH-selected development binaries
-    /// remain available for normal server management, but cannot select the
-    /// code that runs with administrator privileges.
-    nonisolated public var helperBinary: FreesideBinary {
+    /// The trusted binary used for privileged helper installation and the
+    /// secret-bearing helper bridge. If neither an explicit helper binary nor
+    /// a bundled binary is available, helper operations fail closed instead of
+    /// falling back to an environment/PATH-selected server binary.
+    nonisolated public var helperBinary: FreesideBinary? {
         helperBinaryValue
+    }
+
+    private func helperExecutable() throws -> URL {
+        guard let helperBinary else {
+            throw FreesideError.configuration(
+                "Für WireGuard-Helper-Operationen wird ein trusted Binary im App-Bundle oder eine explizite Helper-Binary-Konfiguration benötigt.")
+        }
+        return helperBinary.url
     }
 
     public func version() async throws -> String {
@@ -402,7 +413,7 @@ public actor LocalService {
     /// Installs the root WireGuard helper via a one-time macOS admin prompt.
     public func installWireguardHelper() async throws -> String {
         let result = try await run(
-            helperBinary.url, arguments: ["wireguard-helper", "install"], timeout: 180)
+            try helperExecutable(), arguments: ["wireguard-helper", "install"], timeout: 180)
         guard result.exitCode == 0 else {
             throw FreesideError.unreachable(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
@@ -411,7 +422,7 @@ public actor LocalService {
 
     public func uninstallWireguardHelper() async throws -> String {
         let result = try await run(
-            helperBinary.url, arguments: ["wireguard-helper", "uninstall"], timeout: 180)
+            try helperExecutable(), arguments: ["wireguard-helper", "uninstall"], timeout: 180)
         guard result.exitCode == 0 else {
             throw FreesideError.unreachable(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
@@ -420,13 +431,13 @@ public actor LocalService {
 
     public func helperTunnelStatus() async throws -> HelperTunnelStatus {
         let result = try await run(
-            binary.url, arguments: ["wireguard-helper", "status"], timeout: 10)
+            try helperExecutable(), arguments: ["wireguard-helper", "status"], timeout: 10)
         return try decodeHelperStatus(result)
     }
 
     public func helperStopServerTunnel() async throws -> HelperTunnelStatus {
         let result = try await run(
-            binary.url, arguments: ["wireguard-helper", "stop-server"], timeout: 10)
+            try helperExecutable(), arguments: ["wireguard-helper", "stop-server"], timeout: 10)
         return try decodeHelperStatus(result)
     }
 
@@ -438,14 +449,14 @@ public actor LocalService {
         let encoder = JSONEncoder()
         let payload = try encoder.encode(request)
         let result = try await run(
-            binary.url, arguments: ["wireguard-helper", "client-apply"],
+            try helperExecutable(), arguments: ["wireguard-helper", "client-apply"],
             stdin: payload, timeout: 30)
         return try decodeHelperStatus(result)
     }
 
     public func stopClientTunnel(id: UUID) async throws -> HelperTunnelStatus {
         let result = try await run(
-            binary.url,
+            try helperExecutable(),
             arguments: ["wireguard-helper", "client-stop", "--id", id.uuidString],
             timeout: 15)
         return try decodeHelperStatus(result)
@@ -453,7 +464,7 @@ public actor LocalService {
 
     public func clientTunnelStatus(id: UUID) async throws -> HelperTunnelStatus {
         let result = try await run(
-            binary.url,
+            try helperExecutable(),
             arguments: ["wireguard-helper", "client-status", "--id", id.uuidString],
             timeout: 10)
         return try decodeHelperStatus(result)

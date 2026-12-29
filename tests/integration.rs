@@ -95,6 +95,7 @@ struct TestServer {
     _dir: TempDir,
     client: reqwest::Client,
     management_token: String,
+    foreign: Option<Child>,
 }
 
 fn free_port() -> u16 {
@@ -123,6 +124,11 @@ struct Options {
     default_args: Vec<String>,
     record_headers: bool,
     bundled_splash: bool,
+    /// Start a foreign fake Splash with a different API key on the configured
+    /// Splash port before Freeside starts. Freeside must terminate it.
+    foreign_splash: bool,
+    /// Overrides the automatically chosen Splash port.
+    splash_port: Option<u16>,
     tools_dir: Option<std::path::PathBuf>,
 }
 
@@ -143,6 +149,8 @@ impl Default for Options {
             default_args: Vec::new(),
             record_headers: false,
             bundled_splash: false,
+            foreign_splash: false,
+            splash_port: None,
             tools_dir: None,
         }
     }
@@ -162,7 +170,7 @@ impl TestServer {
         let helper = FakeHelper::start(dir.path());
         let helper_socket = helper.socket.clone();
         let listen_port = free_port();
-        let splash_port = free_port();
+        let splash_port = opts.splash_port.unwrap_or_else(free_port);
         let wg_port = free_port();
         let management_port = free_port();
         let splash_command = if opts.bundled_splash {
@@ -248,6 +256,35 @@ impl TestServer {
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
         let runtime_dir = dir.path().join("splash-runtime");
         std::fs::create_dir_all(&runtime_dir).unwrap();
+        let mut foreign = None;
+        if opts.foreign_splash {
+            // A leftover Splash instance from an earlier Freeside process uses
+            // a different internal API key. It must be replaced at startup.
+            let mut command = Command::new(env!("CARGO_BIN_EXE_fake_splash"));
+            command
+                .args([
+                    "serve",
+                    "--model",
+                    "owner/Model-A",
+                    "--port",
+                    &splash_port.to_string(),
+                ])
+                .env("SPLASH_API_KEY", "foreign-test-key")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = command.spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if std::net::TcpStream::connect(("127.0.0.1", splash_port)).is_ok() {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    panic!("foreign splash did not start on port {splash_port}");
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            foreign = Some(child);
+        }
         let mut child_cmd = isolated_freeside_command(dir.path());
         child_cmd
             .arg("--config")
@@ -287,6 +324,7 @@ impl TestServer {
             _dir: dir,
             client,
             management_token: String::new(),
+            foreign,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -408,6 +446,12 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
+        if let Some(foreign) = self.foreign.as_mut()
+            && matches!(foreign.try_wait(), Ok(None))
+        {
+            let _ = foreign.kill();
+            let _ = foreign.wait();
+        }
         if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }
@@ -1506,6 +1550,37 @@ async fn spooled_rewritten_request_forwards_exact_content_length() {
 }
 
 #[tokio::test]
+async fn invalid_spooled_json_rewrite_uses_actual_content_length() {
+    let srv = TestServer::start(Options {
+        max_body_bytes: Some("4M".into()),
+        record_headers: true,
+        ..Default::default()
+    })
+    .await;
+    let body = format!(
+        "{{\"model\":\"A Alias\",\"pad\":\"{}\",}}",
+        "p".repeat(600 * 1024)
+    );
+    let res = srv
+        .client()
+        .post(format!("{}/v1/chat/completions", srv.base))
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let event = srv.recorded_request("POST", "/v1/chat/completions");
+    let forwarded_len = event["bodyLen"].as_u64().unwrap();
+    assert_ne!(forwarded_len as usize, body.len());
+    assert_eq!(
+        recorded_header_values(&event, "content-length"),
+        vec![forwarded_len.to_string()]
+    );
+}
+
+#[tokio::test]
 async fn forwarded_response_routes_use_same_header_allowlist() {
     let opts = Options {
         record_headers: true,
@@ -2288,6 +2363,60 @@ async fn shutdown_cancels_slow_start_and_queued_requests() {
         !process_alive(splash_pid),
         "slow-start Splash child still alive"
     );
+}
+
+#[tokio::test]
+async fn startup_replaces_foreign_splash_with_mismatched_key() {
+    let mut srv = TestServer::start(Options {
+        foreign_splash: true,
+        ..Default::default()
+    })
+    .await;
+    let foreign_pid = srv.foreign.as_ref().unwrap().id() as i32;
+    // Freeside must have terminated the foreign instance during startup.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let exited = srv.foreign.as_mut().unwrap().try_wait().unwrap().is_some();
+        if exited {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("foreign splash {foreign_pid} was not terminated at startup");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!process_alive(foreign_pid));
+
+    // The server starts its own Splash instance with its own key.
+    let res = srv.chat("a", json!({})).await;
+    assert_eq!(res.status(), 200);
+    let log = std::fs::read_to_string(srv._dir.path().join("freeside.log")).unwrap();
+    assert!(
+        log.contains("cleanup.splash_key_mismatch"),
+        "expected a key-mismatch log event, got: {log}"
+    );
+}
+
+#[tokio::test]
+async fn startup_leaves_unrecognized_port_owner_untouched() {
+    let port = free_port();
+    // A non-Splash process owns the configured Splash port. Freeside must not
+    // kill it and must report a clear error instead of starting against it.
+    let _listener = StdTcpListener::bind(("127.0.0.1", port)).unwrap();
+    let srv = TestServer::start(Options {
+        splash_port: Some(port),
+        ..Default::default()
+    })
+    .await;
+    let res = srv.chat("a", json!({})).await;
+    assert_ne!(res.status(), 200);
+    let log = std::fs::read_to_string(srv._dir.path().join("freeside.log")).unwrap();
+    assert!(
+        log.contains("cleanup.foreign_port_unrecognized"),
+        "expected an unrecognized-port-owner log event, got: {log}"
+    );
+    // The foreign listener is still bound.
+    assert!(StdTcpListener::bind(("127.0.0.1", port)).is_err());
 }
 
 #[tokio::test]

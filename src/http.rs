@@ -1396,18 +1396,24 @@ impl FinishGuard {
                 mgr.update_metrics(id, patch).await;
             }
             let outcome = if success { "ok" } else { "error" };
-            mgr.finish_request(
-                id,
-                status,
-                outcome,
-                if success {
-                    None
-                } else {
-                    Some("upstream_error".into())
-                },
-                None,
-            )
-            .await;
+            // A 401 from Splash means the instance rejected Freeside's internal
+            // API key (a foreign instance with a different key). Report it as
+            // its own error code instead of a generic upstream failure.
+            let (error_code, error_message) = if success {
+                (None, None)
+            } else if status == Some(401) {
+                (
+                    Some("splash.auth_rejected".to_string()),
+                    Some(
+                        "Splash rejected Freeside's internal API key (HTTP 401 authentication_error); the running Splash instance was started with a different key"
+                            .to_string(),
+                    ),
+                )
+            } else {
+                (Some("upstream_error".to_string()), None)
+            };
+            mgr.finish_request(id, status, outcome, error_code, error_message)
+                .await;
         });
     }
 

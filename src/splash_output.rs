@@ -707,10 +707,15 @@ fn extract_percent(text: &str) -> Option<f64> {
     let idx = text.find('%')?;
     let prefix = &text[..idx];
     let start = prefix
-        .rfind(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',' || c == '+' || c == '-'))
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, c)| {
+            let c = *c;
+            !(c.is_ascii_digit() || matches!(c, '.' | ',' | '+' | '-'))
+        })
+        .map(|(index, c)| index + c.len_utf8())
         .unwrap_or(0);
-    let value = parse_number(prefix[start..].trim())?;
+    let value = parse_number(prefix.get(start..)?.trim())?;
     (value >= 0.0).then_some(value)
 }
 
@@ -742,8 +747,11 @@ fn parse_loading_line(text: &str) -> Option<SplashEvent> {
     let rest = rest.trim_start_matches(|c: char| {
         c.is_whitespace() || matches!(c, '·' | ':' | '-' | '—' | '–')
     });
-    let rest = if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("model") {
-        let after = &rest[5..];
+    let rest = if rest
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("model"))
+    {
+        let after = rest.get(5..)?;
         after
             .strip_prefix(' ')
             .or_else(|| after.strip_prefix(':'))
@@ -767,8 +775,12 @@ fn parse_warming_up(text: &str) -> Option<(u64, u64)> {
     let rest = rest.trim_start_matches(|c: char| {
         c.is_whitespace() || matches!(c, '·' | ':' | '-' | '—' | '–')
     });
-    let rest = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("step") {
-        rest[4..].trim_start_matches(|c: char| c.is_whitespace() || c == ':')
+    let rest = if rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("step"))
+    {
+        rest.get(4..)?
+            .trim_start_matches(|c: char| c.is_whitespace() || c == ':')
     } else {
         rest
     };
@@ -1169,6 +1181,33 @@ mod tests {
             }
         );
         assert!(parse_download_line("12:34:56 Downloading owner/model: 0.50 of 2.00 GB").is_none());
+    }
+
+    #[test]
+    fn extract_percent_handles_unicode_before_marker() {
+        assert_eq!(extract_percent("0.5 of 2 GB é%"), None);
+        assert_eq!(extract_percent("0.5 of 2 GB 😀%"), None);
+        assert_eq!(extract_percent("0.5 of 2 GB (25%)"), Some(25.0));
+        assert!(matches!(
+            parse_download_line("Downloading owner/model: 0.5 of 2 GB é%"),
+            Some(SplashEvent::DownloadProgress { percent: None, .. })
+        ));
+    }
+
+    #[test]
+    fn loading_parser_handles_unicode_without_panicking() {
+        assert_eq!(
+            parse_loading_line("Loading 😀é"),
+            Some(SplashEvent::Loading {
+                model: Some("😀é".into())
+            })
+        );
+    }
+
+    #[test]
+    fn warming_up_parser_handles_unicode_without_panicking() {
+        assert_eq!(parse_warming_up("Warming up é😀"), None);
+        assert_eq!(parse_warming_up("Warming up é😀/2"), None);
     }
 
     #[test]

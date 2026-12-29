@@ -92,6 +92,13 @@ impl Manager {
             prep_pid: AtomicI32::new(0),
         });
         mgr.cleanup_stale().await;
+        if let Err(message) = mgr.cleanup_foreign_splash().await {
+            mgr.logger.warn(
+                "cleanup.foreign_splash_failed",
+                &message,
+                serde_json::Map::new(),
+            );
+        }
         let scheduler_mgr = mgr.clone();
         tokio::spawn(async move {
             scheduler_mgr.scheduler_loop().await;

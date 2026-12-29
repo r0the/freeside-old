@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use tempfile::TempPath;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 /// Request bodies up to this size stay in memory; larger bodies are spooled
@@ -336,27 +336,42 @@ impl ReceivedRequest {
                 }
             }
             ReceivedBody::Spool(spool) => {
-                let rewriter = rewrite_to.map(|to| {
+                let (file, path, len, rewriter) = if let Some(to) = rewrite_to {
                     let quoted_len = serde_json::to_string(to).map(|s| s.len()).unwrap_or(0);
-                    let new_len = self
-                        .scan
-                        .rewritten_len(spool.len, quoted_len)
-                        .unwrap_or(spool.len);
-                    (JsonModelRewriter::replace_all(to), new_len)
-                });
-                let len = rewriter.as_ref().map(|(_, l)| *l).unwrap_or(spool.len);
-                let path: &Path = spool.path.as_ref();
-                let file = tokio::fs::File::open(path).await.map_err(|e| {
-                    ApiError::new(
-                        500,
-                        "internal_error",
-                        format!("could not reopen request body spool: {e}"),
-                    )
-                })?;
+                    if let Some(len) = self.scan.rewritten_len(spool.len, quoted_len) {
+                        let path: &Path = spool.path.as_ref();
+                        let file = tokio::fs::File::open(path).await.map_err(|e| {
+                            ApiError::new(
+                                500,
+                                "internal_error",
+                                format!("could not reopen request body spool: {e}"),
+                            )
+                        })?;
+                        (
+                            file,
+                            spool.path,
+                            len,
+                            Some(JsonModelRewriter::replace_all(to)),
+                        )
+                    } else {
+                        let (file, path, len) = rewrite_spool(&spool.path, to).await?;
+                        (file, path, len, None)
+                    }
+                } else {
+                    let path: &Path = spool.path.as_ref();
+                    let file = tokio::fs::File::open(path).await.map_err(|e| {
+                        ApiError::new(
+                            500,
+                            "internal_error",
+                            format!("could not reopen request body spool: {e}"),
+                        )
+                    })?;
+                    (file, spool.path, spool.len, None)
+                };
                 let state = FileBodyState {
                     file,
-                    _path: spool.path,
-                    rewriter: rewriter.map(|(r, _)| r),
+                    _path: path,
+                    rewriter,
                     done: false,
                 };
                 let stream = futures_util::stream::unfold(state, |mut state| async move {
@@ -511,6 +526,61 @@ fn create_spool() -> std::io::Result<(tokio::fs::File, TempPath)> {
         .tempfile_in(std::env::temp_dir())?;
     let (std_file, path) = named.into_parts();
     Ok((tokio::fs::File::from_std(std_file), path))
+}
+
+/// Rewrites a spooled body into a new private temporary file and returns the
+/// file together with its actual byte length. This keeps the forwarded body
+/// and its Content-Length consistent even when the request scan is invalid or
+/// disabled.
+async fn rewrite_spool(
+    path: &Path,
+    to: &str,
+) -> Result<(tokio::fs::File, TempPath, usize), ApiError> {
+    let mut input = tokio::fs::File::open(path).await.map_err(|e| {
+        ApiError::new(
+            500,
+            "internal_error",
+            format!("could not reopen request body spool: {e}"),
+        )
+    })?;
+    let (mut output, output_path) = tokio::task::spawn_blocking(create_spool)
+        .await
+        .map_err(|err| spool_io_error(std::io::Error::other(err)))?
+        .map_err(spool_io_error)?;
+    let mut rewriter = JsonModelRewriter::replace_all(to);
+    let mut len = 0usize;
+
+    loop {
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = input.read(&mut buf).await.map_err(spool_io_error)?;
+        if n == 0 {
+            break;
+        }
+        buf.truncate(n);
+        let mut out = Vec::new();
+        rewriter.feed(&buf, &mut out);
+        if !out.is_empty() {
+            output.write_all(&out).await.map_err(spool_io_error)?;
+            len = len.checked_add(out.len()).ok_or_else(|| {
+                ApiError::new(500, "internal_error", "rewritten request body is too large")
+            })?;
+        }
+    }
+
+    let mut out = Vec::new();
+    rewriter.finish(&mut out);
+    if !out.is_empty() {
+        output.write_all(&out).await.map_err(spool_io_error)?;
+        len = len.checked_add(out.len()).ok_or_else(|| {
+            ApiError::new(500, "internal_error", "rewritten request body is too large")
+        })?;
+    }
+    output.flush().await.map_err(spool_io_error)?;
+    output
+        .seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(spool_io_error)?;
+    Ok((output, output_path, len))
 }
 
 #[cfg(test)]

@@ -88,27 +88,144 @@ impl Manager {
                     ),
                     Logger::with_fields(vec![("pid", json!(pid)), ("port", json!(port))]),
                 );
-                let signal = |sig: i32| unsafe {
-                    if pgid == Some(pid) {
-                        libc::kill(-pid, sig);
-                    } else {
-                        libc::kill(pid, sig);
-                    }
-                };
-                signal(libc::SIGTERM);
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < deadline && is_alive(pid) {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                if is_alive(pid) {
-                    signal(libc::SIGKILL);
-                    let deadline2 = Instant::now() + Duration::from_secs(2);
-                    while Instant::now() < deadline2 && is_alive(pid) {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
+                terminate_pid_tree(pid, pgid).await;
                 let _ = tokio::fs::remove_file(&sf).await;
             }
+        }
+    }
+
+    /// Terminates an old or foreign Splash instance that is listening on the
+    /// configured Splash port. A previous Freeside process generates a new
+    /// internal API key on every start, so a Splash instance left behind by an
+    /// earlier process always rejects our key with `401 authentication_error`.
+    /// Starting our own child against such an instance can never work, so the
+    /// foreign instance is terminated and the port is freed instead.
+    ///
+    /// Processes that are not recognizable as Splash are never killed; the
+    /// caller gets an error message instead.
+    pub(super) async fn cleanup_foreign_splash(&self) -> Result<(), String> {
+        let port = self.cfg.splash.port;
+        let pids = listener_pids(port).await;
+        if pids.is_empty() {
+            return Ok(());
+        }
+        let own_serving = self.serving_pid.load(Ordering::Acquire);
+        let own_prep = self.prep_pid.load(Ordering::Acquire);
+        let child_pid = {
+            let guard = self.child.lock().await;
+            guard
+                .as_ref()
+                .and_then(|child| child.id())
+                .map(|pid| pid as i32)
+                .unwrap_or(0)
+        };
+        for pid in pids {
+            // Our own child or preparation process is managed by the normal
+            // lifecycle (stop_current/terminate_process_group).
+            if pid == own_serving || pid == own_prep || pid == child_pid {
+                continue;
+            }
+            let (command, pgid) = tokio::task::spawn_blocking(move || {
+                (process_command_line(pid), process_group_id(pid))
+            })
+            .await
+            .unwrap_or((None, None));
+            if !looks_like_splash_command(command.as_deref().unwrap_or_default()) {
+                let message = format!(
+                    "Splash port {port} is already in use by PID {pid}, but that process is not a recognized Splash instance; it was left untouched"
+                );
+                self.logger.warn(
+                    "cleanup.foreign_port_unrecognized",
+                    &message,
+                    Logger::with_fields(vec![("pid", json!(pid)), ("port", json!(port))]),
+                );
+                return Err(message);
+            }
+            let probe = self.probe_splash_key(port).await;
+            match probe {
+                SplashKeyProbe::Mismatch => {
+                    self.logger.warn(
+                        "cleanup.splash_key_mismatch",
+                        &format!(
+                            "Splash on port {port} (PID {pid}) rejected Freeside's internal API key with 401 authentication_error; terminating the foreign instance"
+                        ),
+                        Logger::with_fields(vec![
+                            ("pid", json!(pid)),
+                            ("port", json!(port)),
+                            ("keyMismatch", json!(true)),
+                        ]),
+                    );
+                }
+                SplashKeyProbe::Responded(status) => {
+                    self.logger.warn(
+                        "cleanup.foreign_splash",
+                        &format!(
+                            "found foreign Splash instance on port {port} (PID {pid}, /ready status {status}); terminating it"
+                        ),
+                        Logger::with_fields(vec![("pid", json!(pid)), ("port", json!(port))]),
+                    );
+                }
+                SplashKeyProbe::Unreachable => {
+                    // The port may have been released between the listener
+                    // check and the probe.
+                    if listener_pids(port).await.is_empty() {
+                        continue;
+                    }
+                    self.logger.warn(
+                        "cleanup.foreign_splash",
+                        &format!(
+                            "found foreign Splash instance on port {port} (PID {pid}); terminating it"
+                        ),
+                        Logger::with_fields(vec![("pid", json!(pid)), ("port", json!(port))]),
+                    );
+                }
+            }
+            let dead = terminate_pid_tree(pid, pgid).await;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && !listener_pids(port).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !listener_pids(port).await.is_empty() {
+                let message =
+                    format!("could not free Splash port {port} after terminating PID {pid}");
+                self.logger.error(
+                    "cleanup.foreign_port_stuck",
+                    &message,
+                    Logger::with_fields(vec![("pid", json!(pid)), ("port", json!(port))]),
+                );
+                return Err(message);
+            }
+            if !dead {
+                self.logger.warn(
+                    "cleanup.foreign_splash_still_alive",
+                    &format!("PID {pid} is still alive after termination signals"),
+                    Logger::with_fields(vec![("pid", json!(pid)), ("port", json!(port))]),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Probes `/ready` on the Splash port with Freeside's internal API key so a
+    /// key mismatch of a foreign instance is distinguishable from a compatible
+    /// one.
+    async fn probe_splash_key(&self, port: u16) -> SplashKeyProbe {
+        let url = format!("http://127.0.0.1:{port}/ready");
+        let request = self
+            .client
+            .get(url)
+            .timeout(Duration::from_millis(500))
+            .bearer_auth(&self.cfg.splash.api_key);
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                if status == 401 {
+                    SplashKeyProbe::Mismatch
+                } else {
+                    SplashKeyProbe::Responded(status)
+                }
+            }
+            Err(_) => SplashKeyProbe::Unreachable,
         }
     }
 
@@ -199,6 +316,30 @@ impl Manager {
             }
             inner.begin_serving(model_key, &model.name, &model.id)
         };
+        // A foreign Splash instance left behind by an earlier Freeside process
+        // (or started manually) would reject Freeside's per-process internal
+        // API key. Free the port before spawning our own child.
+        if let Err(message) = self.cleanup_foreign_splash().await {
+            if self.shutdown_phase().is_shutting_down() {
+                return Err(StartFailure::Shutdown);
+            }
+            let elapsed = started.elapsed().as_millis() as u64;
+            {
+                let mut inner = self.inner.lock().await;
+                inner.mark_start_failed(
+                    model_key,
+                    &model.key,
+                    &model.name,
+                    &model.id,
+                    &message,
+                    elapsed,
+                    &started_at,
+                    false,
+                );
+            }
+            self.log_start_failure(model_key, &message, elapsed, false);
+            return Err(StartFailure::Message(message));
+        }
         let spawned = tokio::task::spawn_blocking(move || cmd.spawn())
             .await
             .map_err(std::io::Error::other)
@@ -807,6 +948,78 @@ fn process_group_id(pid: i32) -> Option<i32> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+/// PIDs listening on the given TCP port, read via `lsof`. An empty list means
+/// the port is free (or `lsof` is unavailable).
+async fn listener_pids(port: u16) -> Vec<i32> {
+    tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new("lsof")
+            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                parse_listener_pids(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => Vec::new(),
+        }
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn parse_listener_pids(output: &str) -> Vec<i32> {
+    output
+        .lines()
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .filter(|pid| *pid > 1)
+        .collect()
+}
+
+/// Conservative classification: only terminate processes that clearly belong
+/// to a Splash server (bundled runtime path or `fake_splash` plus a serve
+/// invocation). Anything else is left untouched.
+fn looks_like_splash_command(command: &str) -> bool {
+    let lower = command.to_lowercase();
+    if !lower.contains("splash") {
+        return false;
+    }
+    lower.contains("serve") || lower.contains("server.server")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplashKeyProbe {
+    /// The instance answered `401` to Freeside's internal API key.
+    Mismatch,
+    /// The instance answered with another status code.
+    Responded(u16),
+    /// No HTTP response; the port may have been released in the meantime.
+    Unreachable,
+}
+
+/// Terminates a foreign process (and its process group when it leads one) with
+/// SIGTERM, escalating to SIGKILL. Returns whether the process is gone.
+async fn terminate_pid_tree(pid: i32, pgid: Option<i32>) -> bool {
+    let signal = |sig: i32| unsafe {
+        if pgid == Some(pid) {
+            libc::kill(-pid, sig);
+        } else {
+            libc::kill(pid, sig);
+        }
+    };
+    signal(libc::SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && is_alive(pid) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if is_alive(pid) {
+        signal(libc::SIGKILL);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && is_alive(pid) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    !is_alive(pid)
+}
+
 pub(super) async fn terminate_process_group(child: &mut Child) {
     let pid = child.id();
     if let Some(pid) = pid {
@@ -833,6 +1046,29 @@ pub(super) async fn terminate_process_group(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splash_command_classification_is_conservative() {
+        assert!(looks_like_splash_command(
+            "/opt/Freeside/runtime/splash/1.9.3/engine/splash serve-native /models/x auto --port 8001"
+        ));
+        assert!(looks_like_splash_command(
+            "/opt/Freeside/runtime/splash/1.9.3/python/bin/python3 -u -P -m server.server /models/x"
+        ));
+        assert!(looks_like_splash_command(
+            "/target/debug/fake_splash serve --offline --model unsloth/x --port 8001"
+        ));
+        assert!(!looks_like_splash_command("nginx: master process"));
+        assert!(!looks_like_splash_command("python3 -m http.server 8001"));
+        assert!(!looks_like_splash_command(""));
+    }
+
+    #[test]
+    fn listener_pid_parsing_ignores_garbage() {
+        assert_eq!(parse_listener_pids("3780\n3783\n"), vec![3780, 3783]);
+        assert_eq!(parse_listener_pids(""), Vec::<i32>::new());
+        assert_eq!(parse_listener_pids(" 42 \nnot-a-pid\n1\n"), vec![42]);
+    }
 
     #[test]
     fn write_state_creates_a_private_file() {
