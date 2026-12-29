@@ -102,6 +102,15 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+fn isolated_freeside_command(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_freeside"));
+    command.env(
+        "FREESIDE_WIREGUARD_HELPER_SOCKET",
+        dir.join("wireguard-helper.sock"),
+    );
+    command
+}
+
 struct Options {
     models: Value,
     max_body_bytes: Option<String>,
@@ -239,7 +248,7 @@ impl TestServer {
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
         let runtime_dir = dir.path().join("splash-runtime");
         std::fs::create_dir_all(&runtime_dir).unwrap();
-        let mut child_cmd = Command::new(env!("CARGO_BIN_EXE_freeside"));
+        let mut child_cmd = isolated_freeside_command(dir.path());
         child_cmd
             .arg("--config")
             .arg(&cfg_path)
