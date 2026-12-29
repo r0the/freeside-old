@@ -2,6 +2,7 @@
   "listen": {
     "port": 8000
   },
+  "management": {},
   "wireguard": {
     "enabled": false,
     "bind": "0.0.0.0",

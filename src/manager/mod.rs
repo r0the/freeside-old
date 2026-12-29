@@ -348,6 +348,10 @@ mod tests {
         Arc::new(Config {
             config_path: dir.join("config.json"),
             listen: ListenConfig { port: 0 },
+            management: crate::config::ManagementConfig {
+                bind: None,
+                port: 8002,
+            },
             wireguard: WireguardConfig {
                 enabled: false,
                 bind: "127.0.0.1".into(),

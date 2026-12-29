@@ -2,3 +2,4 @@
 /freeside
 *.swp
 .DS_Store
+management-token

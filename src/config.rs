@@ -31,6 +31,22 @@ fn default_listen_port() -> u16 {
     8000
 }
 
+fn default_management_port() -> u16 {
+    8002
+}
+
+/// Optional, management-only listener for local-network clients. If `bind` is
+/// absent no additional listener is started. The regular inference listener
+/// remains loopback-only.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagementFile {
+    #[serde(default)]
+    pub bind: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireguardPeerFile {
@@ -177,6 +193,8 @@ pub struct ConfigFile {
     #[serde(default)]
     pub listen: ListenConfig,
     #[serde(default)]
+    pub management: Option<ManagementFile>,
+    #[serde(default)]
     pub wireguard: Option<WireguardConfigFile>,
     #[serde(default)]
     pub wireguard_admin: Option<WireguardAdminFile>,
@@ -248,6 +266,7 @@ impl DependenciesConfig {
 pub struct Config {
     pub config_path: PathBuf,
     pub listen: ListenConfig,
+    pub management: ManagementConfig,
     pub wireguard: WireguardConfig,
     pub wireguard_admin: WireguardAdminConfig,
     pub splash: SplashConfig,
@@ -256,6 +275,13 @@ pub struct Config {
     pub ddns: DdnsConfig,
     pub dependencies: DependenciesConfig,
     pub catalog: Catalog,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagementConfig {
+    /// `None` disables the additional management-only listener.
+    pub bind: Option<String>,
+    pub port: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -562,6 +588,34 @@ impl Config {
             .map(|s| Cidr4::parse(s))
             .collect::<Result<Vec<_>>>()?;
 
+        let management_file = cfg.management.clone().unwrap_or_default();
+        let management = match management_file.bind.as_deref().map(str::trim) {
+            Some("") => bail!("management.bind must be a non-empty string when set"),
+            Some(bind) => {
+                validate_bind_host(bind)?;
+                let port = management_file.port.unwrap_or_else(default_management_port);
+                if port == 0 {
+                    bail!("management.port must be between 1 and 65535");
+                }
+                if port == cfg.listen.port || port == cfg.splash.port || port == wg_file.port {
+                    bail!("management.port must differ from the other HTTP listeners");
+                }
+                ManagementConfig {
+                    bind: Some(bind.to_string()),
+                    port,
+                }
+            }
+            None => {
+                if management_file.port.is_some() {
+                    bail!("management.bind must be set when management.port is configured");
+                }
+                ManagementConfig {
+                    bind: None,
+                    port: default_management_port(),
+                }
+            }
+        };
+
         let interface = match wg_file.interface.as_deref().map(str::trim) {
             Some(value) if !value.is_empty() => {
                 if value.len() > 32 || value.chars().any(|c| c.is_whitespace()) {
@@ -650,6 +704,7 @@ impl Config {
         Ok(Self {
             config_path,
             listen: cfg.listen,
+            management,
             wireguard: WireguardConfig {
                 enabled: wg_file.enabled,
                 bind: wg_file.bind,
@@ -993,6 +1048,36 @@ mod tests {
         assert_eq!(cfg.dependencies.splash_dir, expand_home("~/tmp/splash"));
         assert_eq!(cfg.max_body_bytes, 64 * 1024 * 1024);
         assert_eq!(cfg.shutdown.grace_ms, 5000);
+    }
+
+    #[test]
+    fn management_listener_is_opt_in_and_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut value = serde_json::json!({
+            "splash": {"port": 9001, "stateFile": dir.path().join("state.json")},
+            "listen": {"port": 9000},
+            "models": [{"name": "A", "id": "owner/A"}]
+        });
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.management.bind, None);
+
+        value["management"] = serde_json::json!({"bind": "0.0.0.0", "port": 9002});
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.management.bind.as_deref(), Some("0.0.0.0"));
+        assert_eq!(cfg.management.port, 9002);
+
+        for invalid in [
+            serde_json::json!({"port": 9002}),
+            serde_json::json!({"bind": "0.0.0.0", "port": 0}),
+            serde_json::json!({"bind": "0.0.0.0", "port": 9000}),
+        ] {
+            value["management"] = invalid;
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
     }
 
     #[test]
