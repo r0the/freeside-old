@@ -278,6 +278,7 @@ public enum LocalServerVersion {
 
 public actor LocalService {
     private let binary: FreesideBinary
+    private nonisolated let helperBinaryValue: FreesideBinary
     private let installURL: URL
     private let configURL: URL
     private let payloadURL: URL?
@@ -289,6 +290,11 @@ public actor LocalService {
         payloadURL: URL? = nil
     ) {
         self.binary = binary
+        if let bundled = Bundle.main.url(forResource: "freeside", withExtension: nil) {
+            self.helperBinaryValue = FreesideBinary(url: bundled)
+        } else {
+            self.helperBinaryValue = binary
+        }
         self.installURL = installURL ?? FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Freeside/freeside")
@@ -302,11 +308,8 @@ public actor LocalService {
     /// helper installation. Environment/PATH-selected development binaries
     /// remain available for normal server management, but cannot select the
     /// code that runs with administrator privileges.
-    public var helperBinary: FreesideBinary {
-        if let bundled = Bundle.main.url(forResource: "freeside", withExtension: nil) {
-            return FreesideBinary(url: bundled)
-        }
-        return binary
+    nonisolated public var helperBinary: FreesideBinary {
+        helperBinaryValue
     }
 
     public func version() async throws -> String {
