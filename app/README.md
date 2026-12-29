@@ -3,8 +3,9 @@
 Native SwiftUI client for a freeside server.
 
 The app manages server profiles, polls `/health` and `/status?format=json`,
-and provides a dashboard (phase, model, uptime, requests, models, stats),
-server installation, service control, model control and a menu-bar extra.
+and provides separate activity and model views (phase, uptime, requests,
+models, stats), server installation, service control, model control and a
+menu-bar extra.
 
 ## Layout
 
@@ -16,9 +17,10 @@ server installation, service control, model control and a menu-bar extra.
   (`KeychainStore.swift`), profile persistence (`ProfileStore`). Tested
   without Xcode.
 - `Sources/Freeside/` – SwiftUI app shell: `AppViewModel` (2 s polling),
-  `ContentView` with a sidebar for the local section (**Server**,
-  **Modelle**, **Remote-Zugang** and **DynDNS**) and the configured provider
-  profiles. Selecting **Modelle** (`ModelsView`) manages the local server's
+  `ContentView` with a sidebar divided into **Lokal** (**Server**,
+  **Modelle**, **Aktivität**, **Remote-Zugang** and **DynDNS**) and **Remote**
+  (the configured remote provider profiles). Selecting **Modelle**
+  (`ModelsView`) manages the local server's
   model catalog (`models.json`): add models (id, name, aliases, args, env,
   default), rename, set default, remove from the catalog (weights are kept)
   and delete weights of removed entries after explicit confirmation by
@@ -51,9 +53,12 @@ server installation, service control, model control and a menu-bar extra.
   The helper stores a single `0600` desired state (`mode` server or client)
   and restores it after restart/reboot. Route conflicts with foreign
   interfaces are reported instead of taking over the route.
-  Selecting a provider profile opens `DashboardView` with **Status** and
-  **Abhängigkeiten** (`DependenciesTabView`: Splash version/source and the
-  model inventory) tabs, plus a `MenuBarExtra`. The DynDNS configuration is
+  Selecting **Aktivität** under **Lokal** opens the former local provider
+  dashboard as an activity view without a model overview. Selecting a remote
+  provider opens `DashboardView` with **Modelle** (`RemoteModelsTabView`:
+  configured models and model-store inventory), **Aktivität** (status without
+  a model overview) and **Abhängigkeiten** (`DependenciesTabView`: Splash
+  version/source) tabs, plus a `MenuBarExtra`. The DynDNS configuration is
   edited in the local **DynDNS** view directly in `config.json` (locked,
   `0600` temp file, CLI-validated, atomically replaced); the app then calls
   `freeside config reload` (SIGHUP) so the running server applies it live.

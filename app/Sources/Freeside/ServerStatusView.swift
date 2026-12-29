@@ -51,9 +51,10 @@ struct GlassPanel<Content: View>: View {
     }
 }
 
-/// Renders everything the web `/status` page shows: overview, models,
-/// active queries, memory, statistics & timings, Splash engine stats and
-/// the Splash log. Used by the profile dashboard (local and remote).
+/// Renders the activity view of the profile dashboard (local and remote):
+/// overview, active queries, memory, statistics & timings, Splash engine stats
+/// and the Splash log. The model overview is provided by the separate remote
+/// models view.
 struct ServerStatusSections: View {
     let status: ServerStatus?
     let error: String?
@@ -75,7 +76,6 @@ struct ServerStatusSections: View {
                     }
                     OverviewPanel(status: status)
                     ModelLoadingBar(proxy: status.proxy)
-                    ModelsPanel(models: status.proxy.models)
                     ActiveQueriesPanel(proxy: status.proxy)
                     MemoryPanel(memory: status.memory)
                     StatisticsPanel(

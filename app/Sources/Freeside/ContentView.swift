@@ -4,6 +4,7 @@ import SwiftUI
 enum SidebarSelection: Hashable {
     case server
     case models
+    case localActivity
     case remoteAccess
     case ddns
     case profile(UUID)
@@ -26,16 +27,22 @@ struct ContentView: View {
                 LocalServerView()
             case .models:
                 ModelsView()
+            case .localActivity:
+                if viewModel.profiles.contains(where: { $0.kind == .local }) {
+                    DashboardView(includesModels: false)
+                } else {
+                    ContentUnavailableView("Lokaler Anbieter nicht gefunden", systemImage: "questionmark.circle")
+                }
             case .remoteAccess:
                 RemoteAccessTabView()
             case .ddns:
                 DdnsView()
             case .profile(let id):
-                if viewModel.profiles.contains(where: { $0.id == id }) {
-                    DashboardView()
+                if viewModel.profiles.contains(where: { $0.id == id && $0.kind == .remote }) {
+                    DashboardView(includesModels: true)
                         .id(id)
                 } else {
-                    ContentUnavailableView("Anbieter nicht gefunden", systemImage: "questionmark.circle")
+                    ContentUnavailableView("Remote-Anbieter nicht gefunden", systemImage: "questionmark.circle")
                 }
             case nil:
                 ContentUnavailableView("Wähle einen Eintrag", systemImage: "sidebar.left")
@@ -67,8 +74,16 @@ struct ContentView: View {
             Button("Löschen", role: .destructive) {
                 let wasSelected = selection == .profile(profile.id)
                 viewModel.deleteProfile(profile.id)
-                if wasSelected, let next = viewModel.selectedProfile {
-                    selection = .profile(next.id)
+                if wasSelected {
+                    if let next = viewModel.selectedProfile {
+                        if next.kind == .local {
+                            selection = .localActivity
+                        } else {
+                            selection = .profile(next.id)
+                        }
+                    } else {
+                        selection = .server
+                    }
                 }
                 deletingProfile = nil
             }
@@ -77,10 +92,27 @@ struct ContentView: View {
             Text("\(profile.name) (\(profile.baseURL)) wird aus der Liste entfernt.")
         }
         .onChange(of: selection) { _, newValue in
-            if case .profile(let id) = newValue {
-                viewModel.selectProfile(id)
+            switch newValue {
+            case .profile(let id):
+                if viewModel.profiles.contains(where: { $0.id == id && $0.kind == .remote }) {
+                    viewModel.selectProfile(id)
+                }
+            case .localActivity:
+                if let id = localProfile?.id {
+                    viewModel.selectProfile(id)
+                }
+            default:
+                break
             }
         }
+    }
+
+    private var localProfile: ServerProfile? {
+        viewModel.profiles.first { $0.kind == .local }
+    }
+
+    private var remoteProfiles: [ServerProfile] {
+        viewModel.profiles.filter { $0.kind == .remote }
     }
 
     private var sidebar: some View {
@@ -117,6 +149,22 @@ struct ContentView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .onTapGesture { selection = .models }
 
+                    SidebarActivityRow(
+                        profileName: localProfile?.name ?? "Nicht verfügbar",
+                        isOnline: localProfile != nil
+                            && viewModel.selectedProfileID == localProfile?.id
+                            && viewModel.connectionState == .online
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        selection == .localActivity ? Color.accentColor.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onTapGesture { selection = .localActivity }
+
                     SidebarRemoteAccessRow(
                         isRunning: localServer.isRunning,
                         config: localServer.wireguardConfig
@@ -146,10 +194,10 @@ struct ContentView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .onTapGesture { selection = .ddns }
 
-                    sidebarHeader("Anbieter", count: viewModel.profiles.count)
+                    sidebarHeader("Remote", count: remoteProfiles.count)
                         .padding(.top, 6)
 
-                    ForEach(viewModel.profiles) { profile in
+                    ForEach(remoteProfiles) { profile in
                         SidebarProfileRow(
                             profile: profile,
                             isSelected: selection == .profile(profile.id),
@@ -183,13 +231,13 @@ struct ContentView: View {
             Button {
                 showingAddProfile = true
             } label: {
-                Label("Anbieter hinzufügen", systemImage: "plus")
+                Label("Remote-Anbieter hinzufügen", systemImage: "plus")
                     .font(.callout.weight(.medium))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
             }
             .buttonStyle(.glass)
-            .accessibilityLabel("Anbieter hinzufügen")
+            .accessibilityLabel("Remote-Anbieter hinzufügen")
             .padding(10)
         }
         .navigationTitle("Freeside")
@@ -299,6 +347,33 @@ private struct SidebarModelsRow: View {
                 .fill(statusColor)
                 .frame(width: 7, height: 7)
                 .accessibilityLabel(subtitle)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct SidebarActivityRow: View {
+    let profileName: String
+    let isOnline: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            SidebarIcon(systemImage: "waveform.path.ecg", tint: .green)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Aktivität")
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text(profileName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Circle()
+                .fill(isOnline ? .green : .secondary)
+                .frame(width: 7, height: 7)
+                .accessibilityLabel(isOnline ? "Verbunden" : "Getrennt")
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
@@ -446,17 +521,23 @@ struct DashboardView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @EnvironmentObject private var localServer: LocalServerViewModel
 
+    let includesModels: Bool
+
     var body: some View {
         TabView {
-            statusTab
-                .tabItem { Label("Status", systemImage: "waveform.path.ecg") }
+            if includesModels {
+                RemoteModelsTabView()
+                    .tabItem { Label("Modelle", systemImage: "square.stack.3d.up") }
+            }
+            activityTab
+                .tabItem { Label("Aktivität", systemImage: "waveform.path.ecg") }
             DependenciesTabView()
                 .tabItem { Label("Abhängigkeiten", systemImage: "shippingbox") }
         }
         .navigationTitle(viewModel.selectedProfile?.name ?? "Freeside")
     }
 
-    private var statusTab: some View {
+    private var activityTab: some View {
         ScrollView {
             GlassEffectContainer(spacing: 16) {
                 VStack(alignment: .leading, spacing: 16) {

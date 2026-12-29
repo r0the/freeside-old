@@ -108,6 +108,7 @@ final class AppViewModel: ObservableObject {
         selectedProfileID = id
         health = nil
         status = nil
+        dependencies = nil
         wireguardPeers = []
         wireguardError = nil
         wireguardBusy = false

@@ -1,8 +1,8 @@
 import FreesideCore
 import SwiftUI
 
-/// Runtime dependencies of the server: the Splash version in use and the
-/// models that are installed locally.
+/// Runtime dependencies of the server: the Splash version in use. The model
+/// store inventory is shown separately in the remote models view.
 ///
 /// Splash is a hard runtime dependency, and its version matters: the
 /// server parses Splash's human-readable output, and that parsing is
@@ -20,7 +20,6 @@ struct DependenciesTabView: View {
             GlassEffectContainer(spacing: 16) {
                 VStack(alignment: .leading, spacing: 16) {
                     splashPanel
-                    modelsPanel
                 }
                 .frame(maxWidth: 900, alignment: .leading)
             }
@@ -63,11 +62,32 @@ struct DependenciesTabView: View {
         }
     }
 
-    // MARK: - Models
+    // MARK: - Helpers
 
-    private var modelsPanel: some View {
+    private func splashBadge(_ splash: DependencyStatus.Splash?) -> (String, BadgeTone) {
+        guard let splash else { return ("–", .neutral) }
+        if splash.version == nil { return ("Nicht gefunden", .err) }
+        return splash.supported ? ("Unterstützt", .ok) : ("Nicht unterstützt", .err)
+    }
+
+    private func sourceLabel(_ source: String) -> String {
+        switch source {
+        case "bundled": return "gebündelt"
+        case "system": return "System"
+        case "configured": return "konfiguriert"
+        default: return source
+        }
+    }
+}
+
+/// Model-store inventory for a remote provider. Kept separate from the
+/// Splash dependency panel so activity views do not contain a model overview.
+struct DependencyModelsPanel: View {
+    let deps: DependencyStatus?
+
+    var body: some View {
         let models = deps?.models ?? []
-        return GlassPanel(title: "Modelle") {
+        return GlassPanel(title: "Model-Store", subtitle: "\(models.count) Modelle") {
             if models.isEmpty {
                 Text("Keine Modelle im Model-Store gefunden.")
                     .font(.callout)
@@ -78,18 +98,9 @@ struct DependenciesTabView: View {
                     alignment: .leading,
                     spacing: 8
                 ) {
-                    StatTile(
-                        label: "Modelle",
-                        value: "\(models.count)"
-                    )
-                    StatTile(
-                        label: "Verfügbar",
-                        value: "\(deps?.availableModelCount ?? 0)"
-                    )
-                    StatTile(
-                        label: "Größe",
-                        value: formatByteCount(deps?.totalSizeBytes ?? 0)
-                    )
+                    StatTile(label: "Modelle", value: "\(models.count)")
+                    StatTile(label: "Verfügbar", value: "\(deps?.availableModelCount ?? 0)")
+                    StatTile(label: "Größe", value: formatByteCount(deps?.totalSizeBytes ?? 0))
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {
@@ -119,23 +130,6 @@ struct DependenciesTabView: View {
                     }
                 }
             }
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func splashBadge(_ splash: DependencyStatus.Splash?) -> (String, BadgeTone) {
-        guard let splash else { return ("–", .neutral) }
-        if splash.version == nil { return ("Nicht gefunden", .err) }
-        return splash.supported ? ("Unterstützt", .ok) : ("Nicht unterstützt", .err)
-    }
-
-    private func sourceLabel(_ source: String) -> String {
-        switch source {
-        case "bundled": return "gebündelt"
-        case "system": return "System"
-        case "configured": return "konfiguriert"
-        default: return source
         }
     }
 }
