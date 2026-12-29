@@ -233,7 +233,7 @@ public struct ServerStatus: Decodable, Sendable {
     public var upstream: JSONValue?
     public var memory: MemoryInfo?
     public var stats: StatsInfo?
-    public var splashLog: SplashLogPage?
+    public var splashLog: SplashLogStatus?
     public var ddns: DdnsStatus?
     public var dependencies: DependencyStatus?
 
@@ -248,7 +248,7 @@ public struct ServerStatus: Decodable, Sendable {
         upstream = try? c.decodeIfPresent(JSONValue.self, forKey: .upstream)
         memory = try? c.decodeIfPresent(MemoryInfo.self, forKey: .memory)
         stats = try? c.decodeIfPresent(StatsInfo.self, forKey: .stats)
-        splashLog = try? c.decodeIfPresent(SplashLogPage.self, forKey: .splashLog)
+        splashLog = try? c.decodeIfPresent(SplashLogStatus.self, forKey: .splashLog)
         ddns = try? c.decodeIfPresent(DdnsStatus.self, forKey: .ddns)
         dependencies = try? c.decodeIfPresent(DependencyStatus.self, forKey: .dependencies)
     }

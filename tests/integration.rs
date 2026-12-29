@@ -751,6 +751,9 @@ async fn status_html_and_icon() {
     let html = res.text().await.unwrap();
     assert!(html.contains("Freeside"));
     assert!(html.contains("id=\"version\""));
+    assert!(html.contains("/v1/proxy/log?after="));
+    assert!(html.contains("data.nextAfter"));
+    assert!(html.contains("data.hasMore"));
     let status: Value = srv
         .client()
         .get(format!("{}/status?format=json", srv.base))
@@ -769,6 +772,86 @@ async fn status_html_and_icon() {
         .unwrap();
     assert_eq!(res.status(), 200);
     assert!(res.text().await.unwrap().contains("<svg"));
+}
+
+#[tokio::test]
+async fn status_omits_log_lines_and_log_endpoint_paginates() {
+    let srv = TestServer::start(Options::default()).await;
+    let res = srv.chat("a", json!({})).await;
+    assert_eq!(res.status(), 200);
+
+    let status: Value = srv
+        .client()
+        .get(format!("{}/status?format=json", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["splashLog"].get("lines").is_none());
+    assert!(status["proxy"].get("recentOutput").is_none());
+    let old_instance = status["splashLog"]["instanceId"].as_u64().unwrap();
+    assert!(status["splashLog"]["seq"].is_u64());
+
+    // A limit of one forces the client to follow nextAfter instead of
+    // receiving the complete log in the status response.
+    let mut after = 0;
+    let mut received = 0;
+    for _ in 0..100 {
+        let page: Value = srv
+            .client()
+            .get(format!("{}/v1/proxy/log?after={after}&limit=1", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lines = page["lines"].as_array().unwrap();
+        assert!(lines.len() <= 1);
+        let previous = after;
+        if let Some(line) = lines.first() {
+            let seq = line["seq"].as_u64().unwrap();
+            assert!(seq > previous, "log cursor must move forward");
+            after = seq;
+            received += 1;
+        }
+        let next = page["nextAfter"].as_u64().unwrap();
+        assert!(next >= after);
+        after = next;
+        if page["hasMore"].as_bool() != Some(true) {
+            break;
+        }
+        assert!(after > previous, "hasMore must have a forward cursor");
+    }
+    assert!(received >= 2, "fake Splash should emit multiple log lines");
+
+    // A new Splash instance invalidates the old cursor. Clients must observe
+    // the new instanceId and restart at zero rather than mixing log lines.
+    let res = srv.switch("b").await;
+    assert_eq!(res.status(), 200);
+    let new_status: Value = srv
+        .client()
+        .get(format!("{}/status?format=json", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_instance = new_status["splashLog"]["instanceId"].as_u64().unwrap();
+    assert_ne!(new_instance, old_instance);
+    let page: Value = srv
+        .client()
+        .get(format!("{}/v1/proxy/log?after=0&limit=1", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["instanceId"].as_u64(), Some(new_instance));
 }
 
 #[tokio::test]

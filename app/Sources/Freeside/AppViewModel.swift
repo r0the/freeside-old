@@ -131,8 +131,17 @@ final class AppViewModel: ObservableObject {
             dependencies = nextStatus.dependencies ?? dependencies
             statusUpdatedAt = Date()
             errorMessage = nil
-            if let instance = nextStatus.splashLog?.instanceId, instance != logInstanceId {
-                resetLog()
+            // Status metadata detects instance changes and dropped-line
+            // counters. The endpoint cursor remains authoritative so no lines
+            // are skipped by using the status `seq` value.
+            if let log = nextStatus.splashLog {
+                if let instance = log.instanceId, instance != logInstanceId {
+                    resetLog()
+                    logInstanceId = instance
+                }
+                if let dropped = log.droppedLines {
+                    splashDroppedLines = max(splashDroppedLines, dropped)
+                }
             }
         } catch {
             guard selectedProfileID == profileID, !Task.isCancelled else { return }
@@ -171,8 +180,8 @@ final class AppViewModel: ObservableObject {
                         splashLines.removeFirst(overflow)
                         splashDroppedLines += overflow
                     }
-                    logLastSeq = page.nextAfter ?? logLastSeq
                 }
+                logLastSeq = page.nextAfter ?? logLastSeq
                 if let dropped = page.droppedLines, dropped > 0 {
                     splashDroppedLines = max(splashDroppedLines, dropped)
                 }

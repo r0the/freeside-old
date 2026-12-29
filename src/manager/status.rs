@@ -279,6 +279,20 @@ impl Manager {
         }
     }
 
+    pub async fn splash_log_metadata(&self) -> Value {
+        let inner = self.inner.lock().await;
+        let log = &inner.splash_log;
+        json!({
+            "instanceId": log.instance_id,
+            "model": log.model,
+            "modelId": log.model_id,
+            "seq": log.seq,
+            "total": log.lines.len(),
+            "truncated": log.truncated,
+            "droppedLines": log.dropped_lines,
+        })
+    }
+
     pub async fn splash_log_snapshot(&self, after: u64, limit: usize) -> Value {
         let inner = self.inner.lock().await;
         let log = &inner.splash_log;
@@ -664,13 +678,6 @@ impl Manager {
                 })
             })
             .collect();
-        let recent_output: Vec<Value> = {
-            let log = self.splash_log_snapshot(0, 50).await;
-            log.get("lines")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default()
-        };
         let current_name = current_model.map(|k| self.cfg.require_model(k).name.clone());
         let last_name = last_model.map(|k| self.cfg.require_model(k).name.clone());
         let upstream_model_id = current_model.map(|k| self.cfg.require_model(k).id.clone());
@@ -752,7 +759,6 @@ impl Manager {
             "queued": queue_json,
             "downloads": downloads,
             "loading": loading,
-            "recentOutput": recent_output,
             "proxyStartedAt": self.proxy_started_at,
             "uptimeMs": uptime_ms,
             "models": status_models,
@@ -765,7 +771,7 @@ impl Manager {
             "models": models,
             "memory": memory,
             "stats": stats,
-            "splashLog": self.splash_log_snapshot(0, 200).await,
+            "splashLog": self.splash_log_metadata().await,
         })
     }
 }

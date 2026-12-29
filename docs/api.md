@@ -34,11 +34,19 @@
 | `POST /v1/proxy/ddns/update` | Local listener only; requires header `X-Freeside-Action: ddns-update`; checks the IP and updates DNS when changed (`{"force":true}` sends regardless); returns `409 ddns_disabled` when DDNS is disabled. |
 | `GET /v1/proxy/stats` | Session and overall statistics as JSON (`?range=day\|week\|month\|all`, invalid/missing falls back to `all`). |
 | `GET /v1/proxy/deps` | Runtime dependencies: Splash version/source/support and the local model inventory with sizes. |
-| `GET /v1/proxy/log` | Splash log of the current instance, paginated (`?after=<seq>&limit=<n>`; default limit 5000, max 20000). |
+| `GET /v1/proxy/log` | Splash log of the current instance, paginated (`?after=<seq>&limit=<n>`; `after` is exclusive, default limit 5000, max 20000). Returns `lines`, `nextAfter`, `hasMore`, `instanceId`, `truncated` and `droppedLines`. |
 | `GET /favicon.svg` | Project icon as favicon. |
 | `GET /apple-touch-icon.svg` | Project icon as Apple touch icon. |
 | `GET /app-icon.svg` | Project icon. |
 | All other routes | `404` (OpenAI error format). |
+
+The JSON status response contains `splashLog` metadata only (`instanceId`,
+`model`, `modelId`, `seq`, `total`, `truncated`, `droppedLines`); it never contains log lines or
+`recentOutput`. Fetch log lines exclusively from `GET /v1/proxy/log`, following
+`nextAfter` while `hasMore` is true. When `instanceId` changes, reset the cursor
+and start again with `after=0`; `droppedLines` reports lines no longer retained
+by the server. The HTML status page and the macOS app use this paginated
+endpoint rather than reading log lines from the status response.
 
 On the WireGuard listener, requests from sources outside
 `wireguard.allowedCidrs` are rejected with `403` before routing; routes marked
