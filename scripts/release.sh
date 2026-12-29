@@ -22,10 +22,6 @@ version=$(cargo metadata --locked --no-deps --format-version 1 |
 [ "v$version" = "$tag" ] ||
     fail "tag $tag does not match Cargo.toml version $version"
 
-if gh release view "$tag" >/dev/null 2>&1; then
-    fail "GitHub release $tag already exists"
-fi
-
 host=$(rustc -vV | awk '/^host: / { print $2 }')
 [ "$host" = "aarch64-apple-darwin" ] ||
     fail "release artifacts must be built on aarch64-apple-darwin (host: $host)"
@@ -61,8 +57,7 @@ chmod 755 "$stage/tools/wg" "$stage/tools/wireguard-go"
 tar -C "$dist_dir" -czf "$dist_dir/$name.tar.gz" "$name"
 (cd "$dist_dir" && shasum -a 256 "$name.tar.gz" >SHA256SUMS)
 
-notes=$(mktemp "${TMPDIR:-/tmp}/freeside-release-notes.XXXXXX")
-trap 'rm -f "$notes"' EXIT HUP INT TERM
+notes="$dist_dir/RELEASE_NOTES.md"
 awk -v heading="## [$version]" '
     index($0, heading) == 1 { found = 1; next }
     found && /^## / { exit }
@@ -79,8 +74,7 @@ grep -q '[^[:space:]]' "$notes" ||
 git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null ||
     fail "tag $tag has not been pushed to origin"
 
-gh release create "$tag" \
-    "$dist_dir/$name.tar.gz" "$dist_dir/SHA256SUMS" \
-    --verify-tag \
-    --title "Freeside $tag" \
-    --notes-file "$notes"
+printf 'release: build complete; publish manually in the GitHub web UI\n'
+printf 'release: archive: %s\n' "$dist_dir/$name.tar.gz"
+printf 'release: checksums: %s\n' "$dist_dir/SHA256SUMS"
+printf 'release: notes: %s\n' "$notes"

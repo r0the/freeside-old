@@ -73,9 +73,11 @@ User-visible changes are collected under `## [Unreleased]` in
    (`splash-payload.version`, checksum-verified), archives it with
    `README.md`, `LICENSE`, `CHANGELOG.md`, `config.example.json`,
    `splash-payload.tar.gz`, and `tools/` (bundled `wg`/`wireguard-go` with
-   their license files and `VERSIONS`), generates `SHA256SUMS`, and publishes
-   the GitHub Release with the matching changelog section.
-9. Verify the release and its checksum file on GitHub.
+   their license files and `VERSIONS`), and generates `SHA256SUMS` and
+   `RELEASE_NOTES.md`. It does not publish anything.
+9. Publish manually in the GitHub web UI: select the tag, use
+   `RELEASE_NOTES.md` as the release notes, upload the release archive and
+   `SHA256SUMS`, and verify the published release and checksum file.
 
 Releases are built and published locally, not with GitHub Actions. `CI` runs
 formatting, Clippy, and tests for pull requests and pushes to `main`.
