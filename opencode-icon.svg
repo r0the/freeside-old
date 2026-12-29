@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">Freeside OpenCode</title>
+  <rect width="128" height="128" rx="28" fill="#cb3a3a"/>
+  <!-- MDI alpha-f, centered and simplified for small project icons. -->
+  <g transform="translate(64 64) scale(10) translate(-12 -12)" fill="#ffffff">
+    <path d="M9 7V17H11V13H14V11H11V9H15V7H9Z"/>
+  </g>
+</svg>
