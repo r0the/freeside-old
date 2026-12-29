@@ -97,3 +97,32 @@ public struct WireguardProfileStore: Sendable {
         try store.delete(account: id.uuidString)
     }
 }
+
+/// Stores management API bearer tokens separately from WireGuard profiles.
+/// The account is the profile UUID, but a different Keychain service prevents
+/// overwriting the tunnel profile stored under the same account.
+public struct ManagementTokenStore: Sendable {
+    private let store: any SecretStore
+
+    public init(
+        store: any SecretStore = KeychainSecretStore(service: "dev.freeside.management-token")
+    ) {
+        self.store = store
+    }
+
+    public func save(_ token: String, for id: UUID) throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try store.save(Data(trimmed.utf8), account: id.uuidString)
+    }
+
+    public func load(for id: UUID) throws -> String? {
+        guard let data = try store.load(account: id.uuidString) else { return nil }
+        return String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func delete(for id: UUID) throws {
+        try store.delete(account: id.uuidString)
+    }
+}

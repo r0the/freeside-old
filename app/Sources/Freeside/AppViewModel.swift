@@ -24,6 +24,7 @@ final class AppViewModel: ObservableObject {
     private let client = FreesideClient()
     private let storeURL: URL
     private let profileSecrets: WireguardProfileStore
+    private let managementTokens: ManagementTokenStore
     private var pollTask: Task<Void, Never>?
     private var logInstanceId: Int?
     private var logLastSeq: Int64 = 0
@@ -32,10 +33,14 @@ final class AppViewModel: ObservableObject {
     init(
         storeURL: URL = ProfileStore.defaultFileURL,
         secretStore: any SecretStore = KeychainSecretStore(),
+        managementSecretStore: (any SecretStore)? = nil,
         userDefaults: UserDefaults = .standard
     ) {
         self.storeURL = storeURL
         self.profileSecrets = WireguardProfileStore(store: secretStore)
+        let tokenStore: any SecretStore = managementSecretStore
+            ?? KeychainSecretStore(service: "dev.freeside.management-token")
+        self.managementTokens = ManagementTokenStore(store: tokenStore)
         let loaded = (try? ProfileStore.load(from: storeURL)) ?? [.localDefault]
         profiles = loaded
         selectedProfileID = loaded.first?.id
@@ -68,6 +73,17 @@ final class AppViewModel: ObservableObject {
                 "Das WireGuard-Profil für diesen Anbieter fehlt in der Keychain.")
         }
         return profile
+    }
+
+    private func profileWithManagementToken(_ profile: ServerProfile) -> ServerProfile {
+        guard profile.kind == .remote,
+              profile.managementToken == nil,
+              let token = try? managementTokens.load(for: profile.id),
+              !token.isEmpty
+        else { return profile }
+        var authenticated = profile
+        authenticated.managementToken = token
+        return authenticated
     }
 
     var selectedProfile: ServerProfile? {
@@ -119,7 +135,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func refresh() async {
-        guard let profile = selectedProfile else { return }
+        guard let selected = selectedProfile else { return }
+        let profile = profileWithManagementToken(selected)
         let profileID = profile.id
         do {
             let nextHealth = try await client.health(for: profile)
@@ -297,7 +314,12 @@ final class AppViewModel: ObservableObject {
     }
 
     @discardableResult
-    func addProfile(name: String, baseURL: String, tunnelProfile: TunnelProfile? = nil) -> Bool {
+    func addProfile(
+        name: String,
+        baseURL: String,
+        tunnelProfile: TunnelProfile? = nil,
+        managementToken: String? = nil
+    ) -> Bool {
         profileError = nil
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -315,8 +337,11 @@ final class AppViewModel: ObservableObject {
                 return false
             }
         }
+        var token = managementToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if token?.isEmpty == true { token = nil }
         let profile = ServerProfile(
-            name: trimmedName, baseURL: trimmedURL, kind: .remote, wireguard: info)
+            name: trimmedName, baseURL: trimmedURL, kind: .remote, wireguard: info,
+            managementToken: token)
         guard !trimmedName.isEmpty, profile.normalizedBaseURL != nil else {
             profileError = "Name oder Basis-URL ist ungültig."
             return false
@@ -326,6 +351,17 @@ final class AppViewModel: ObservableObject {
                 try profileSecrets.save(tunnelProfile, for: profile.id)
             } catch {
                 profileError = "WireGuard-Profil konnte nicht in der Keychain gespeichert werden: \(error.localizedDescription)"
+                return false
+            }
+        }
+        if let token {
+            do {
+                try managementTokens.save(token, for: profile.id)
+            } catch {
+                if tunnelProfile != nil {
+                    try? profileSecrets.delete(for: profile.id)
+                }
+                profileError = "Management-Token konnte nicht in der Keychain gespeichert werden: \(error.localizedDescription)"
                 return false
             }
         }
@@ -340,6 +376,7 @@ final class AppViewModel: ObservableObject {
 
     func deleteProfile(_ id: UUID) {
         let wasWireguard = profiles.first(where: { $0.id == id })?.usesWireguard ?? false
+        try? managementTokens.delete(for: id)
         if wasWireguard {
             try? profileSecrets.delete(for: id)
             Task { await localServer.stopClientTunnel(id: id) }

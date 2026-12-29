@@ -150,3 +150,12 @@ private final class MemorySecretStore: SecretStore, @unchecked Sendable {
     try store.delete(for: id)
     #expect(try store.load(for: id) == nil)
 }
+
+@Test func managementTokenStoreRoundTripsAndDeletes() throws {
+    let store = ManagementTokenStore(store: MemorySecretStore())
+    let id = UUID()
+    try store.save("  secret-token\n", for: id)
+    #expect(try store.load(for: id) == "secret-token")
+    try store.delete(for: id)
+    #expect(try store.load(for: id) == nil)
+}

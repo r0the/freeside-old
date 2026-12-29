@@ -42,9 +42,10 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingAddProfile) {
-            AddProfileView { name, baseURL, tunnelProfile in
+            AddProfileView { name, baseURL, tunnelProfile, managementToken in
                 if viewModel.addProfile(
-                    name: name, baseURL: baseURL, tunnelProfile: tunnelProfile
+                    name: name, baseURL: baseURL, tunnelProfile: tunnelProfile,
+                    managementToken: managementToken
                 ) {
                     showingAddProfile = false
                     if let id = viewModel.selectedProfileID {
@@ -510,10 +511,11 @@ struct AddProfileView: View {
     @State private var baseURL = ""
     @State private var wireguardEnabled = false
     @State private var wireguardJSON = ""
+    @State private var managementToken = ""
     @State private var parsedTunnel: TunnelProfile?
     @State private var wireguardError: String?
     @State private var formError: String?
-    let onAdd: (String, String, TunnelProfile?) -> String?
+    let onAdd: (String, String, TunnelProfile?, String?) -> String?
 
     private var canAdd: Bool {
         let hasName = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -572,6 +574,11 @@ struct AddProfileView: View {
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
             }
+            SecureField("Management-Token (optional)", text: $managementToken)
+                .textFieldStyle(.roundedBorder)
+            Text("Für die Modellverwaltung erforderlich. Wird nur in der Keychain gespeichert.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             if let formError {
                 Label(formError, systemImage: "exclamationmark.triangle")
                     .font(.caption)
@@ -589,7 +596,8 @@ struct AddProfileView: View {
                     if let error = onAdd(
                         name,
                         wireguardEnabled ? (parsedTunnel?.summary?.apiBaseURL ?? "") : baseURL,
-                        wireguardEnabled ? parsedTunnel : nil
+                        wireguardEnabled ? parsedTunnel : nil,
+                        managementToken.isEmpty ? nil : managementToken
                     ) {
                         formError = error
                     } else {

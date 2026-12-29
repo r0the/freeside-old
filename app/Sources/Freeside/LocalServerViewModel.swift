@@ -62,7 +62,35 @@ final class LocalServerViewModel: ObservableObject {
         let host = (rawHost.isEmpty || rawHost == "0.0.0.0" || rawHost == "::")
             ? "127.0.0.1" : rawHost
         let port = listen?.port ?? 8000
-        return ServerProfile(name: "Server", baseURL: "http://\(host):\(port)", kind: .local)
+        let token = canManage && isRunning
+            ? Self.readLocalManagementToken(configURL: configURL) : nil
+        return ServerProfile(
+            name: "Server", baseURL: "http://\(host):\(port)", kind: .local,
+            managementToken: token
+        )
+    }
+
+    /// Reads the server-generated token only for the local, same-user server.
+    /// It is kept in memory and is never written to profiles.json or logs.
+    private static func readLocalManagementToken(configURL: URL) -> String? {
+        var stateFile = "~/Library/Application Support/Freeside/state.json"
+        if let data = try? Data(contentsOf: configURL),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let splash = root["splash"] as? [String: Any],
+           let configured = splash["stateFile"] as? String,
+           !configured.isEmpty
+        {
+            stateFile = configured
+        }
+        let expanded = (stateFile as NSString).expandingTildeInPath
+        let tokenURL = URL(fileURLWithPath: expanded)
+            .deletingLastPathComponent()
+            .appendingPathComponent("management-token")
+        guard let token = try? String(contentsOf: tokenURL, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     var isForeignServer: Bool { foreignServer != nil }
@@ -368,21 +396,21 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     @discardableResult
-    func downloadModel(name: String) async -> Bool {
+    func downloadModel(key: String) async -> Bool {
         let profile = localServerProfile
         return await performModelChange {
-            let response = try await self.client.downloadModel(for: profile, model: name)
-            let label = response.model ?? name
+            let response = try await self.client.downloadModel(for: profile, model: key)
+            let label = response.model ?? key
             return "Download für \(label) gestartet."
         }
     }
 
     @discardableResult
-    func cancelModelDownload(name: String) async -> Bool {
+    func cancelModelDownload(key: String) async -> Bool {
         let profile = localServerProfile
         return await performModelChange {
-            let response = try await self.client.cancelModelDownload(for: profile, model: name)
-            let label = response.model ?? name
+            let response = try await self.client.cancelModelDownload(for: profile, model: key)
+            let label = response.model ?? key
             return "Download für \(label) wird abgebrochen."
         }
     }

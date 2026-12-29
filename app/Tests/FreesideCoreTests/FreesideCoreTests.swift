@@ -80,6 +80,28 @@ import Testing
     #expect(try ProfileStore.load(from: file) == profiles)
 }
 
+@Test func managementTokenIsNeverPersistedInProfiles() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("freeside-tests-\(UUID().uuidString)")
+    let file = dir.appendingPathComponent("profiles.json")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let profile = ServerProfile(
+        name: "Remote",
+        baseURL: "http://10.77.0.1:8080",
+        kind: .remote,
+        managementToken: "secret-token"
+    )
+    try ProfileStore.save([profile], to: file)
+    let raw = try String(contentsOf: file, encoding: .utf8)
+    #expect(!raw.contains("secret-token"))
+    #expect(!raw.contains("managementToken"))
+
+    let loaded = try ProfileStore.load(from: file)
+    #expect(loaded.first?.managementToken == nil)
+    #expect(loaded.first?.baseURL == profile.baseURL)
+}
+
 @Test func formatsUptime() {
     #expect(formatUptime(nil) == "–")
     #expect(formatUptime(5_000) == "5 s")
