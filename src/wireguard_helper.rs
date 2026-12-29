@@ -86,7 +86,9 @@ fn helper_health_at(
 }
 
 fn socket_path() -> PathBuf {
-    PathBuf::from(HELPER_SOCKET)
+    std::env::var_os("FREESIDE_WIREGUARD_HELPER_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(HELPER_SOCKET))
 }
 
 fn send_command(command: Value) -> Result<Value> {

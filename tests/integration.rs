@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -17,6 +18,15 @@ struct TestServer {
 fn free_port() -> u16 {
     let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
+}
+
+fn isolated_freeside_command(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_freeside"));
+    command.env(
+        "FREESIDE_WIREGUARD_HELPER_SOCKET",
+        dir.join("wireguard-helper.sock"),
+    );
+    command
 }
 
 struct Options {
@@ -145,7 +155,7 @@ impl TestServer {
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
         let runtime_dir = dir.path().join("splash-runtime");
         std::fs::create_dir_all(&runtime_dir).unwrap();
-        let mut child_cmd = Command::new(env!("CARGO_BIN_EXE_freeside"));
+        let mut child_cmd = isolated_freeside_command(dir.path());
         child_cmd
             .arg("--config")
             .arg(&cfg_path)
@@ -890,7 +900,8 @@ async fn dependencies_api_reports_splash_and_models() {
 }
 
 fn run_freeside(args: &[&str], stdin: Option<&str>) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_freeside"));
+    let helper_dir = tempfile::tempdir().unwrap();
+    let mut command = isolated_freeside_command(helper_dir.path());
     command
         .args(args)
         .stdin(if stdin.is_some() {
@@ -2206,7 +2217,7 @@ async fn idle_shutdown_is_bounded_and_removes_state() {
 #[tokio::test]
 async fn second_instance_on_the_same_config_exits_without_touching_the_running_core() {
     let srv = TestServer::start(Options::default()).await;
-    let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
+    let output = isolated_freeside_command(srv._dir.path())
         .arg("--config")
         .arg(srv.config_path())
         .arg("serve")
@@ -2857,7 +2868,7 @@ async fn wireguard_status_and_doctor_read_only_probe() {
         .unwrap(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
+    let output = isolated_freeside_command(tools.path())
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
@@ -2915,7 +2926,7 @@ async fn doctor_does_not_create_log_directory_when_log_file_is_null() {
         .unwrap(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
+    let output = isolated_freeside_command(dir.path())
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
@@ -2960,7 +2971,7 @@ async fn doctor_recommends_valid_deps_install_command_when_splash_missing() {
         .unwrap(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
+    let output = isolated_freeside_command(dir.path())
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])

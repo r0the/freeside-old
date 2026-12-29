@@ -506,6 +506,43 @@ mod tests {
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    struct EnvGuard {
+        tools_dir: Option<std::ffi::OsString>,
+        helper_socket: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn new(dir: &Path) -> Self {
+            let guard = Self {
+                tools_dir: std::env::var_os("FREESIDE_TOOLS_DIR"),
+                helper_socket: std::env::var_os("FREESIDE_WIREGUARD_HELPER_SOCKET"),
+            };
+            unsafe {
+                std::env::set_var("FREESIDE_TOOLS_DIR", dir);
+                std::env::set_var(
+                    "FREESIDE_WIREGUARD_HELPER_SOCKET",
+                    dir.join("wireguard-helper.sock"),
+                );
+            }
+            guard
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.tools_dir {
+                    Some(value) => std::env::set_var("FREESIDE_TOOLS_DIR", value),
+                    None => std::env::remove_var("FREESIDE_TOOLS_DIR"),
+                }
+                match &self.helper_socket {
+                    Some(value) => std::env::set_var("FREESIDE_WIREGUARD_HELPER_SOCKET", value),
+                    None => std::env::remove_var("FREESIDE_WIREGUARD_HELPER_SOCKET"),
+                }
+            }
+        }
+    }
+
     fn fake_wg(dir: &Path, dump: &str) -> PathBuf {
         let dump_path = dir.join("dump.txt");
         std::fs::write(&dump_path, dump).unwrap();
@@ -526,9 +563,9 @@ mod tests {
     async fn status_reads_dump_and_merges_configured_peers() {
         let _env = ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
+        let _env_guard = EnvGuard::new(dir.path());
         let dump = sample_dump();
         let script = fake_wg(dir.path(), &dump);
-        unsafe { std::env::set_var("FREESIDE_TOOLS_DIR", dir.path()) };
         let admin = WireguardAdminConfig { enabled: true };
         let wg_cfg = WireguardConfig {
             enabled: true,
@@ -579,7 +616,7 @@ mod tests {
     async fn status_degrades_gracefully_when_wg_is_unavailable() {
         let _env = ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("FREESIDE_TOOLS_DIR", dir.path()) };
+        let _env_guard = EnvGuard::new(dir.path());
         let admin = WireguardAdminConfig { enabled: true };
         let wg_cfg = WireguardConfig {
             enabled: true,
