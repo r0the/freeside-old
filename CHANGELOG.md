@@ -9,17 +9,37 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
 ### Added
 
 - Authenticated model-management REST API under `/v1/admin/models` for local,
   WireGuard and optional management-only LAN access.
 - Generated `0600` management token file with `FREESIDE_MANAGEMENT_TOKEN`
   override; CLI, macOS app and status-page actions use Bearer authentication.
+- Release builds now include the macOS `Freeside.app` and a
+  `Freeside-<version>.pkg` package alongside the server archive.
 
 ### Changed
 
 - Removed the old `/v1/proxy/models…`, `/v1/proxy/download…` and
   `/v1/proxy/switch` routes; OpenAI-compatible `/v1/models` remains unchanged.
+- Status responses now contain Splash log metadata only. Log lines are fetched
+  separately through the cursor-paginated `/v1/proxy/log` endpoint; the HTML
+  status page and macOS app use this endpoint instead of embedding log lines.
+
+### Security
+
+- Privileged WireGuard installation now accepts only root-owned source paths
+  that are not group/other writable. Client routes are validated, and the
+  helper supervises tunnels and restores them after unexpected exits with
+  backoff.
+
+### Fixed
+
+- WireGuard peer create, rotate and remove operations now report helper
+  synchronization failures instead of silently ignoring them. A failed apply
+  no longer stops an existing live tunnel.
 
 ## [0.8.2] - 2026-12-28
 
@@ -455,7 +475,8 @@ First feature-complete development release.
   `service install`.
 - Structured JSON Lines logging and persistent request statistics.
 
-[Unreleased]: https://github.com/r0the/freeside/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/r0the/freeside/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/r0the/freeside/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/r0the/freeside/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/r0the/freeside/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/r0the/freeside/compare/v0.7.2...v0.8.0
