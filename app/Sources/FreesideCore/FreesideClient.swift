@@ -175,6 +175,20 @@ public actor FreesideClient {
         )
     }
 
+    public func switchModel(
+        for profile: ServerProfile, model: String
+    ) async throws -> ModelSwitchResponse {
+        let encoded = Self.pathComponent(model)
+        return try await request(
+            profile,
+            path: "/v1/admin/models/\(encoded)/switch",
+            method: "POST",
+            body: nil,
+            headers: [:],
+            type: ModelSwitchResponse.self
+        )
+    }
+
     // MARK: - WireGuard server configuration (local listener only)
 
     public func wireguardConfig(for profile: ServerProfile) async throws -> WireguardServerConfig {

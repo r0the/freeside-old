@@ -24,7 +24,7 @@ menu-bar extra.
   aliases, args, env, default), rename, set default, remove from the catalog
   (weights are kept) and delete weights of removed entries after explicit
   confirmation by entering the model key. Active models show availability/
-  progress and offer download/cancel controls. The local destination uses the
+  progress and offer download/cancel and load/switch controls. The local destination uses the
   local server profile; the remote destination uses the single configured
   remote profile and its management token. Mutation controls are disabled when
   the selected server cannot be managed.

@@ -166,3 +166,11 @@ public struct ModelDownloadResponse: Decodable, Sendable {
     public var status: String?
     public var availability: Availability?
 }
+
+public struct ModelSwitchResponse: Decodable, Sendable {
+    public var object: String?
+    public var model: String?
+    public var upstreamModel: String?
+    public var previousModel: String?
+    public var phase: String?
+}

@@ -416,6 +416,16 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     @discardableResult
+    func switchModel(key: String) async -> Bool {
+        let profile = localServerProfile
+        return await performModelChange {
+            let response = try await self.client.switchModel(for: profile, model: key)
+            let label = response.model ?? key
+            return "Modell \(label) wird geladen."
+        }
+    }
+
+    @discardableResult
     func deleteModelWeights(key: String) async -> Bool {
         let profile = localServerProfile
         return await performModelChange {

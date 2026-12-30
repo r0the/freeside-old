@@ -119,3 +119,14 @@ import Testing
     #expect(response.model == "Model-A")
     #expect(response.availability?.state == "downloading")
 }
+
+@Test func decodesModelSwitchResponse() throws {
+    let json = """
+    {"object": "proxy.switch", "model": "Model-A", "upstreamModel": "owner/Model-A",
+     "previousModel": "Model-B", "phase": "ready"}
+    """.data(using: .utf8)!
+    let response = try JSONDecoder().decode(ModelSwitchResponse.self, from: json)
+    #expect(response.model == "Model-A")
+    #expect(response.previousModel == "Model-B")
+    #expect(response.phase == "ready")
+}

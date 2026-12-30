@@ -21,5 +21,6 @@ struct ModelCatalogViewModel {
     var removeModel: (String, String?) async -> Bool
     var downloadModel: (String) async -> Bool
     var cancelModelDownload: (String) async -> Bool
+    var switchModel: (String) async -> Bool
     var deleteModelWeights: (String) async -> Bool
 }

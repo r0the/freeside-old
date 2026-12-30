@@ -366,6 +366,15 @@ final class AppViewModel: ObservableObject {
     }
 
     @discardableResult
+    func switchRemoteModel(key: String) async -> Bool {
+        await performRemoteModelChange { profile in
+            let response = try await self.client.switchModel(for: profile, model: key)
+            let label = response.model ?? key
+            return "Modell \(label) wird geladen."
+        }
+    }
+
+    @discardableResult
     func deleteRemoteModelWeights(key: String) async -> Bool {
         await performRemoteModelChange { profile in
             let result = try await self.client.deleteModelWeights(for: profile, key: key)
