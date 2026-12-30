@@ -1118,7 +1118,7 @@ fn load_state(path: &Path, logger: &Logger) -> TunnelState {
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PeersFile {
     #[serde(default)]

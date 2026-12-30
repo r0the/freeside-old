@@ -386,79 +386,150 @@ impl ModelStore {
 
     /// The size of the weights backing a resolved model.
     ///
-    /// The weights live in the HuggingFace cache; the store only holds
-    /// links and metadata. Without a reliable mapping the size stays
-    /// unknown rather than guessed.
-    ///
-    /// The cache stores the weights as blobs and links to them from the
-    /// snapshot directory, so the size is the sum of the *linked* files,
-    /// counted once each. A blob that is shared by two snapshots would
-    /// be counted twice, which is acceptable for a size estimate.
+    /// The resolved assembly's `model.json` identifies the exact HuggingFace
+    /// repositories, revisions and files used by this selection. In
+    /// particular, the resolved digest is not a HuggingFace commit and the
+    /// selection id does not describe all of the sources in an assembly.
+    #[allow(dead_code)]
     pub fn weight_size(&self, selection: &Selection) -> Option<u64> {
-        let cache = Self::cache_dir();
-        let repo = cache_repo_name(&selection.id)?;
-        let repo_dir = cache.join(repo);
-        let snapshots = repo_dir.join("snapshots");
-        let Ok(entries) = fs::read_dir(&snapshots) else {
-            return None;
-        };
-        let mut total = 0u64;
-        let mut found = false;
-        for entry in entries.filter_map(Result::ok) {
-            let snapshot = entry.path();
-            if !snapshot.is_dir() {
-                continue;
-            }
-            let size = dir_size(&snapshot);
-            if size > 0 {
-                total += size;
-                found = true;
-            }
-        }
-        found.then_some(total)
+        self.weight_size_in(&Self::cache_dir(), selection)
     }
 
-    /// Whether the weights of a selection are present locally.
+    /// Testable variant of [`ModelStore::weight_size`] with an explicit cache.
+    #[allow(dead_code)]
+    pub fn weight_size_in(&self, cache_dir: &Path, selection: &Selection) -> Option<u64> {
+        self.inventory_size_in(cache_dir, selection)
+    }
+
+    /// Whether all files needed by the selection's resolved assembly are present.
+    #[allow(dead_code)]
     pub fn is_available(&self, selection: &Selection) -> bool {
-        let cache = Self::cache_dir();
-        let Some(repo) = cache_repo_name(&selection.id) else {
-            return false;
-        };
-        let repo_dir = cache.join(repo);
-        let snapshots = repo_dir.join("snapshots");
-        let Ok(entries) = fs::read_dir(&snapshots) else {
-            return false;
-        };
-        entries.filter_map(Result::ok).any(|entry| {
-            let snapshot = entry.path();
-            snapshot.is_dir() && dir_size(&snapshot) > 0
-        })
+        self.is_available_in(&Self::cache_dir(), selection)
     }
-}
 
-/// The total size of the files below a directory.
-///
-/// Symlinks are followed, so the size of the linked blobs is counted.
-/// Directories are traversed recursively.
-fn dir_size(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        // `metadata` follows symlinks, which is what is wanted for the
-        // cache's blob links.
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            total += dir_size(&path);
-        } else if meta.is_file() {
-            total += meta.len();
+    /// Testable variant of [`ModelStore::is_available`] with an explicit cache.
+    #[allow(dead_code)]
+    pub fn is_available_in(&self, cache_dir: &Path, selection: &Selection) -> bool {
+        self.inventory_size_in(cache_dir, selection).is_some()
+    }
+
+    /// Builds the inventory using an explicit HuggingFace cache directory.
+    pub fn model_entries_in(&self, cache_dir: &Path) -> Vec<ModelEntry> {
+        self.selections()
+            .into_iter()
+            .map(|selection| {
+                let (available, size_bytes) = self.selection_inventory_in(cache_dir, &selection);
+                ModelEntry {
+                    id: selection.id,
+                    name: selection.name,
+                    size_bytes,
+                    available,
+                }
+            })
+            .collect()
+    }
+
+    fn selection_inventory_in(
+        &self,
+        cache_dir: &Path,
+        selection: &Selection,
+    ) -> (bool, Option<u64>) {
+        match self.inventory_size_in(cache_dir, selection) {
+            Some(size) => (true, Some(size)),
+            None => (false, None),
         }
     }
-    total
+
+    fn inventory_size_in(&self, cache_dir: &Path, selection: &Selection) -> Option<u64> {
+        let resolved = self.resolved_assembly_dir(selection)?;
+        let record = read_assembly_record(&resolved.join("model.json"))?;
+        let sources = record.get("sources")?.as_object()?;
+        if sources.is_empty() {
+            return None;
+        }
+
+        // Validate all source entries before using the removal code's source
+        // collector. A partially readable assembly must not produce a plausible
+        // but incomplete inventory result.
+        for source in sources.values() {
+            let repo = source.get("repo")?.as_str()?;
+            let revision = source.get("revision")?.as_str()?;
+            let repo_name = cache_repo_name(repo)?;
+            if !valid_cache_repo_name(&repo_name) || !valid_cache_revision(revision) {
+                return None;
+            }
+        }
+
+        let files = assembly_cache_files(&record)?;
+        if files.is_empty() {
+            return None;
+        }
+
+        // Use the collector extracted from read_assembly_sources for the
+        // repository/revision set, without adding a repository inferred from
+        // selection.id.
+        let mut repo_commits = HashMap::new();
+        collect_assembly_sources(&record, &mut repo_commits);
+        if repo_commits.is_empty() {
+            return None;
+        }
+
+        // Every source named by the assembly must have its exact snapshot.
+        // Other snapshots in the same repository are irrelevant to inventory.
+        for (repo, revisions) in &repo_commits {
+            for revision in revisions {
+                let snapshot = cache_dir.join(repo).join("snapshots").join(revision);
+                if !snapshot.is_dir() {
+                    return None;
+                }
+            }
+        }
+
+        // Only files explicitly listed by the resolved assembly contribute to
+        // the size. Resolve symlinks so multiple snapshot links to one blob are
+        // counted once within this selection.
+        let mut blobs = HashSet::new();
+        let mut total = 0u64;
+        for file in files {
+            let path = cache_dir
+                .join(&file.repo)
+                .join("snapshots")
+                .join(&file.revision)
+                .join(&file.relative);
+            let metadata = fs::metadata(&path).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let blob = fs::canonicalize(&path).ok()?;
+            if blobs.insert(blob) {
+                total = total.checked_add(metadata.len())?;
+            }
+        }
+
+        // Preserve the old inventory's conservative treatment of empty or
+        // incomplete weight directories.
+        (total > 0).then_some(total)
+    }
+
+    fn resolved_assembly_dir(&self, selection: &Selection) -> Option<PathBuf> {
+        let digest = Path::new(&selection.digest);
+        let mut components = digest.components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+        {
+            return None;
+        }
+
+        // A selection link normally resolves directly to the assembly. Prefer
+        // that target when it has the expected digest, while retaining the
+        // store-root path as a fallback for manually constructed selections.
+        if let Ok(linked) = fs::canonicalize(&selection.path)
+            && linked.file_name().and_then(|name| name.to_str()) == Some(selection.digest.as_str())
+        {
+            return Some(linked);
+        }
+        Some(self.root.join(".resolved").join(&selection.digest))
+    }
 }
 
 /// A selection link in the model store.
@@ -558,16 +629,16 @@ pub fn model_entries() -> Vec<ModelEntry> {
     let Some(store) = ModelStore::default_store() else {
         return Vec::new();
     };
-    store
-        .selections()
-        .into_iter()
-        .map(|selection| ModelEntry {
-            id: selection.id.clone(),
-            name: selection.name.clone(),
-            size_bytes: store.weight_size(&selection),
-            available: store.is_available(&selection),
-        })
-        .collect()
+    store.model_entries_in(&ModelStore::cache_dir())
+}
+
+/// Builds the model inventory from explicit store and HuggingFace cache paths.
+#[allow(dead_code)]
+pub fn model_entries_in(store_root: &Path, cache_dir: &Path) -> Vec<ModelEntry> {
+    ModelStore {
+        root: store_root.to_path_buf(),
+    }
+    .model_entries_in(cache_dir)
 }
 
 /// The JSON shape of the report, as served by `/v1/proxy/deps`.
@@ -1128,13 +1199,19 @@ fn assembly_is_held(resolved: &Path) -> bool {
     )
 }
 
-fn read_assembly_sources(path: &Path, repo_commits: &mut HashMap<String, HashSet<String>>) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(record) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
+#[derive(Debug, Clone)]
+struct AssemblyCacheFile {
+    repo: String,
+    revision: String,
+    relative: PathBuf,
+}
+
+fn read_assembly_record(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
+fn collect_assembly_sources(record: &Value, repo_commits: &mut HashMap<String, HashSet<String>>) {
     if let Some(sources) = record.get("sources").and_then(Value::as_object) {
         for source in sources.values() {
             let Some(repo) = source.get("repo").and_then(Value::as_str) else {
@@ -1161,7 +1238,59 @@ fn read_assembly_sources(path: &Path, repo_commits: &mut HashMap<String, HashSet
     }
 }
 
-fn cache_repo_from_path(path: &Path) -> Option<(String, String)> {
+fn read_assembly_sources(path: &Path, repo_commits: &mut HashMap<String, HashSet<String>>) {
+    if let Some(record) = read_assembly_record(path) {
+        collect_assembly_sources(&record, repo_commits);
+    }
+}
+
+fn valid_cache_repo_name(repo: &str) -> bool {
+    repo.len() > "models--".len()
+        && repo.starts_with("models--")
+        && !repo.contains('/')
+        && !repo.contains('\\')
+        && !repo.contains('\0')
+}
+
+fn valid_cache_revision(revision: &str) -> bool {
+    !revision.is_empty()
+        && revision != "."
+        && revision != ".."
+        && !revision.contains('/')
+        && !revision.contains('\\')
+        && !revision.contains('\0')
+}
+
+fn valid_relative_cache_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn assembly_cache_files(record: &Value) -> Option<Vec<AssemblyCacheFile>> {
+    let files = record.get("files")?.as_object()?;
+    let mut result = Vec::new();
+    for file in files.values() {
+        let path = file.get("path")?.as_str()?;
+        if let Some((repo, revision, relative)) = cache_file_from_path(Path::new(path)) {
+            if !valid_cache_repo_name(&repo)
+                || !valid_cache_revision(&revision)
+                || !valid_relative_cache_path(&relative)
+            {
+                return None;
+            }
+            result.push(AssemblyCacheFile {
+                repo,
+                revision,
+                relative,
+            });
+        }
+    }
+    Some(result)
+}
+
+fn cache_file_from_path(path: &Path) -> Option<(String, String, PathBuf)> {
     let components: Vec<String> = path
         .components()
         .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
@@ -1172,10 +1301,18 @@ fn cache_repo_from_path(path: &Path) -> Option<(String, String)> {
             && components.get(index + 1).map(String::as_str) == Some("snapshots")
             && let Some(commit) = components.get(index + 2)
         {
-            return Some((name.clone(), commit.clone()));
+            let mut relative = PathBuf::new();
+            for component in &components[index + 3..] {
+                relative.push(component);
+            }
+            return Some((name.clone(), commit.clone(), relative));
         }
     }
     None
+}
+
+fn cache_repo_from_path(path: &Path) -> Option<(String, String)> {
+    cache_file_from_path(path).map(|(repo, commit, _)| (repo, commit))
 }
 
 fn remove_owner_pins(
@@ -1556,6 +1693,199 @@ mod tests {
         assert_eq!(selections.len(), 1);
         assert_eq!(selections[0].digest, "abc123");
         assert_eq!(selections[0].id, "unsloth/Some-Model-GGUF:Q4_K_XL");
+    }
+
+    fn link_inventory_selection(store_root: &Path, name: &str, digest: &str) {
+        let group = store_root.join("unsloth");
+        fs::create_dir_all(&group).unwrap();
+        std::os::unix::fs::symlink(format!("../.resolved/{digest}"), group.join(name)).unwrap();
+    }
+
+    fn write_inventory_assembly(store_root: &Path, digest: &str, sources: Value, files: Value) {
+        let resolved = store_root.join(".resolved").join(digest);
+        fs::create_dir_all(&resolved).unwrap();
+        fs::write(
+            resolved.join("model.json"),
+            serde_json::to_vec(&json!({
+                "sources": sources,
+                "files": files,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn link_inventory_cache_file(repo: &Path, revision: &str, relative: &str, blob: &Path) {
+        let link = repo.join("snapshots").join(revision).join(relative);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(blob, link).unwrap();
+    }
+
+    fn inventory_cache_file(
+        cache_dir: &Path,
+        repo: &str,
+        revision: &str,
+        relative: &str,
+    ) -> String {
+        cache_dir
+            .join(repo)
+            .join("snapshots")
+            .join(revision)
+            .join(relative)
+            .display()
+            .to_string()
+    }
+
+    #[test]
+    fn inventory_uses_referenced_commits_and_resolved_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("models");
+        let cache_dir = dir.path().join("hub");
+        let repo_name = "models--unsloth--Model-GGUF";
+        let repo = cache_dir.join(repo_name);
+        let commit_a = "a".repeat(40);
+        let commit_b = "b".repeat(40);
+        let commit_other = "c".repeat(40);
+        let digest_a = "1".repeat(64);
+        let digest_b = "2".repeat(64);
+
+        fs::create_dir_all(repo.join("blobs")).unwrap();
+        let blob_a = repo.join("blobs/a.bin");
+        let blob_b = repo.join("blobs/b.bin");
+        let blob_other = repo.join("blobs/other.bin");
+        fs::write(&blob_a, b"aaaa").unwrap();
+        fs::write(&blob_b, b"bbbbbb").unwrap();
+        fs::write(&blob_other, b"other").unwrap();
+        link_inventory_cache_file(&repo, &commit_a, "model.gguf", &blob_a);
+        link_inventory_cache_file(&repo, &commit_b, "model.gguf", &blob_b);
+        link_inventory_cache_file(&repo, &commit_other, "model.gguf", &blob_other);
+        // A file in a referenced snapshot but absent from model.json is not
+        // part of this resolved assembly and must not affect its size.
+        fs::write(
+            repo.join("snapshots").join(&commit_a).join("unlisted.bin"),
+            b"unlisted",
+        )
+        .unwrap();
+
+        let path_a = inventory_cache_file(&cache_dir, repo_name, &commit_a, "model.gguf");
+        let path_b = inventory_cache_file(&cache_dir, repo_name, &commit_b, "model.gguf");
+        write_inventory_assembly(
+            &store_root,
+            &digest_a,
+            json!({
+                "target": {"repo": "unsloth/Model-GGUF", "revision": commit_a.as_str()}
+            }),
+            json!({
+                "target/model.gguf": {"path": path_a}
+            }),
+        );
+        write_inventory_assembly(
+            &store_root,
+            &digest_b,
+            json!({
+                "target": {"repo": "unsloth/Model-GGUF", "revision": commit_b.as_str()}
+            }),
+            json!({
+                "target/model.gguf": {"path": path_b}
+            }),
+        );
+        link_inventory_selection(&store_root, "Model-GGUF:Q4", &digest_a);
+        link_inventory_selection(&store_root, "Model-GGUF:Q8", &digest_b);
+
+        let entries = model_entries_in(&store_root, &cache_dir);
+        assert_eq!(entries.len(), 2);
+        let q4 = entries
+            .iter()
+            .find(|entry| entry.id.as_str() == "unsloth/Model-GGUF:Q4")
+            .unwrap();
+        let q8 = entries
+            .iter()
+            .find(|entry| entry.id.as_str() == "unsloth/Model-GGUF:Q8")
+            .unwrap();
+        assert!(q4.available);
+        assert!(q8.available);
+        assert_eq!(q4.size_bytes, Some(4));
+        assert_eq!(q8.size_bytes, Some(6));
+    }
+
+    #[test]
+    fn inventory_deduplicates_shared_blobs_within_one_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("models");
+        let cache_dir = dir.path().join("hub");
+        let repo_name = "models--unsloth--Model-GGUF";
+        let repo = cache_dir.join(repo_name);
+        let commit_a = "a".repeat(40);
+        let commit_b = "b".repeat(40);
+        let digest = "3".repeat(64);
+
+        fs::create_dir_all(repo.join("blobs")).unwrap();
+        let shared = repo.join("blobs/shared.bin");
+        let only_a = repo.join("blobs/only-a.bin");
+        let only_b = repo.join("blobs/only-b.bin");
+        fs::write(&shared, b"shared").unwrap();
+        fs::write(&only_a, b"a").unwrap();
+        fs::write(&only_b, b"bb").unwrap();
+        link_inventory_cache_file(&repo, &commit_a, "shared.bin", &shared);
+        link_inventory_cache_file(&repo, &commit_a, "only-a.bin", &only_a);
+        link_inventory_cache_file(&repo, &commit_b, "shared.bin", &shared);
+        link_inventory_cache_file(&repo, &commit_b, "only-b.bin", &only_b);
+
+        let path_a_shared = inventory_cache_file(&cache_dir, repo_name, &commit_a, "shared.bin");
+        let path_a_only = inventory_cache_file(&cache_dir, repo_name, &commit_a, "only-a.bin");
+        let path_b_shared = inventory_cache_file(&cache_dir, repo_name, &commit_b, "shared.bin");
+        let path_b_only = inventory_cache_file(&cache_dir, repo_name, &commit_b, "only-b.bin");
+        write_inventory_assembly(
+            &store_root,
+            &digest,
+            json!({
+                "target": {"repo": "unsloth/Model-GGUF", "revision": commit_a.as_str()},
+                "draft": {"repo": "unsloth/Model-GGUF", "revision": commit_b.as_str()}
+            }),
+            json!({
+                "target/shared.bin": {"path": path_a_shared},
+                "target/only-a.bin": {"path": path_a_only},
+                "draft/shared.bin": {"path": path_b_shared},
+                "draft/only-b.bin": {"path": path_b_only}
+            }),
+        );
+        link_inventory_selection(&store_root, "Model-GGUF:Q4", &digest);
+
+        let store = ModelStore { root: store_root };
+        let selection = store.selections().into_iter().next().unwrap();
+        let expected = b"shared".len() as u64 + b"a".len() as u64 + b"bb".len() as u64;
+        assert_eq!(store.weight_size_in(&cache_dir, &selection), Some(expected));
+        assert!(store.is_available_in(&cache_dir, &selection));
+    }
+
+    #[test]
+    fn inventory_handles_broken_or_missing_model_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("models");
+        let cache_dir = dir.path().join("hub");
+        let digest = "4".repeat(64);
+        link_inventory_selection(&store_root, "Model-GGUF:Q4", &digest);
+        let model_json = store_root
+            .join(".resolved")
+            .join(&digest)
+            .join("model.json");
+        fs::create_dir_all(model_json.parent().unwrap()).unwrap();
+
+        fs::write(&model_json, b"{broken").unwrap();
+        let entries = model_entries_in(&store_root, &cache_dir);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].available);
+        assert_eq!(entries[0].size_bytes, None);
+
+        fs::write(&model_json, b"{}").unwrap();
+        let entries = model_entries_in(&store_root, &cache_dir);
+        assert!(!entries[0].available);
+        assert_eq!(entries[0].size_bytes, None);
+
+        fs::remove_file(&model_json).unwrap();
+        let entries = model_entries_in(&store_root, &cache_dir);
+        assert!(!entries[0].available);
+        assert_eq!(entries[0].size_bytes, None);
     }
 
     #[test]

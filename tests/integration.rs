@@ -1862,6 +1862,32 @@ async fn json_event_lines_drive_download_and_availability() {
         .await
         .unwrap();
     assert_eq!(started.status(), 202);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status: Value = server
+            .client()
+            .get(format!("{}/status?format=json", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let model = status["proxy"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["name"] == "Model-A")
+            .unwrap();
+        if model["availability"]["state"] == "downloading"
+            && !model["availability"]["download"]["repo"].is_null()
+        {
+            assert_eq!(model["availability"]["download"]["repo"], "owner/Model-A");
+            break;
+        }
+        assert!(Instant::now() < deadline, "download repo was not reported");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     wait_for_availability(&server, "Model-A", "available").await;
 }
 
@@ -3357,7 +3383,7 @@ async fn model_catalog_add_rename_remove_and_weights_confirmation() {
             .find(|m| m["name"] == "Model-C Renamed")
             .and_then(|m| m["availability"]["state"].as_str())
             .unwrap_or("missing");
-        if state != "checking" && state != "finalizing" && state != "downloading" {
+        if matches!(state, "available" | "missing" | "failed") {
             break;
         }
         if Instant::now() > deadline {
@@ -3612,4 +3638,186 @@ async fn cli_models_list_uses_authenticated_management_api() {
         stdout.contains("Model-A"),
         "unexpected CLI output: {stdout}"
     );
+}
+
+#[tokio::test]
+async fn model_presets_and_typed_add_validation() {
+    let srv = TestServer::start(Options::default()).await;
+    let presets = srv
+        .client()
+        .get(format!("{}/v1/admin/models/presets", srv.base))
+        .bearer_auth(&srv.management_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(presets.status(), 200);
+    let presets: Value = presets.json().await.unwrap();
+    assert!(presets["models"].as_array().unwrap().len() >= 2);
+    let preset_id = presets["models"][0]["id"].as_str().unwrap();
+
+    let added = srv
+        .client()
+        .post(format!("{}/v1/admin/models", srv.base))
+        .bearer_auth(&srv.management_token)
+        .json(&json!({"preset": preset_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 201);
+    let added: Value = added.json().await.unwrap();
+    assert_eq!(added["id"], preset_id);
+
+    for body in [
+        json!({"id": "owner/Legacy", "args": ["--unknown"]}),
+        json!({"id": "owner/Legacy", "env": {"TOKEN": "secret"}}),
+        json!({"id": "owner/Unknown", "unknown": true}),
+        json!({"id": "owner/Invalid", "generationDefaults": {"temperature": 3.0}}),
+    ] {
+        let response = srv
+            .client()
+            .post(format!("{}/v1/admin/models", srv.base))
+            .bearer_auth(&srv.management_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "body {body} was accepted");
+    }
+}
+
+#[tokio::test]
+async fn lora_availability_and_existing_adapter_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = dir.path().join("adapter.safetensors");
+    std::fs::write(&adapter, b"adapter").unwrap();
+    let srv = TestServer::start(Options::default()).await;
+    let added = srv
+        .client()
+        .post(format!("{}/v1/admin/models", srv.base))
+        .bearer_auth(&srv.management_token)
+        .json(&json!({
+            "id": "owner/WithLora",
+            "name": "WithLora",
+            "lora": {"id": "owner/adapter", "path": adapter}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 201);
+    let added: Value = added.json().await.unwrap();
+    let key = added["key"].as_str().unwrap();
+
+    let availability = srv
+        .client()
+        .get(format!("{}/v1/admin/models/{key}/lora", srv.base))
+        .bearer_auth(&srv.management_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(availability.status(), 200);
+    let availability: Value = availability.json().await.unwrap();
+    assert_eq!(availability["available"], true);
+
+    let download = srv
+        .client()
+        .post(format!("{}/v1/admin/models/{key}/lora/download", srv.base))
+        .bearer_auth(&srv.management_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), 202);
+    let download: Value = download.json().await.unwrap();
+    assert_eq!(download["available"], true);
+}
+
+#[tokio::test]
+async fn add_model_during_prep_gets_deferred_check() {
+    let cache = tempfile::tempdir().unwrap();
+    let srv = TestServer::start(Options {
+        default_args: vec![
+            "--fake-cache-dir".into(),
+            cache.path().to_string_lossy().into_owned(),
+            "--fake-download-delay-ms".into(),
+            "500".into(),
+        ],
+        ..Default::default()
+    })
+    .await;
+    wait_for_availability(&srv, "Model-A", "missing").await;
+    let started = srv
+        .client()
+        .post(format!("{}/v1/admin/models/Model-A/download", srv.base))
+        .bearer_auth(&srv.management_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), 202);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status: Value = srv
+            .client()
+            .get(format!("{}/status?format=json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let state = status["proxy"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["name"] == "Model-A")
+            .unwrap()["availability"]["state"]
+            .as_str()
+            .unwrap();
+        if state == "downloading" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "model A did not start downloading"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let added = srv
+        .client()
+        .post(format!("{}/v1/admin/models", srv.base))
+        .bearer_auth(&srv.management_token)
+        .json(&json!({"id": "owner/Model-C", "name": "Model-C"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 201);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Value = srv
+            .client()
+            .get(format!("{}/status?format=json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let state = status["proxy"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["name"] == "Model-C")
+            .unwrap()["availability"]["state"]
+            .as_str()
+            .unwrap();
+        if matches!(state, "available" | "missing" | "failed") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "deferred check for Model-C did not finish: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
