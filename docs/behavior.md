@@ -20,13 +20,11 @@
   attempt. Before the prepared model starts loading, its process is paused
   while the serving instance is drained and stopped, so two models do not load
   concurrently. Once preparation is complete, the model is marked available;
-  the previous model is restarted only on the next request. The control
-  actions (switch/download/cancel) are available on the local listener and
-  for allowed WireGuard sources; the `X-Freeside-Action` header protects them
-  against cross-site form requests. Host-level WireGuard and DynDNS
+  the previous model is restarted only on the next request. Host-level DynDNS
   configuration lives in `config.json` (edited by the app/operator) and is
   read at startup and on `SIGHUP`; the CLI validates and sends the reload.
-  DDNS check/update triggers are local-listener only.
+  DDNS check/update triggers require the `X-Freeside-Action` header to protect
+  them against cross-site form requests and are local-listener only.
 - **Bounded shutdown:** On `SIGINT`/`SIGTERM`, Freeside immediately marks
   itself as shutting down, rejects new/queued requests with `503
   shutting_down`, and stops accepting new connections. In-flight requests and

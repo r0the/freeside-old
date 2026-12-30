@@ -15,6 +15,7 @@ struct ModelsView: View {
     }
 
     @State private var showingAdd = false
+    @State private var showingToken = false
     @State private var renameTarget: CatalogModel?
     @State private var removeTarget: CatalogModel?
     @State private var deleteWeightsTarget: RemovedCatalogModel?
@@ -31,6 +32,7 @@ struct ModelsView: View {
                 runningHint: "Der lokale Server muss laufen, um Modelle zu verwalten.",
                 managementHint: "Der lokale Server läuft unter einem anderen Benutzer und kann hier nicht verwaltet werden.",
                 loadCatalog: { clearError in await localServer.loadModelCatalog(clearError: clearError) },
+                loadPresets: { await localServer.loadModelPresets() },
                 clearFeedback: { localServer.clearModelCatalogFeedback() },
                 addModel: { request in await localServer.addModel(request) },
                 renameModel: { key, name, aliases in
@@ -42,6 +44,8 @@ struct ModelsView: View {
                 },
                 downloadModel: { key in await localServer.downloadModel(key: key) },
                 cancelModelDownload: { key in await localServer.cancelModelDownload(key: key) },
+                switchModel: { key in await localServer.switchModel(key: key) },
+                downloadLora: { key in await localServer.downloadLora(key: key) },
                 deleteModelWeights: { key in await localServer.deleteModelWeights(key: key) }
             )
         }
@@ -56,6 +60,7 @@ struct ModelsView: View {
             runningHint: "Der Remote-Server muss laufen, um Modelle zu verwalten.",
             managementHint: "Für die Remote-Modellverwaltung wird ein Management-Token benötigt.",
             loadCatalog: { clearError in await appViewModel.loadRemoteModelCatalog(clearError: clearError) },
+            loadPresets: { await appViewModel.loadRemoteModelPresets() },
             clearFeedback: { appViewModel.clearRemoteModelCatalogFeedback() },
             addModel: { request in await appViewModel.addRemoteModel(request) },
             renameModel: { key, name, aliases in
@@ -67,6 +72,8 @@ struct ModelsView: View {
             },
             downloadModel: { key in await appViewModel.downloadRemoteModel(key: key) },
             cancelModelDownload: { key in await appViewModel.cancelRemoteModelDownload(key: key) },
+            switchModel: { key in await appViewModel.switchRemoteModel(key: key) },
+            downloadLora: { key in await appViewModel.downloadRemoteLora(key: key) },
             deleteModelWeights: { key in await appViewModel.deleteRemoteModelWeights(key: key) }
         )
     }
@@ -116,6 +123,9 @@ struct ModelsView: View {
         }
         .sheet(isPresented: $showingAdd) {
             AddModelSheet(modelCatalog: modelCatalog)
+        }
+        .sheet(isPresented: $showingToken) {
+            ManagementTokenSheet()
         }
         .sheet(item: $renameTarget) { model in
             RenameModelSheet(model: model, modelCatalog: modelCatalog)
@@ -171,6 +181,15 @@ struct ModelsView: View {
                 }
                 .buttonStyle(.glass)
                 .disabled(modelCatalog.busy)
+
+                if kind == .remote {
+                    Button {
+                        showingToken = true
+                    } label: {
+                        Label("Management-Token", systemImage: "key")
+                    }
+                    .buttonStyle(.glass)
+                }
 
                 Button {
                     modelCatalog.clearFeedback()
@@ -250,8 +269,22 @@ struct ModelsView: View {
         }
     }
 
+    private func modelParameterDetails(_ model: CatalogModel) -> String {
+        var parts: [String] = []
+        if let defaults = model.generationDefaults {
+            var values: [String] = []
+            if let temperature = defaults.temperature { values.append("temperature \(temperature)") }
+            if let topP = defaults.topP { values.append("topP \(topP)") }
+            if let topK = defaults.topK { values.append("topK \(topK)") }
+            if !values.isEmpty { parts.append("Defaults: \(values.joined(separator: ", "))") }
+        }
+        if let lora = model.lora { parts.append("LoRA: \(lora.id)") }
+        return parts.joined(separator: " · ")
+    }
+
     private func modelRow(_ model: CatalogModel, total: Int, anyPreparing: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let parameterDetails = modelParameterDetails(model)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(model.name)
                     .font(.callout.weight(.semibold))
@@ -276,14 +309,8 @@ struct ModelsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if !model.args.isEmpty || !model.env.isEmpty {
-                let parts = [
-                    model.args.isEmpty ? nil : "Args: \(model.args.joined(separator: " "))",
-                    model.env.isEmpty
-                        ? nil
-                        : "Env: \(model.env.keys.sorted().joined(separator: ", "))",
-                ].compactMap { $0 }
-                Text(parts.joined(separator: " · "))
+            if !parameterDetails.isEmpty {
+                Text(parameterDetails)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -308,6 +335,22 @@ struct ModelsView: View {
             }
             HStack(spacing: 8) {
                 downloadControl(model, anyPreparing: anyPreparing)
+                Button {
+                    modelCatalog.clearFeedback()
+                    Task { await modelCatalog.switchModel(model.key) }
+                } label: {
+                    Label("Laden", systemImage: "arrow.up.circle")
+                }
+                .disabled(!modelCatalog.canManage || !modelCatalog.isRunning || modelCatalog.busy)
+                if model.lora != nil {
+                    Button {
+                        modelCatalog.clearFeedback()
+                        Task { await modelCatalog.downloadLora(model.key) }
+                    } label: {
+                        Label("LoRA laden", systemImage: "arrow.down.circle")
+                    }
+                    .disabled(!modelCatalog.canManage || !modelCatalog.isRunning || modelCatalog.busy)
+                }
                 if !model.isDefault {
                     Button {
                         modelCatalog.clearFeedback()
@@ -457,6 +500,64 @@ struct ModelsView: View {
     }
 }
 
+// MARK: - Management token sheet
+
+private struct ManagementTokenSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var appViewModel: AppViewModel
+
+    @State private var token = ""
+    @State private var localError: String?
+
+    private var canSave: Bool {
+        !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Management-Token")
+                .font(.headline)
+            Text(
+                "Der Token liegt auf dem Remote-Server neben der state.json in der Datei management-token (oder in FREESIDE_MANAGEMENT_TOKEN). Er wird nur in der Keychain gespeichert."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            SecureField("Management-Token", text: $token)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+            if let localError {
+                Label(localError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                Button("Abbrechen") { dismiss() }
+                    .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Speichern") { save() }
+                    .buttonStyle(.glassProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
+            }
+        }
+        .padding()
+        .frame(width: 460)
+    }
+
+    private func save() {
+        localError = nil
+        if let error = appViewModel.saveRemoteManagementToken(token) {
+            localError = error
+            return
+        }
+        dismiss()
+        Task { await appViewModel.loadRemoteModelCatalog() }
+    }
+}
+
 // MARK: - Add sheet
 
 private struct AddModelSheet: View {
@@ -466,14 +567,20 @@ private struct AddModelSheet: View {
     @State private var id = ""
     @State private var name = ""
     @State private var aliasesText = ""
-    @State private var argsText = ""
-    @State private var envText = ""
+    @State private var temperatureText = ""
+    @State private var topPText = ""
+    @State private var topKText = ""
+    @State private var loraIDText = ""
+    @State private var loraRevisionText = ""
+    @State private var loraPathText = ""
     @State private var makeDefault = false
+    @State private var presets: [ModelPreset] = []
+    @State private var selectedPreset = ""
     @State private var localError: String?
     @State private var submitting = false
 
     private var canSubmit: Bool {
-        !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        (!id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !selectedPreset.isEmpty)
             && !submitting
             && !modelCatalog.busy
     }
@@ -487,19 +594,24 @@ private struct AddModelSheet: View {
             )
             .font(.caption)
             .foregroundStyle(.secondary)
+            if !presets.isEmpty {
+                Picker("Kuratiertes Modell", selection: $selectedPreset) {
+                    Text("Eigene Modell-ID").tag("")
+                    ForEach(presets) { preset in
+                        Text(preset.name).tag(preset.id)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
             sheetField("Modell-ID (Hugging Face)", text: $id, prompt: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL")
             sheetField("Anzeigename (optional)", text: $name, prompt: "Qwen4-35B-A3B")
             sheetField("Aliase (kommagetrennt)", text: $aliasesText, prompt: "qwen, q4")
-            sheetEditor(
-                "Zusätzliche Argumente (eine Zeile pro Argument)",
-                text: $argsText,
-                placeholder: "--lora ~/.local/share/freeside/loras/german"
-            )
-            sheetEditor(
-                "Umgebungsvariablen (eine Zeile KEY=VALUE)",
-                text: $envText,
-                placeholder: "HF_HOME=~/.cache/huggingface"
-            )
+            sheetField("Temperature (optional)", text: $temperatureText, prompt: "0.7")
+            sheetField("Top P (optional)", text: $topPText, prompt: "0.9")
+            sheetField("Top K (optional)", text: $topKText, prompt: "40")
+            sheetField("LoRA-ID (optional)", text: $loraIDText, prompt: "owner/adapter")
+            sheetField("LoRA-Revision (optional)", text: $loraRevisionText, prompt: "main")
+            sheetField("LoRA-lokaler Pfad (optional)", text: $loraPathText, prompt: "~/loras/german")
             Toggle("Als Standardmodell verwenden", isOn: $makeDefault)
                 .toggleStyle(.switch)
             if let localError {
@@ -524,37 +636,69 @@ private struct AddModelSheet: View {
         }
         .padding()
         .frame(width: 520)
+        .task {
+            presets = await modelCatalog.loadPresets()
+        }
     }
 
     private func submit() async {
         localError = nil
-        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = presets.first { $0.id == selectedPreset }
+        let trimmedID = preset?.id ?? id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else {
             localError = "Modell-ID darf nicht leer sein."
             return
         }
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let aliases = aliasesText
+        let trimmedName = preset?.name ?? name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aliases = preset?.aliases ?? aliasesText
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let args = argsText
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let (env, envError) = parseEnv(envText)
-        if let envError {
-            localError = envError
+        func optionalDouble(_ text: String, named name: String, range: ClosedRange<Double>) -> Double?? {
+            let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.isEmpty { return .some(nil) }
+            guard let number = Double(value), range.contains(number) else {
+                return nil
+            }
+            return .some(number)
+        }
+        guard let temperature = optionalDouble(temperatureText, named: "Temperature", range: 0...2),
+              let topP = optionalDouble(topPText, named: "Top P", range: 0...1)
+        else {
+            localError = "Temperature oder Top P ist ungültig."
             return
         }
+        let topKTextTrimmed = topKText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topK: Int?
+        if topKTextTrimmed.isEmpty {
+            topK = nil
+        } else if let value = Int(topKTextTrimmed), value >= 0 {
+            topK = value
+        } else {
+            localError = "Top K muss eine nichtnegative Ganzzahl sein."
+            return
+        }
+        let generationDefaults = GenerationDefaults(
+            temperature: temperature,
+            topP: topP,
+            topK: topK
+        )
+        let loraID = loraIDText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lora = loraID.isEmpty ? nil : LoraReference(
+            id: loraID,
+            revision: loraRevisionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil : loraRevisionText.trimmingCharacters(in: .whitespacesAndNewlines),
+            path: loraPathText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil : loraPathText.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         submitting = true
         defer { submitting = false }
         let request = ModelAddRequest(
             id: trimmedID,
             name: trimmedName.isEmpty ? nil : trimmedName,
             aliases: aliases,
-            args: args,
-            env: env,
+            generationDefaults: generationDefaults,
+            lora: lora,
             makeDefault: makeDefault
         )
         if await modelCatalog.addModel(request) {
@@ -861,23 +1005,4 @@ private func sheetEditor(_ label: String, text: Binding<String>, placeholder: St
                     .strokeBorder(.secondary.opacity(0.3))
             )
     }
-}
-
-private func parseEnv(_ text: String) -> ([String: String], String?) {
-    var env: [String: String] = [:]
-    for (index, rawLine) in text.split(whereSeparator: \.isNewline).enumerated() {
-        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        if line.isEmpty { continue }
-        guard let equals = line.firstIndex(of: "=") else {
-            return ([:], "Zeile \(index + 1): erwartet KEY=VALUE.")
-        }
-        let key = line[..<equals].trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = line[line.index(after: equals)...]
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            return ([:], "Zeile \(index + 1): KEY darf nicht leer sein.")
-        }
-        env[key] = value
-    }
-    return (env, nil)
 }

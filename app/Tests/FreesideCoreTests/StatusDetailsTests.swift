@@ -27,7 +27,7 @@ import Testing
           "aliases": ["a"],
           "availability": {
             "state": "downloading", "localAvailable": false,
-            "download": {"percent": 55, "doneBytes": 5e8, "totalBytes": 1e9,
+            "download": {"repo": "incoai/Model-DFlash2", "percent": 55, "doneBytes": 5e8, "totalBytes": 1e9,
                           "bytesPerSecond": 1e7, "etaSeconds": 50}
           }
         }],
@@ -72,6 +72,7 @@ import Testing
     #expect(model.availability?.state == "downloading")
     #expect(model.availability?.download?.percent == 55)
     #expect(model.availability?.download?.bytesPerSecond == 1e7)
+    #expect(model.availability?.download?.repo == "incoai/Model-DFlash2")
     #expect(status.proxy.stats?.session?.totals?.requests == 5)
     #expect(status.proxy.stats?.overall?.totals?.requests == 20)
     #expect(status.proxy.stats?.lastGeneration?.tokensPerSecond == 42.5)

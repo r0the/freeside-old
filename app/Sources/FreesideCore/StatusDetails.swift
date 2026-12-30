@@ -71,6 +71,7 @@ public enum JSONValue: Decodable, Sendable, Equatable {
 }
 
 public struct DownloadProgress: Decodable, Sendable {
+    public var repo: String?
     public var percent: Double?
     public var doneBytes: Double?
     public var totalBytes: Double?
@@ -78,11 +79,12 @@ public struct DownloadProgress: Decodable, Sendable {
     public var etaSeconds: Double?
 
     enum CodingKeys: String, CodingKey {
-        case percent, doneBytes, totalBytes, bytesPerSecond, etaSeconds
+        case repo, percent, doneBytes, totalBytes, bytesPerSecond, etaSeconds
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try c.decodeIfPresent(String.self, forKey: .repo)
         percent = try c.decodeIfPresent(Double.self, forKey: .percent)
         doneBytes = try c.decodeIfPresent(Double.self, forKey: .doneBytes)
         totalBytes = try c.decodeIfPresent(Double.self, forKey: .totalBytes)

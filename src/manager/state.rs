@@ -5,8 +5,55 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
-/// Lokale Verfügbarkeit eines Modells (Fakt über den lokalen Cache),
-/// unabhängig davon, ob gerade ein Preparation-Job läuft.
+/// Immutable identity of a catalog model at a point in time.
+///
+/// Catalog names and upstream ids can change while a request is queued. Keep
+/// the slot for lifecycle comparisons, but use the stable key for statistics
+/// and the complete snapshot for request/grant binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRef {
+    pub slot: usize,
+    pub key: String,
+    pub name: String,
+    pub upstream_id: String,
+}
+
+impl ModelRef {
+    pub fn from_model(model: &crate::config::Model) -> Self {
+        Self {
+            slot: model.slot,
+            key: model.key.clone(),
+            name: model.name.clone(),
+            upstream_id: model.id.clone(),
+        }
+    }
+}
+
+/// A model snapshot is the same immutable value, with a domain-specific name
+/// for state that must survive catalog removal or renames.
+pub type ModelSnapshot = ModelRef;
+
+/// Identity of one ready serving instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceRef {
+    pub model: ModelRef,
+    pub instance_id: u64,
+}
+
+/// Legacy JSON responses used `previousModel` as a display name. Serializing
+/// the snapshot as its name keeps existing HTTP responses unchanged while the
+/// Rust grant still carries the complete snapshot.
+impl serde::Serialize for ModelRef {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.name)
+    }
+}
+
+/// Local availability of a model (fact about the local cache),
+/// regardless of whether a preparation job is currently running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Local {
     Unknown { last_error: Option<String> },
@@ -48,7 +95,7 @@ impl ServeFailure {
     }
 }
 
-/// Lebenszyklus der einen Serving-Instanz.
+/// Lifecycle of the single serving instance.
 #[derive(Debug)]
 pub(super) enum Serving {
     Idle,
@@ -98,9 +145,13 @@ impl Serving {
         }
     }
 
-    pub(super) fn ready_model(&self) -> Option<usize> {
+    /// Slot and instance are captured together so a grant cannot combine a
+    /// model from one serving instance with an id from another.
+    pub(super) fn ready_identity(&self) -> Option<(usize, u64)> {
         match self {
-            Serving::Ready { model, .. } => Some(*model),
+            Serving::Ready {
+                model, instance, ..
+            } => Some((*model, *instance)),
             _ => None,
         }
     }
@@ -152,7 +203,7 @@ impl Serving {
     }
 }
 
-/// Projektion der Serving-Phase für API/Status (kein gespeicherter Zustand).
+/// Projection of the serving phase for API/status (not stored state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Stopped,
@@ -188,6 +239,7 @@ impl Lifecycle {
 
 #[derive(Debug, Clone)]
 pub(super) struct DownloadProgress {
+    pub(super) repo: Option<String>,
     pub(super) done_bytes: f64,
     pub(super) total_bytes: Option<f64>,
     pub(super) percent: Option<f64>,
@@ -200,6 +252,7 @@ pub(super) struct DownloadProgress {
 impl DownloadProgress {
     pub(super) fn initial() -> Self {
         Self {
+            repo: None,
             done_bytes: 0.0,
             total_bytes: None,
             percent: None,
@@ -217,6 +270,7 @@ impl DownloadProgress {
                 .map(|t| (self.done_bytes / t * 100.0).clamp(0.0, 100.0))
         });
         json!({
+            "repo": self.repo.clone(),
             "doneBytes": self.done_bytes.round(),
             "totalBytes": self.total_bytes.map(|v| v.round()),
             "percent": percent,
@@ -227,7 +281,7 @@ impl DownloadProgress {
     }
 }
 
-/// Faktische lokale Verfügbarkeit eines Modells.
+/// Actual local availability of a model.
 #[derive(Debug, Clone)]
 pub(super) struct ModelSlot {
     pub(super) local: Local,
@@ -270,7 +324,7 @@ impl PrepStage {
     }
 }
 
-/// Der höchstens eine globale Preparation-Job (Check/Download/Finalisierung).
+/// At most one global preparation job (check/download/finalization).
 #[derive(Debug)]
 pub(super) struct PrepJob {
     pub(super) model: usize,
@@ -327,9 +381,9 @@ pub(super) struct ActiveRequest {
     pub(super) generation: bool,
     pub(super) started_at: String,
     pub(super) started_ms: Instant,
-    /// Heuristische Kontextgröße (Body-Scan, Zeichen/4) — nur für die
-    /// Prefill-Schätzung aktiver Streaming-Requests; `tokens_in` ersetzt sie,
-    /// sobald die `usage` des Upstreams eingetroffen ist.
+    /// Heuristic context size (body scan, characters / 4) — only for the
+    /// prefill estimate of active streaming requests; `tokens_in` replaces it,
+    /// once the upstream's `usage` has arrived.
     pub(super) estimated_prompt_tokens: Option<u64>,
     pub(super) tokens_in: Option<f64>,
     pub(super) tokens_out: Option<f64>,
@@ -369,28 +423,35 @@ pub struct MetricsPatch {
     pub effort: Option<String>,
 }
 
-/// Einzige Wahrheit über Serving-, lokale Verfügbarkeits-, Preparation- und
-/// Lebenszyklus-Zustände. Übergänge laufen ausschließlich über die Methoden
-/// dieses Typs; Status-/API-Ansichten werden daraus abgeleitet.
+/// Single source of truth for serving, local availability, preparation, and
+/// lifecycle states. Transitions go exclusively through this type's methods;
+/// status/API views are derived from them.
 ///
-/// Abgrenzung Statistik: Request-Statistiken liegen nicht mehr
-/// hier (keine `session_records`, kein `StatsStore`); sie werden inkrementell
-/// von der dedizierten `StatsEngine` (`src/stats.rs`) geführt. Hier bleiben
-/// nur Live-Zähler (`request_counts`, `by_model_counts`), der begrenzte
-/// `model_history`-Ringpuffer und `last_generation`.
+/// Statistics boundary: request statistics are no longer
+/// kept here (no `session_records`, no `StatsStore`); they are maintained
+/// incrementally by the dedicated `StatsEngine` (`src/stats.rs`). Only live
+/// counters (`request_counts`, `by_model_counts`), the bounded
+/// `model_history` ring buffer, and `last_generation` remain here.
 pub(super) struct RouterState {
     pub(super) serving: Serving,
     pub(super) lifecycle: Lifecycle,
     pub(super) models: Vec<ModelSlot>,
     pub(super) prep: Option<PrepJob>,
-    pub(super) last_model: Option<usize>,
+    /// Snapshots captured when a model is scheduled for serving. Slots are
+    /// never reused, so these snapshots remain useful after catalog removal.
+    pub(super) model_refs: BTreeMap<usize, ModelRef>,
+    pub(super) last_model: Option<ModelSnapshot>,
     pub(super) last_switch_ms: Option<u64>,
     pub(super) pending_switch: Option<usize>,
     pub(super) instance_seq: u64,
     pub(super) next_request_id: u64,
     pub(super) next_queue_id: u64,
     pub(super) request_counts: Counter,
+    /// Live counters keyed by the stable catalog key.
     pub(super) by_model_counts: BTreeMap<String, Counter>,
+    /// Legacy live counters keyed by display name, retained for the existing
+    /// `byModel` response while `byModelKey` exposes stable aggregation.
+    pub(super) by_model_display_counts: BTreeMap<String, Counter>,
     pub(super) model_history: VecDeque<ModelHistoryEntry>,
     pub(super) last_generation: Option<Value>,
     pub(super) active: BTreeMap<u64, ActiveRequest>,
@@ -407,6 +468,7 @@ impl RouterState {
             lifecycle: Lifecycle::Running,
             models: (0..model_count).map(|_| ModelSlot::unknown()).collect(),
             prep: None,
+            model_refs: BTreeMap::new(),
             last_model: None,
             last_switch_ms: None,
             pending_switch: None,
@@ -415,6 +477,7 @@ impl RouterState {
             next_queue_id: 1,
             request_counts: Counter::default(),
             by_model_counts: BTreeMap::new(),
+            by_model_display_counts: BTreeMap::new(),
             model_history: VecDeque::new(),
             last_generation: None,
             active: BTreeMap::new(),
@@ -433,9 +496,17 @@ impl RouterState {
         }
     }
 
-    // ----- Serving-Übergänge -----
+    pub(super) fn remember_model_ref(&mut self, model: ModelRef) {
+        self.model_refs.insert(model.slot, model);
+    }
 
-    /// `Idle`/`Failed` → `Starting`; erhöht die Instanz-ID und ersetzt den Logpuffer.
+    pub(super) fn model_ref(&self, slot: usize) -> Option<ModelRef> {
+        self.model_refs.get(&slot).cloned()
+    }
+
+    // ----- Serving transitions -----
+
+    /// `Idle`/`Failed` → `Starting`; increments the instance ID and replaces the log buffer.
     pub(super) fn begin_serving(
         &mut self,
         model_key: usize,
@@ -468,7 +539,7 @@ impl RouterState {
         }
     }
 
-    /// `Starting` → `Ready` (benötigt eine PID), setzt das Modell lokal auf `Available`.
+    /// `Starting` → `Ready` (requires a PID); sets the model's local state to `Available`.
     pub(super) fn mark_serving_ready(&mut self, model_key: usize) -> Option<String> {
         match std::mem::replace(&mut self.serving, Serving::Idle) {
             Serving::Starting {
@@ -545,8 +616,8 @@ impl RouterState {
         self.loading_progress = None;
     }
 
-    /// Fehlgeschlagener Start: bei fehlendem Modell wird `Local::Missing` gesetzt
-    /// und die Instanz bleibt `Idle`; sonst `Serving::Failed` + `Local::Unknown`.
+    /// Failed start: if the model is missing, `Local::Missing` is set
+    /// and the instance remains `Idle`; otherwise `Serving::Failed` + `Local::Unknown`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn mark_start_failed(
         &mut self,
@@ -606,7 +677,7 @@ impl RouterState {
         missing
     }
 
-    // ----- Lokale Verfügbarkeit -----
+    // ----- Local availability -----
 
     pub(super) fn set_local(&mut self, model_key: usize, local: Local) {
         if let Some(slot) = self.models.get_mut(model_key) {
@@ -619,8 +690,8 @@ impl RouterState {
         self.models.get(model_key).map(|s| &s.local)
     }
 
-    /// Effektiver Verfügbarkeits-String (Job-Zustand vor lokalem Zustand),
-    /// wie ihn `/status`, `/v1/models` und Fehlermeldungen verwenden.
+    /// Effective availability string (job state before local state),
+    /// as used by `/status`, `/v1/models`, and error messages.
     pub(super) fn availability_state(&self, model_key: usize) -> &'static str {
         if let Some(job) = self.prep.as_ref().filter(|j| j.model == model_key) {
             job.stage.as_str()
@@ -707,6 +778,35 @@ mod tests {
         assert_eq!(state.local(0), Some(&Local::Available));
         assert_eq!(state.availability_state(0), "available");
         assert_eq!(state.serving.instance(), Some(instance));
+    }
+
+    #[test]
+    fn ready_identity_binds_slot_and_instance_atomically() {
+        let mut state = test_state(1);
+        let (instance, _, _) = state.begin_serving(0, "M", "owner/M");
+        state.set_starting_pid(Some(4711));
+        state.mark_serving_ready(0).unwrap();
+        assert_eq!(state.serving.ready_identity(), Some((0, instance)));
+
+        state.begin_stopping();
+        assert_eq!(state.serving.ready_identity(), None);
+    }
+
+    #[test]
+    fn model_snapshots_survive_catalog_slot_removal() {
+        let mut state = test_state(1);
+        let snapshot = ModelRef {
+            slot: 0,
+            key: "stable-key".into(),
+            name: "Old name".into(),
+            upstream_id: "owner/old".into(),
+        };
+        state.remember_model_ref(snapshot.clone());
+        state.last_model = Some(snapshot.clone());
+        state.models.clear();
+
+        assert_eq!(state.model_ref(0), Some(snapshot.clone()));
+        assert_eq!(state.last_model, Some(snapshot));
     }
 
     #[test]

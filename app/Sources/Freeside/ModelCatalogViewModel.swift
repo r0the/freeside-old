@@ -14,6 +14,7 @@ struct ModelCatalogViewModel {
     var managementHint: String
 
     var loadCatalog: (Bool) async -> Void
+    var loadPresets: () async -> [ModelPreset]
     var clearFeedback: () -> Void
     var addModel: (ModelAddRequest) async -> Bool
     var renameModel: (String, String, [String]) async -> Bool
@@ -21,5 +22,7 @@ struct ModelCatalogViewModel {
     var removeModel: (String, String?) async -> Bool
     var downloadModel: (String) async -> Bool
     var cancelModelDownload: (String) async -> Bool
+    var switchModel: (String) async -> Bool
+    var downloadLora: (String) async -> Bool
     var deleteModelWeights: (String) async -> Bool
 }

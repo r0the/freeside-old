@@ -14,11 +14,39 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+fn model_name(cfg: &crate::config::Config, slot: usize) -> String {
+    cfg.model(slot)
+        .map(|model| model.name.clone())
+        .or_else(|| cfg.catalog.removed_info(slot).map(|(_, name, _)| name))
+        .unwrap_or_else(|| "unknown model".into())
+}
+
+fn model_catalog_key(cfg: &crate::config::Config, slot: usize) -> String {
+    cfg.model(slot)
+        .map(|model| model.key.clone())
+        .or_else(|| cfg.catalog.removed_info(slot).map(|(key, _, _)| key))
+        .unwrap_or_default()
+}
+
+fn model_upstream(cfg: &crate::config::Config, slot: usize) -> String {
+    cfg.model(slot)
+        .map(|model| model.id.clone())
+        .or_else(|| cfg.catalog.removed_info(slot).map(|(_, _, id)| id))
+        .unwrap_or_default()
+}
+
 impl Manager {
     pub async fn model_unavailable_error(&self, model_key: usize) -> Option<ApiError> {
+        let Some(model) = self.cfg.model(model_key) else {
+            return Some(ApiError::new(
+                404,
+                "model_not_found",
+                "model is not configured",
+            ));
+        };
         let inner = self.inner.lock().await;
         let slot = inner.models.get(model_key)?;
-        let name = &self.cfg.require_model(model_key).name;
+        let name = model.name.clone();
         let detail = if let Some(job) = inner.prep.as_ref().filter(|j| j.model == model_key) {
             match job.stage {
                 PrepStage::Checking => "Its local availability is being checked.".to_string(),
@@ -60,6 +88,13 @@ impl Manager {
     }
 
     pub async fn start_download(self: &Arc<Self>, model_key: usize) -> Result<Value, ApiError> {
+        if self.cfg.model(model_key).is_none() {
+            return Err(ApiError::new(
+                404,
+                "model_not_found",
+                "model is not configured",
+            ));
+        }
         let mut handle_slot = self.prep_handle.lock().await;
         let (rx, availability) = {
             let mut guard = self.inner.lock().await;
@@ -77,7 +112,7 @@ impl Manager {
                     "download_in_progress",
                     format!(
                         "A download for {} is already in progress",
-                        self.cfg.require_model(job.model).name
+                        model_name(&self.cfg, job.model)
                     ),
                 ));
             }
@@ -90,7 +125,7 @@ impl Manager {
                     "already_available",
                     format!(
                         "{} is already available locally",
-                        self.cfg.require_model(model_key).name
+                        model_name(&self.cfg, model_key)
                     ),
                 ));
             }
@@ -121,12 +156,12 @@ impl Manager {
             "model.download.start",
             &format!(
                 "Starting background preparation for {}",
-                self.cfg.require_model(model_key).name
+                model_name(&self.cfg, model_key)
             ),
             Logger::with_fields(vec![
-                ("model", json!(self.cfg.require_model(model_key).name)),
-                ("modelKey", json!(self.cfg.require_model(model_key).key)),
-                ("upstreamModel", json!(self.cfg.require_model(model_key).id)),
+                ("model", json!(model_name(&self.cfg, model_key))),
+                ("modelKey", json!(model_catalog_key(&self.cfg, model_key))),
+                ("upstreamModel", json!(model_upstream(&self.cfg, model_key))),
             ]),
         );
         let mgr = self.clone();
@@ -137,26 +172,35 @@ impl Manager {
         drop(handle_slot);
         Ok(json!({
             "object": "proxy.download",
-            "model": self.cfg.require_model(model_key).name,
+            "model": model_name(&self.cfg, model_key),
             "availability": availability,
         }))
     }
 
     pub(super) async fn start_check_only(self: &Arc<Self>, model_key: usize) -> bool {
+        let Some(model) = self.cfg.model(model_key) else {
+            self.pending_checks.lock().unwrap().remove(&model_key);
+            return false;
+        };
         let mut handle_slot = self.prep_handle.lock().await;
         let rx = {
             let mut guard = self.inner.lock().await;
             let inner = &mut *guard;
             if inner.prep.is_some() {
+                drop(guard);
+                self.pending_checks.lock().unwrap().insert(model_key);
                 return false;
             }
             if inner.lifecycle.is_shutting_down() {
+                self.pending_checks.lock().unwrap().remove(&model_key);
                 return false;
             }
             let Some(slot) = inner.models.get_mut(model_key) else {
+                self.pending_checks.lock().unwrap().remove(&model_key);
                 return false;
             };
             if !matches!(slot.local, Local::Unknown { .. }) {
+                self.pending_checks.lock().unwrap().remove(&model_key);
                 return false;
             }
             slot.local = Local::Unknown { last_error: None };
@@ -176,11 +220,11 @@ impl Manager {
             "model.local.check",
             &format!(
                 "Checking whether {} is available locally at startup",
-                self.cfg.require_model(model_key).name
+                model.name
             ),
             Logger::with_fields(vec![
-                ("model", json!(self.cfg.require_model(model_key).name)),
-                ("modelKey", json!(self.cfg.require_model(model_key).key)),
+                ("model", json!(model.name)),
+                ("modelKey", json!(model.key)),
             ]),
         );
         let mgr = self.clone();
@@ -239,12 +283,19 @@ impl Manager {
     }
 
     pub async fn cancel_download(&self, model_key: usize) -> Result<Value, ApiError> {
+        if self.cfg.model(model_key).is_none() {
+            return Err(ApiError::new(
+                404,
+                "model_not_found",
+                "model is not configured",
+            ));
+        }
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
         let Some(job) = inner.prep.as_mut() else {
             return Ok(json!({
                 "object": "proxy.download.cancel",
-                "model": self.cfg.require_model(model_key).name,
+                "model": model_name(&self.cfg, model_key),
                 "status": "not_running",
             }));
         };
@@ -254,7 +305,7 @@ impl Manager {
                 "different_download",
                 format!(
                     "A download for {} is currently running",
-                    self.cfg.require_model(job.model).name
+                    model_name(&self.cfg, job.model)
                 ),
             ));
         }
@@ -262,7 +313,7 @@ impl Manager {
             PrepStage::Cancelling => {
                 return Ok(json!({
                     "object": "proxy.download.cancel",
-                    "model": self.cfg.require_model(model_key).name,
+                    "model": model_name(&self.cfg, model_key),
                     "status": "cancelling",
                 }));
             }
@@ -302,22 +353,22 @@ impl Manager {
             "model.download.cancel",
             &format!(
                 "Cancelling preparation for {}",
-                self.cfg.require_model(model_key).name
+                model_name(&self.cfg, model_key)
             ),
             Logger::with_fields(vec![
-                ("model", json!(self.cfg.require_model(model_key).name)),
-                ("modelKey", json!(self.cfg.require_model(model_key).key)),
+                ("model", json!(model_name(&self.cfg, model_key))),
+                ("modelKey", json!(model_catalog_key(&self.cfg, model_key))),
             ]),
         );
         Ok(json!({
             "object": "proxy.download.cancel",
-            "model": self.cfg.require_model(model_key).name,
+            "model": model_name(&self.cfg, model_key),
             "status": "cancelling",
         }))
     }
 
-    /// Beendet den globalen Preparation-Job für `model_key` (falls vorhanden),
-    /// setzt optional das lokale Ergebnis und räumt den Task-Handle auf.
+    /// Ends the global preparation job for `model_key` (if present),
+    /// optionally sets the local result, and clears the task handle.
     pub(super) async fn finish_prep_job(&self, model_key: usize, local: Option<Local>) {
         let mut handle_slot = self.prep_handle.lock().await;
         let mut guard = self.inner.lock().await;
@@ -330,6 +381,35 @@ impl Manager {
         }
         if inner.prep.is_none() {
             *handle_slot = None;
+            self.check_wake.notify_one();
+        }
+    }
+
+    /// Starts deferred checks serially after the current preparation job ends.
+    pub(super) async fn deferred_check_loop(self: Arc<Self>) {
+        let mut shutdown_rx = self.subscribe_shutdown();
+        loop {
+            tokio::select! {
+                _ = self.check_wake.notified() => {}
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+            }
+            let next = {
+                let inner = self.inner.lock().await;
+                let mut pending = self.pending_checks.lock().unwrap();
+                pending.retain(|slot| {
+                    self.cfg.model(*slot).is_some_and(|_| {
+                        matches!(
+                            inner.models.get(*slot).map(|slot| &slot.local),
+                            Some(Local::Unknown { .. })
+                        )
+                    })
+                });
+                pending.first().copied()
+            };
+            if let Some(next) = next {
+                self.pending_checks.lock().unwrap().remove(&next);
+                self.start_check_only(next).await;
+            }
         }
     }
 
@@ -428,13 +508,23 @@ impl Manager {
                     let now = Instant::now();
                     let prev = job.progress.get_or_insert_with(DownloadProgress::initial);
                     let elapsed = now.duration_since(prev.updated_instant).as_secs_f64();
-                    let delta = done_bytes - prev.done_bytes;
+                    let repo_changed = prev.repo.as_deref() != Some(repo.as_str());
+                    if repo_changed {
+                        prev.bytes_per_second = None;
+                        prev.eta_seconds = None;
+                    }
+                    let delta = if repo_changed {
+                        0.0
+                    } else {
+                        done_bytes - prev.done_bytes
+                    };
                     if delta > 0.0 && elapsed >= 0.05 {
                         let rate = delta / elapsed;
                         prev.bytes_per_second = Some(rate);
                         prev.eta_seconds = (total_bytes > done_bytes && rate > 0.0)
                             .then_some((total_bytes - done_bytes) / rate);
                     }
+                    prev.repo = Some(repo.clone());
                     prev.done_bytes = done_bytes;
                     prev.total_bytes = Some(total_bytes);
                     prev.percent = Some(percent.unwrap_or_else(|| {

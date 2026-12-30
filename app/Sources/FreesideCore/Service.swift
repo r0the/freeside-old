@@ -167,96 +167,6 @@ public enum ConfigInstaller {
     }
 }
 
-/// Bundled third-party runtime tools (wireguard-go, wg). There is no
-/// fallback to Homebrew or PATH.
-public enum BundledTools {
-    public static func resolve(binary: FreesideBinary? = nil, bundle: Bundle = .main) -> URL? {
-        var candidates: [URL] = []
-        if let url = bundle.url(forResource: "tools", withExtension: nil) {
-            candidates.append(url)
-        }
-        if let binary {
-            let dir = binary.url.deletingLastPathComponent()
-            candidates.append(dir.appendingPathComponent("tools"))
-            candidates.append(
-                dir.deletingLastPathComponent().appendingPathComponent("Resources/tools"))
-        }
-        return candidates.first {
-            FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("wg").path)
-                && FileManager.default.isExecutableFile(
-                    atPath: $0.appendingPathComponent("wireguard-go").path)
-        }
-    }
-}
-
-/// Root-level WireGuard tunnel helper and tools installed outside the app
-/// bundle. The app checks whether they are present and match the bundled
-/// versions before enabling remote access.
-public enum WireguardHelperInstallation {
-    public static let helperBinaryPath = "/Library/PrivilegedHelperTools/dev.freeside.wireguard-helper"
-    public static let helperPlistPath = "/Library/LaunchDaemons/dev.freeside.wireguard-helper.plist"
-    public static let toolsDirectoryPath = "/Library/PrivilegedHelperTools/freeside-tools"
-    static let toolNames = ["wireguard-go", "wg"]
-
-    public static func needsInstall(binary: FreesideBinary, bundledTools: URL? = nil) -> Bool {
-        needsInstall(
-            binaryPath: binary.url,
-            bundledTools: bundledTools ?? BundledTools.resolve(binary: binary),
-            helperBinary: URL(fileURLWithPath: helperBinaryPath),
-            helperPlist: URL(fileURLWithPath: helperPlistPath),
-            toolsDirectory: URL(fileURLWithPath: toolsDirectoryPath)
-        )
-    }
-
-    static func needsInstall(
-        binaryPath: URL,
-        bundledTools: URL?,
-        helperBinary: URL,
-        helperPlist: URL,
-        toolsDirectory: URL
-    ) -> Bool {
-        let fileManager = FileManager.default
-        guard fileManager.isExecutableFile(atPath: helperBinary.path),
-              fileManager.fileExists(atPath: helperPlist.path),
-              fileManager.contentsEqual(atPath: binaryPath.path, andPath: helperBinary.path),
-              let bundledTools
-        else { return true }
-        for name in toolNames {
-            let installed = toolsDirectory.appendingPathComponent(name)
-            let source = bundledTools.appendingPathComponent(name)
-            guard fileManager.isExecutableFile(atPath: installed.path),
-                  fileManager.contentsEqual(atPath: source.path, andPath: installed.path)
-            else { return true }
-        }
-        return false
-    }
-}
-
-/// Status returned by the WireGuard helper socket (`mode` is `server`,
-/// `client` or `none`).
-public struct HelperTunnelStatus: Decodable, Sendable, Equatable {
-    public var running: Bool
-    public var mode: String?
-    public var clientId: String?
-    public var interface: String?
-    public var status: String?
-    public var error: String?
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
-        mode = try c.decodeIfPresent(String.self, forKey: .mode)
-        clientId = try c.decodeIfPresent(String.self, forKey: .clientId)
-        interface = try c.decodeIfPresent(String.self, forKey: .interface)
-        status = try c.decodeIfPresent(String.self, forKey: .status)
-        error = try c.decodeIfPresent(String.self, forKey: .error)
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case running, mode, clientId, interface, status, error
-    }
-}
-
 /// Compares the app's bundled server version with the installed server copy
 /// so the app can replace an outdated or missing installation automatically.
 public enum LocalServerVersion {
@@ -278,26 +188,17 @@ public enum LocalServerVersion {
 
 public actor LocalService {
     private let binary: FreesideBinary
-    private nonisolated let helperBinaryValue: FreesideBinary?
     private let installURL: URL
     private let configURL: URL
     private let payloadURL: URL?
 
     public init(
         binary: FreesideBinary,
-        helperBinary: FreesideBinary? = nil,
         installURL: URL? = nil,
         configURL: URL? = nil,
         payloadURL: URL? = nil
     ) {
         self.binary = binary
-        if let helperBinary {
-            self.helperBinaryValue = helperBinary
-        } else if let bundled = Bundle.main.url(forResource: "freeside", withExtension: nil) {
-            self.helperBinaryValue = FreesideBinary(url: bundled)
-        } else {
-            self.helperBinaryValue = nil
-        }
         self.installURL = installURL ?? FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Freeside/freeside")
@@ -305,22 +206,6 @@ public actor LocalService {
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Freeside/config.json")
         self.payloadURL = payloadURL ?? BundledPayload.resolve(binary: binary)
-    }
-
-    /// The trusted binary used for privileged helper installation and the
-    /// secret-bearing helper bridge. If neither an explicit helper binary nor
-    /// a bundled binary is available, helper operations fail closed instead of
-    /// falling back to an environment/PATH-selected server binary.
-    nonisolated public var helperBinary: FreesideBinary? {
-        helperBinaryValue
-    }
-
-    private func helperExecutable() throws -> URL {
-        guard let helperBinary else {
-            throw FreesideError.configuration(
-                "Für WireGuard-Helper-Operationen wird ein trusted Binary im App-Bundle oder eine explizite Helper-Binary-Konfiguration benötigt.")
-        }
-        return helperBinary.url
     }
 
     public func version() async throws -> String {
@@ -361,13 +246,6 @@ public actor LocalService {
             try FileManager.default.copyItem(at: binary.url, to: installURL)
             try FileManager.default.setAttributes(
                 [.posixPermissions: 0o755], ofItemAtPath: installURL.path)
-        }
-        // Keep the bundled tools next to the installed server binary so the
-        // LaunchAgent resolves exactly this release's tools.
-        if let tools = BundledTools.resolve(binary: binary) {
-            let dest = installURL.deletingLastPathComponent().appendingPathComponent("tools")
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.copyItem(at: tools, to: dest)
         }
         var output: [String] = []
         if let payloadURL {
@@ -410,99 +288,6 @@ public actor LocalService {
     }
     public func uninstall() async throws -> String { try await action("uninstall") }
 
-    /// Installs the root WireGuard helper via a one-time macOS admin prompt.
-    public func installWireguardHelper() async throws -> String {
-        let result = try await run(
-            try helperExecutable(), arguments: ["wireguard-helper", "install"], timeout: 180)
-        guard result.exitCode == 0 else {
-            throw FreesideError.unreachable(result.stderr.isEmpty ? result.stdout : result.stderr)
-        }
-        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public func uninstallWireguardHelper() async throws -> String {
-        let result = try await run(
-            try helperExecutable(), arguments: ["wireguard-helper", "uninstall"], timeout: 180)
-        guard result.exitCode == 0 else {
-            throw FreesideError.unreachable(result.stderr.isEmpty ? result.stdout : result.stderr)
-        }
-        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public func helperTunnelStatus() async throws -> HelperTunnelStatus {
-        let result = try await run(
-            try helperExecutable(), arguments: ["wireguard-helper", "status"], timeout: 10)
-        return try decodeHelperStatus(result)
-    }
-
-    public func helperStopServerTunnel() async throws -> HelperTunnelStatus {
-        let result = try await run(
-            try helperExecutable(), arguments: ["wireguard-helper", "stop-server"], timeout: 10)
-        return try decodeHelperStatus(result)
-    }
-
-    /// Applies a WireGuard client tunnel. The profile (including keys) is
-    /// passed via stdin, never as a command-line argument.
-    public func applyClientTunnel(_ request: WireguardClientTunnelRequest) async throws
-        -> HelperTunnelStatus
-    {
-        let encoder = JSONEncoder()
-        let payload = try encoder.encode(request)
-        let result = try await run(
-            try helperExecutable(), arguments: ["wireguard-helper", "client-apply"],
-            stdin: payload, timeout: 30)
-        return try decodeHelperStatus(result)
-    }
-
-    public func stopClientTunnel(id: UUID) async throws -> HelperTunnelStatus {
-        let result = try await run(
-            try helperExecutable(),
-            arguments: ["wireguard-helper", "client-stop", "--id", id.uuidString],
-            timeout: 15)
-        return try decodeHelperStatus(result)
-    }
-
-    public func clientTunnelStatus(id: UUID) async throws -> HelperTunnelStatus {
-        let result = try await run(
-            try helperExecutable(),
-            arguments: ["wireguard-helper", "client-status", "--id", id.uuidString],
-            timeout: 10)
-        return try decodeHelperStatus(result)
-    }
-
-    private func decodeHelperStatus(_ result: ProcessResult) throws -> HelperTunnelStatus {
-        guard result.exitCode == 0 else {
-            throw FreesideError.unreachable(Self.cliMessage(result))
-        }
-        do {
-            return try JSONDecoder().decode(HelperTunnelStatus.self, from: Data(result.stdout.utf8))
-        } catch {
-            throw FreesideError.decoding(error.localizedDescription)
-        }
-    }
-
-    /// Saves host-level WireGuard settings directly to config.json after the
-    /// CLI validated the temporary file. Listener changes take effect after a
-    /// server restart (the caller restarts the service).
-    public func saveWireguardConfig(_ update: WireguardConfigUpdate) async throws -> String {
-        try await mutateConfig { root in
-            ConfigFileEditor.applyingWireguard(to: root, update: update)
-        }
-    }
-
-    /// Sets only `wireguard.enabled` in config.json (validated via CLI), used
-    /// when switching the single WireGuard role to client while the local
-    /// server is not running.
-    public func setWireguardEnabledInConfig(_ enabled: Bool) async throws -> String {
-        try await mutateConfig { root in
-            var updated = root
-            var wg = updated["wireguard"] as? [String: Any] ?? [:]
-            wg["enabled"] = enabled
-            updated["wireguard"] = wg
-            return updated
-        }
-    }
-
     /// Saves host-level DDNS settings directly to config.json, then asks the
     /// running server to reload via SIGHUP. The token stays in the file and
     /// never passes through a command line.
@@ -518,7 +303,7 @@ public actor LocalService {
         return reload.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Validates config.json with the CLI, including the managed peer data.
+    /// Validates config.json with the CLI.
     public func validateConfig() async throws {
         let result = try await run(
             binary.url, arguments: ["--config", configURL.path, "config", "validate"], timeout: 30)

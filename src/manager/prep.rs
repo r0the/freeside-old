@@ -1,6 +1,8 @@
 use super::Manager;
-use super::state::{Local, PrepMode};
-use super::supervisor::terminate_process_group;
+use super::state::{Local, ModelRef, PrepMode};
+use super::supervisor::{
+    removed_model_ref, splash_model_args, terminate_process_group, validate_model_process_fields,
+};
 use crate::logger::Logger;
 use crate::shutdown::wait_for_shutdown;
 use crate::splash_output::{
@@ -28,7 +30,14 @@ fn spawn_prep_process(
     offline: bool,
     splash_command: Option<&crate::runtime::SplashCommand>,
 ) -> std::io::Result<Child> {
-    let model = &mgr.cfg.require_model(model_key);
+    let Some(model) = mgr.cfg.model(model_key) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("model slot {model_key} is no longer configured"),
+        ));
+    };
+    validate_model_process_fields(&mgr.cfg, &model)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     let mut args: Vec<String> = vec!["serve".into()];
     if offline {
         args.push("--offline".into());
@@ -42,8 +51,10 @@ fn spawn_prep_process(
         "127.0.0.1".into(),
         "--no-webui".into(),
     ]);
-    args.extend(mgr.cfg.splash.default_args.iter().cloned());
-    args.extend(model.args.iter().cloned());
+    args.extend(
+        splash_model_args(&mgr.cfg.splash.default_args, &model)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?,
+    );
 
     let mut cmd = super::splash_process_command(&mgr.cfg, splash_command, &args);
     cmd.kill_on_drop(true);
@@ -81,14 +92,16 @@ async fn spawn_prep_process_async(
 fn attach_prep_readers(
     mgr: &Arc<Manager>,
     child: &mut Child,
-    model_key: usize,
+    model: &ModelRef,
     recent: &Arc<Mutex<VecDeque<String>>>,
     diagnostics: &OutputDiagnosticsHandle,
 ) {
+    let model_key = model.slot;
     if let Some(stdout) = child.stdout.take() {
         let mgr2 = mgr.clone();
         let recent2 = recent.clone();
         let diagnostics2 = diagnostics.clone();
+        let stdout_model = model.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -106,8 +119,8 @@ fn attach_prep_readers(
                 mgr2.observe_download_line(model_key, &cleaned, &diagnostics2)
                     .await;
                 let fields = Logger::with_fields(vec![
-                    ("model", json!(mgr2.cfg.require_model(model_key).name)),
-                    ("modelKey", json!(mgr2.cfg.require_model(model_key).key)),
+                    ("model", json!(stdout_model.name.clone())),
+                    ("modelKey", json!(stdout_model.key.clone())),
                 ]);
                 mgr2.logger
                     .event("info", "model.download.output", &cleaned, fields);
@@ -118,6 +131,7 @@ fn attach_prep_readers(
         let mgr2 = mgr.clone();
         let recent2 = recent.clone();
         let diagnostics2 = diagnostics.clone();
+        let stderr_model = model.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -135,8 +149,8 @@ fn attach_prep_readers(
                 mgr2.observe_download_line(model_key, &cleaned, &diagnostics2)
                     .await;
                 let fields = Logger::with_fields(vec![
-                    ("model", json!(mgr2.cfg.require_model(model_key).name)),
-                    ("modelKey", json!(mgr2.cfg.require_model(model_key).key)),
+                    ("model", json!(stderr_model.name.clone())),
+                    ("modelKey", json!(stderr_model.key.clone())),
                 ]);
                 mgr2.logger
                     .event("info", "model.download.stderr", &cleaned, fields);
@@ -174,7 +188,28 @@ pub(super) async fn run_prep_process(
     mode: PrepMode,
 ) {
     let check_first = matches!(mode, PrepMode::CheckOnly);
-    let model = &mgr.cfg.require_model(model_key);
+    let Some(model) = mgr.cfg.model(model_key) else {
+        let error = format!("Model slot {model_key} is no longer configured");
+        let fields = removed_model_ref(&mgr.cfg, model_key)
+            .map(|model| {
+                Logger::with_fields(vec![
+                    ("model", json!(model.name)),
+                    ("modelKey", json!(model.key)),
+                    ("upstreamModel", json!(model.upstream_id)),
+                ])
+            })
+            .unwrap_or_else(|| Logger::with_fields(vec![("modelKey", json!(model_key))]));
+        let event = if check_first {
+            "model.local.check_failed"
+        } else {
+            "model.download.failed"
+        };
+        mgr.logger.error(event, &error, fields);
+        mgr.finish_prep_job(model_key, Some(Local::Failed { error }))
+            .await;
+        return;
+    };
+    let model_ref = ModelRef::from_model(&model);
     let mut shutdown_rx = mgr.subscribe_shutdown();
     let Some(prep_port) = tokio::task::spawn_blocking(free_local_port)
         .await
@@ -270,7 +305,7 @@ pub(super) async fn run_prep_process(
         );
         splash_output::begin_output_phase(&diagnostics, "check", Instant::now());
         let recent: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-        attach_prep_readers(&mgr, &mut child, model_key, &recent, &diagnostics);
+        attach_prep_readers(&mgr, &mut child, &model_ref, &recent, &diagnostics);
         let mut found = false;
         let mut cancelled = false;
         let mut structured_missing = false;
@@ -528,7 +563,7 @@ pub(super) async fn run_prep_process(
 
     splash_output::begin_output_phase(&diagnostics, "download", Instant::now());
     let recent: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-    attach_prep_readers(&mgr, &mut child, model_key, &recent, &diagnostics);
+    attach_prep_readers(&mgr, &mut child, &model_ref, &recent, &diagnostics);
 
     let mut guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
     let mut success = false;

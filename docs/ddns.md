@@ -27,7 +27,7 @@ returned by the API or logged. The token source is exposed as
 After a direct edit, validate and apply:
 
 ```sh
-freeside --config PATH config validate   # validates config.json + peer data
+freeside --config PATH config validate   # validates config.json
 freeside --config PATH config reload     # validates, then sends SIGHUP
 ```
 
@@ -37,8 +37,7 @@ local configuration.
 
 `POST /v1/proxy/ddns` does not exist; the configuration cannot be changed
 via HTTP. `POST /v1/proxy/ddns/check` and `/v1/proxy/ddns/update` remain
-local-listener-only diagnostics and require `X-Freeside-Action`; they are
-rejected over the WireGuard listener.
+local-listener-only diagnostics and require `X-Freeside-Action`.
 
 Configuration fields are documented in [configuration.md](configuration.md);
 ownership and reload rules in

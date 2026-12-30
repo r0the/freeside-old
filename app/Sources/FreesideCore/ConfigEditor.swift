@@ -17,33 +17,6 @@ enum ConfigFileEditor {
         return root
     }
 
-    static func applyingWireguard(
-        to root: [String: Any],
-        update: WireguardConfigUpdate
-    ) -> [String: Any] {
-        var result = root
-        var wg = result["wireguard"] as? [String: Any] ?? [:]
-        wg["enabled"] = update.enabled
-        wg["bind"] = update.bind
-        wg["port"] = update.port
-        wg["allowedCidrs"] = update.allowedCidrs
-        wg["interface"] = update.interface
-        wg["listenPort"] = update.listenPort
-        wg["serverAddress"] = update.serverAddress
-        if let endpoint = update.endpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !endpoint.isEmpty {
-            wg["endpoint"] = endpoint
-        } else {
-            wg.removeValue(forKey: "endpoint")
-        }
-        wg["presharedKey"] = update.presharedKey
-        result["wireguard"] = wg
-        var admin = result["wireguardAdmin"] as? [String: Any] ?? [:]
-        admin["enabled"] = update.wireguardAdminEnabled
-        result["wireguardAdmin"] = admin
-        return result
-    }
-
     static func applyingDdns(
         to root: [String: Any],
         update: DdnsConfigUpdate

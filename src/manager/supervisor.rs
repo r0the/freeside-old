@@ -1,5 +1,5 @@
 use super::Manager;
-use super::state::{ModelHistoryEntry, ServeFailure, Serving, SplashLogLine};
+use super::state::{ModelHistoryEntry, ModelRef, ServeFailure, Serving, SplashLogLine};
 use super::status::observe_splash_line;
 use crate::config::is_valid_splash_alias_name;
 use crate::logger::Logger;
@@ -21,6 +21,103 @@ const SPLASH_LOG_MAX_LINES: usize = 100_000;
 pub(super) enum StartFailure {
     Shutdown,
     Message(String),
+}
+
+/// Reconstructs an identity for a removed slot without resolving its display
+/// name again. The tombstone is the historical source for key, name and id.
+pub(super) fn removed_model_ref(cfg: &crate::config::Config, slot: usize) -> Option<ModelRef> {
+    cfg.catalog
+        .removed_info(slot)
+        .map(|(key, name, upstream_id)| ModelRef {
+            slot,
+            key,
+            name,
+            upstream_id,
+        })
+}
+
+fn is_lora_arg(arg: &str) -> bool {
+    ["--lora", "--lora-id", "--lora-revision", "--lora-path"]
+        .iter()
+        .any(|flag| {
+            arg == *flag
+                || arg
+                    .strip_prefix(*flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+}
+
+/// Removes only known LoRA flags, including their values, while preserving
+/// unknown legacy arguments verbatim. Typed LoRA configuration is authoritative
+/// and therefore must not be appended alongside a legacy `--lora` flag.
+fn without_lora_args(args: &[String]) -> Vec<String> {
+    let mut result = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if is_lora_arg(arg) {
+            let inline_value = arg.contains('=');
+            let has_separate_value = args
+                .get(index + 1)
+                .is_some_and(|value| !value.starts_with("--"));
+            index += if !inline_value && has_separate_value {
+                2
+            } else {
+                1
+            };
+        } else {
+            result.push(arg.clone());
+            index += 1;
+        }
+    }
+    result
+}
+
+/// Validates legacy process fields before a real Splash process is spawned.
+/// The fake Splash test double is the only exception because its integration
+/// tests intentionally use `--fake-*` switches and values.
+pub(super) fn validate_model_process_fields(
+    cfg: &crate::config::Config,
+    model: &crate::config::Model,
+) -> Result<(), String> {
+    let fake_splash = cfg.splash.command.contains("fake_splash");
+    if fake_splash {
+        return Ok(());
+    }
+    if let Some(arg) = without_lora_args(&model.args).first() {
+        return Err(format!(
+            "legacy model argument '{arg}' is not allowlisted; use typed model parameters"
+        ));
+    }
+    if !model.env.is_empty() {
+        return Err(
+            "legacy model env is not accepted; use server-side splash.env or secret references"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Builds the common Splash model arguments. Existing default/model args are
+/// retained, except that known LoRA flags are normalized when typed `lora` is
+/// present. Splash's launcher accepts a local PEFT adapter directory via
+/// `--lora DIR`; remote adapters use Freeside's resolved local cache path.
+pub(super) fn splash_model_args(
+    default_args: &[String],
+    model: &crate::config::Model,
+) -> Result<Vec<String>, String> {
+    let mut existing = Vec::with_capacity(default_args.len() + model.args.len());
+    existing.extend(default_args.iter().cloned());
+    existing.extend(model.args.iter().cloned());
+    let Some(lora) = model.lora.as_ref() else {
+        return Ok(existing);
+    };
+
+    let path = crate::lora::path_for(lora)?;
+    let mut args = without_lora_args(&existing);
+    args.push("--lora".into());
+    args.push(path.to_string_lossy().into_owned());
+    Ok(args)
 }
 
 impl Manager {
@@ -273,7 +370,15 @@ impl Manager {
         if self.shutdown_phase().is_shutting_down() {
             return Err(StartFailure::Shutdown);
         }
-        let model = &self.cfg.require_model(model_key);
+        let Some(model) = self.cfg.model(model_key) else {
+            return Err(StartFailure::Message(format!(
+                "Model slot {model_key} is no longer configured"
+            )));
+        };
+        let model_ref = ModelRef::from_model(&model);
+        if let Err(message) = validate_model_process_fields(&self.cfg, &model) {
+            return Err(StartFailure::Message(message));
+        }
         let mut args: Vec<String> = vec![
             "serve".into(),
             "--offline".into(),
@@ -287,8 +392,10 @@ impl Manager {
         debug_assert!(is_valid_splash_alias_name(&model.key));
         args.push("--served-model-name".into());
         args.push(model.key.clone());
-        args.extend(self.cfg.splash.default_args.iter().cloned());
-        args.extend(model.args.iter().cloned());
+        args.extend(
+            splash_model_args(&self.cfg.splash.default_args, &model)
+                .map_err(StartFailure::Message)?,
+        );
 
         // A bundled Splash payload is started through its own interpreter
         // and needs its environment; a system installation is spawned
@@ -314,6 +421,7 @@ impl Manager {
             if inner.lifecycle.is_shutting_down() || self.shutdown_phase().is_shutting_down() {
                 return Err(StartFailure::Shutdown);
             }
+            inner.remember_model_ref(model_ref.clone());
             inner.begin_serving(model_key, &model.name, &model.id)
         };
         // A foreign Splash instance left behind by an earlier Freeside process
@@ -328,16 +436,16 @@ impl Manager {
                 let mut inner = self.inner.lock().await;
                 inner.mark_start_failed(
                     model_key,
-                    &model.key,
-                    &model.name,
-                    &model.id,
+                    &model_ref.key,
+                    &model_ref.name,
+                    &model_ref.upstream_id,
                     &message,
                     elapsed,
                     &started_at,
                     false,
                 );
             }
-            self.log_start_failure(model_key, &message, elapsed, false);
+            self.log_start_failure(&model_ref, &message, elapsed, false);
             return Err(StartFailure::Message(message));
         }
         let spawned = tokio::task::spawn_blocking(move || cmd.spawn())
@@ -353,9 +461,9 @@ impl Manager {
                 let elapsed = started.elapsed().as_millis() as u64;
                 let missing = inner.mark_start_failed(
                     model_key,
-                    &model.key,
-                    &model.name,
-                    &model.id,
+                    &model_ref.key,
+                    &model_ref.name,
+                    &model_ref.upstream_id,
                     &msg,
                     elapsed,
                     &started_at,
@@ -363,7 +471,7 @@ impl Manager {
                 );
                 drop(inner);
                 drop(child_guard);
-                self.log_start_failure(model_key, &msg, elapsed, missing);
+                self.log_start_failure(&model_ref, &msg, elapsed, missing);
                 return Err(StartFailure::Message(msg));
             }
         };
@@ -497,7 +605,7 @@ impl Manager {
                             }
                             self.stop_current().await;
                             self.mark_start_failed(
-                                model_key,
+                                &model_ref,
                                 &msg,
                                 started,
                                 &started_at,
@@ -513,7 +621,7 @@ impl Manager {
                             let msg = format!("Could not read Splash process status: {e}");
                             self.stop_current().await;
                             self.mark_start_failed(
-                                model_key,
+                                &model_ref,
                                 &msg,
                                 started,
                                 &started_at,
@@ -528,7 +636,7 @@ impl Manager {
                     drop(guard);
                     let msg = "Splash process is not running".to_string();
                     self.mark_start_failed(
-                        model_key,
+                        &model_ref,
                         &msg,
                         started,
                         &started_at,
@@ -572,7 +680,7 @@ impl Manager {
                 }
                 self.stop_current().await;
                 self.mark_start_failed(
-                    model_key,
+                    &model_ref,
                     &msg,
                     started,
                     &started_at,
@@ -599,7 +707,7 @@ impl Manager {
             let msg = "Splash process has no PID".to_string();
             self.stop_current().await;
             self.mark_start_failed(
-                model_key,
+                &model_ref,
                 &msg,
                 started,
                 &started_at,
@@ -616,7 +724,7 @@ impl Manager {
                 let msg = "Splash process could not transition to ready".to_string();
                 self.stop_current().await;
                 self.mark_start_failed(
-                    model_key,
+                    &model_ref,
                     &msg,
                     started,
                     &started_at,
@@ -733,8 +841,34 @@ impl Manager {
                 started_at,
             };
             inner.loading_progress = None;
-            let model = self.cfg.require_model(current);
-            (model.key.clone(), model.name.clone(), model.id.clone())
+            let snapshot = self
+                .model_ref_for_slot(&inner, current)
+                .or_else(|| {
+                    inner
+                        .model_history
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.model_key == current)
+                        .map(|entry| ModelRef {
+                            slot: current,
+                            key: entry.key.clone(),
+                            name: entry.model_name.clone(),
+                            upstream_id: entry.upstream_model.clone(),
+                        })
+                })
+                .or_else(|| removed_model_ref(&self.cfg, current));
+            match snapshot {
+                Some(model) => (model.key, model.name, model.upstream_id),
+                None => (
+                    current.to_string(),
+                    inner
+                        .splash_log
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| format!("model {current}")),
+                    inner.splash_log.model_id.clone().unwrap_or_default(),
+                ),
+            }
         };
         let _ = tokio::fs::remove_file(&self.cfg.splash.state_file).await;
         self.logger.error(
@@ -756,7 +890,7 @@ impl Manager {
 
     async fn mark_start_failed(
         &self,
-        model_key: usize,
+        model: &ModelRef,
         message: &str,
         started: Instant,
         started_at: &str,
@@ -766,24 +900,22 @@ impl Manager {
         self.finish_output_phase(diagnostics);
         let elapsed = started.elapsed().as_millis() as u64;
         let missing = {
-            let model = self.cfg.require_model(model_key);
             let mut inner = self.inner.lock().await;
             inner.mark_start_failed(
-                model_key,
+                model.slot,
                 &model.key,
                 &model.name,
-                &model.id,
+                &model.upstream_id,
                 message,
                 elapsed,
                 started_at,
                 structured_missing,
             )
         };
-        self.log_start_failure(model_key, message, elapsed, missing);
+        self.log_start_failure(model, message, elapsed, missing);
     }
 
-    fn log_start_failure(&self, model_key: usize, message: &str, elapsed: u64, missing: bool) {
-        let model = &self.cfg.require_model(model_key);
+    fn log_start_failure(&self, model: &ModelRef, message: &str, elapsed: u64, missing: bool) {
         if missing {
             self.logger.event(
                 "info",
@@ -795,7 +927,7 @@ impl Manager {
                 Logger::with_fields(vec![
                     ("model", json!(model.name)),
                 ("modelKey", json!(model.key)),
-                    ("upstreamModel", json!(model.id)),
+                    ("upstreamModel", json!(model.upstream_id)),
                     ("durationMs", json!(elapsed)),
                 ]),
             );
@@ -1068,6 +1200,89 @@ mod tests {
         assert_eq!(parse_listener_pids("3780\n3783\n"), vec![3780, 3783]);
         assert_eq!(parse_listener_pids(""), Vec::<i32>::new());
         assert_eq!(parse_listener_pids(" 42 \nnot-a-pid\n1\n"), vec![42]);
+    }
+
+    fn model_with_lora(
+        args: Vec<String>,
+        lora: Option<crate::config::Lora>,
+    ) -> crate::config::Model {
+        crate::config::Model {
+            key: "model-key".into(),
+            slot: 0,
+            name: "Model".into(),
+            id: "owner/model".into(),
+            aliases: vec![],
+            args,
+            env: Default::default(),
+            generation_defaults: None,
+            lora,
+            created: 0.0,
+        }
+    }
+
+    #[test]
+    fn typed_lora_args_replace_known_legacy_flags_without_losing_unknown_args() {
+        let model = model_with_lora(
+            vec![
+                "--lora".into(),
+                "old-adapter".into(),
+                "--lora-revision=old".into(),
+                "--unknown".into(),
+                "keep".into(),
+            ],
+            Some(crate::config::Lora {
+                id: "owner/new-adapter".into(),
+                revision: Some("v2".into()),
+                path: None,
+            }),
+        );
+        let args = splash_model_args(&["--default".into()], &model).unwrap();
+        let expected_path = crate::lora::path_for(model.lora.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--default".to_string(),
+                "--unknown".to_string(),
+                "keep".to_string(),
+                "--lora".to_string(),
+                expected_path.to_string_lossy().into_owned(),
+            ]
+        );
+        assert_eq!(args.iter().filter(|arg| *arg == "--lora").count(), 1);
+        assert!(!args.iter().any(|arg| arg.starts_with("--lora-")));
+    }
+
+    #[test]
+    fn typed_lora_path_uses_splash_lora_flag_and_avoids_duplicates() {
+        let model = model_with_lora(
+            vec![
+                "--lora-path=/old".into(),
+                "--lora-id".into(),
+                "old-adapter".into(),
+                "--other".into(),
+            ],
+            Some(crate::config::Lora {
+                id: "local-adapter".into(),
+                revision: Some("ignored-for-path".into()),
+                path: Some(std::path::PathBuf::from("/new")),
+            }),
+        );
+        let args = splash_model_args(&[], &model).unwrap();
+        assert_eq!(args, vec!["--other", "--lora", "/new"]);
+        assert_eq!(args.iter().filter(|arg| *arg == "--lora").count(), 1);
+        assert!(!args.iter().any(|arg| arg.starts_with("--lora-")));
+    }
+
+    #[test]
+    fn legacy_args_are_unchanged_without_typed_lora() {
+        let model = model_with_lora(
+            vec!["--lora".into(), "legacy".into(), "--lora-other".into()],
+            None,
+        );
+        assert_eq!(
+            splash_model_args(&["--default".into()], &model).unwrap(),
+            vec!["--default", "--lora", "legacy", "--lora-other"]
+        );
     }
 
     #[test]

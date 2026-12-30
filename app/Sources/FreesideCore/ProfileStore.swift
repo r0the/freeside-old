@@ -2,7 +2,7 @@ import Foundation
 
 /// JSON file persistence for server profiles. Pure file functions so the
 /// store can be unit-tested against a temporary directory. Secrets are
-/// not stored here; WireGuard profiles live in the Keychain.
+/// not stored here; management tokens live in the Keychain.
 public enum ProfileStore {
     public static var defaultFileURL: URL {
         let base = FileManager.default

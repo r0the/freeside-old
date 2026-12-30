@@ -1,4 +1,5 @@
 use super::Manager;
+use super::state::ModelRef;
 use crate::error::ApiError;
 use crate::logger::Logger;
 use crate::shutdown::{shutting_down_error, wait_for_shutdown};
@@ -15,16 +16,31 @@ pub enum QueueKind {
     Switch,
 }
 
+fn model_not_found_error() -> ApiError {
+    ApiError::new(404, "model_not_found", "model is not configured")
+}
+
+#[derive(Clone, Copy)]
+enum PreviousSource {
+    Current,
+    Switch,
+}
+
 pub(super) struct QueueEntry {
+    /// Slot is kept for compatibility with catalog management code. The
+    /// snapshot is authoritative for status and grant identity.
     pub(super) model: usize,
+    pub(super) model_ref: ModelRef,
     pub(super) kind: QueueKind,
-    pub(super) previous_model: Option<String>,
     pub(super) created_at: Instant,
     pub(super) tx: oneshot::Sender<Result<Grant, ApiError>>,
 }
 
 pub struct Grant {
-    pub previous_model: Option<String>,
+    /// Actual ready model identity, bound to `instance_id`.
+    pub model: ModelRef,
+    pub previous_model: Option<ModelRef>,
+    pub instance_id: u64,
     pub lease: Option<Lease>,
 }
 
@@ -47,29 +63,23 @@ impl Manager {
     ) -> Result<Grant, ApiError> {
         let mut shutdown_rx = self.subscribe_shutdown();
         if self.cfg.model(model).is_none() {
-            return Err(ApiError::new(
-                404,
-                "model_not_found",
-                "model is not configured",
-            ));
+            return Err(model_not_found_error());
         }
         let rx = {
             let mut inner = self.inner.lock().await;
             if inner.lifecycle.is_shutting_down() {
                 return Err(shutting_down_error());
             }
-            if self.cfg.model(model).is_none() {
-                return Err(ApiError::new(
-                    404,
-                    "model_not_found",
-                    "model is not configured",
-                ));
-            }
+            // Re-check after taking the state lock: catalog removal and queue
+            // insertion must not race into a grant for a removed model.
+            let Some(model_ref) = self
+                .cfg
+                .model(model)
+                .map(|model| ModelRef::from_model(&model))
+            else {
+                return Err(model_not_found_error());
+            };
             inner.next_queue_id += 1;
-            let previous_model = inner
-                .serving
-                .current_model()
-                .map(|k| self.cfg.require_model(k).name.clone());
             let (tx, rx) = oneshot::channel();
             // Keep inner locked across the queue push so begin/force_shutdown
             // (which holds inner while draining) cannot interleave: no entry
@@ -77,8 +87,8 @@ impl Manager {
             let mut q = self.queue.lock().await;
             q.push_back(QueueEntry {
                 model,
+                model_ref,
                 kind,
-                previous_model,
                 created_at: Instant::now(),
                 tx,
             });
@@ -166,62 +176,36 @@ impl Manager {
                     *q = keep;
                 }
                 for e in failed {
-                    let _ = e.tx.send(Err(ApiError::new(
-                        404,
-                        "model_not_found",
-                        "model is not configured",
-                    )));
+                    let _ = e.tx.send(Err(model_not_found_error()));
                 }
                 continue;
             }
 
             let current_ready = {
                 let inner = self.inner.lock().await;
-                inner.serving.ready_model()
+                self.ready_identity_from_state(&inner)
             };
+            let ready_for_front = current_ready.as_ref().is_some_and(|identity| {
+                identity.model.slot == front_model
+                    && self
+                        .cfg
+                        .model(front_model)
+                        .is_some_and(|model| model.key == identity.model.key)
+            });
 
-            if current_ready == Some(front_model) {
-                // Serve all consecutive queue entries for this model.
-                loop {
-                    if self.shutdown_phase().is_shutting_down() {
-                        self.drain_queue_with_error(shutting_down_error()).await;
-                        return;
-                    }
-                    let entry = {
-                        let mut q = self.queue.lock().await;
-                        while let Some(f) = q.front() {
-                            if f.tx.is_closed() {
-                                q.pop_front();
-                            } else {
-                                break;
-                            }
-                        }
-                        match q.front() {
-                            Some(f) if f.model == front_model => q.pop_front(),
-                            _ => None,
-                        }
-                    };
-                    let Some(entry) = entry else { break };
-                    let previous = entry.previous_model.clone();
-                    let lease = if entry.kind == QueueKind::Request {
-                        self.active_count.fetch_add(1, Ordering::AcqRel);
-                        Some(Lease {
-                            manager: self.clone(),
-                        })
-                    } else {
-                        None
-                    };
-                    let _ = entry.tx.send(Ok(Grant {
-                        previous_model: previous,
-                        lease,
-                    }));
-                }
+            if ready_for_front {
+                self.grant_ready_entries(front_model, PreviousSource::Current)
+                    .await;
                 continue;
             }
 
-            // Model switch required.
+            // Model switch required. `switch_to` captures the previous model
+            // after taking the operation lock, rather than at enqueue time.
             match self.switch_to(front_model).await {
-                Ok(()) => {}
+                Ok(_) => {
+                    self.grant_ready_entries(front_model, PreviousSource::Switch)
+                        .await;
+                }
                 Err(err) => {
                     if self.shutdown_phase().is_shutting_down() {
                         self.drain_queue_with_error(shutting_down_error()).await;
@@ -251,6 +235,79 @@ impl Manager {
         }
     }
 
+    /// Grant consecutive entries for an already ready model. State and queue
+    /// locks are taken in the same inner -> queue order as acquire/status, and
+    /// the ready identity is re-read for every grant.
+    async fn grant_ready_entries(
+        self: &Arc<Self>,
+        front_model: usize,
+        previous_source: PreviousSource,
+    ) {
+        loop {
+            if self.shutdown_phase().is_shutting_down() {
+                return;
+            }
+            let (entry, identity, lease, previous) = {
+                let inner = self.inner.lock().await;
+                if inner.lifecycle.is_shutting_down() {
+                    return;
+                }
+                let Some(identity) = self.ready_identity_from_state(&inner) else {
+                    return;
+                };
+                if identity.model.slot != front_model {
+                    return;
+                }
+                let previous = match previous_source {
+                    PreviousSource::Current => Some(identity.model.clone()),
+                    PreviousSource::Switch => inner.last_model.clone(),
+                };
+                // A removed or replaced catalog entry must never be granted
+                // using an old snapshot. Stable keys, not display names, are
+                // the identity check across renames.
+                let Some(current) = self.cfg.model(front_model) else {
+                    return;
+                };
+                if current.key != identity.model.key {
+                    return;
+                }
+                let mut q = self.queue.lock().await;
+                while let Some(f) = q.front() {
+                    if f.tx.is_closed() {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let entry = match q.front() {
+                    Some(f) if f.model == front_model => q.pop_front(),
+                    _ => None,
+                };
+                let Some(entry) = entry else { return };
+                let lease = if entry.kind == QueueKind::Request {
+                    self.active_count.fetch_add(1, Ordering::AcqRel);
+                    Some(Lease {
+                        manager: self.clone(),
+                    })
+                } else {
+                    None
+                };
+                (entry, identity, lease, previous)
+            };
+
+            if entry.model_ref.key != identity.model.key {
+                let _ = entry.tx.send(Err(model_not_found_error()));
+                continue;
+            }
+            let _ = entry.tx.send(Ok(Grant {
+                model: identity.model.clone(),
+                previous_model: previous,
+                instance_id: identity.instance_id,
+                lease,
+            }));
+        }
+    }
+
     pub(super) async fn is_shutting_down(&self) -> bool {
         self.inner.lock().await.lifecycle.is_shutting_down()
     }
@@ -258,11 +315,7 @@ impl Manager {
     async fn switch_to(self: &Arc<Self>, target: usize) -> Result<(), ApiError> {
         let mut shutdown_rx = self.subscribe_shutdown();
         if self.cfg.model(target).is_none() {
-            return Err(ApiError::new(
-                404,
-                "model_not_found",
-                "model is not configured",
-            ));
+            return Err(model_not_found_error());
         }
         loop {
             if self.shutdown_phase().is_shutting_down() {
@@ -287,6 +340,13 @@ impl Manager {
         if self.shutdown_phase().is_shutting_down() {
             return Err(shutting_down_error());
         }
+        // Catalog removal also takes operation_lock. Re-check after acquiring
+        // it so a queued target cannot disappear between the first check and
+        // the actual switch.
+        let Some(target_model) = self.cfg.model(target) else {
+            return Err(model_not_found_error());
+        };
+        let target_ref = ModelRef::from_model(&target_model);
         if let Some(err) = self.model_unavailable_error(target).await {
             return Err(err);
         }
@@ -295,26 +355,26 @@ impl Manager {
             if inner.lifecycle.is_shutting_down() || self.shutdown_phase().is_shutting_down() {
                 return Err(shutting_down_error());
             }
+            inner.remember_model_ref(target_ref.clone());
             inner.pending_switch = Some(target);
-            inner.serving.current_model()
+            inner
+                .serving
+                .current_model()
+                .and_then(|slot| self.model_ref_for_slot(&inner, slot))
         };
         let switch_started = Instant::now();
         let active_at_start = self.active_count.load(Ordering::Acquire);
-        let target_name = self.cfg.require_model(target).name.clone();
-        let target_key = self.cfg.require_model(target).key.clone();
+        let previous_name = previous
+            .as_ref()
+            .map(|model| model.name.clone())
+            .unwrap_or_else(|| "-".into());
         self.logger.event(
             "info",
             "model.switch",
-            &format!(
-                "Model switch {} -> {}",
-                previous
-                    .map(|k| self.cfg.require_model(k).name.clone())
-                    .unwrap_or_else(|| "-".into()),
-                target_name
-            ),
+            &format!("Model switch {} -> {}", previous_name, target_ref.name),
             Logger::with_fields(vec![
-                ("model", json!(target_name)),
-                ("modelKey", json!(target_key)),
+                ("model", json!(target_ref.name.clone())),
+                ("modelKey", json!(target_ref.key.clone())),
             ]),
         );
 
@@ -366,36 +426,41 @@ impl Manager {
                     let elapsed = switch_started.elapsed().as_millis() as u64;
                     let mut inner = self.inner.lock().await;
                     inner.last_switch_ms = Some(elapsed);
-                    inner.last_model = previous;
+                    inner.last_model = previous.clone();
                     drop(inner);
                     self.logger.event(
                         "info",
                         "model.switch.done",
                         &format!(
                             "Model {} ready after {} ms (drain started with {} active requests)",
-                            self.cfg.require_model(target).name, elapsed, active_at_start
+                            target_ref.name, elapsed, active_at_start
                         ),
                         Logger::with_fields(vec![
-                            ("model", json!(self.cfg.require_model(target).name)),
-                            ("modelKey", json!(self.cfg.require_model(target).key)),
+                            ("model", json!(target_ref.name.clone())),
+                            ("modelKey", json!(target_ref.key.clone())),
                         ]),
                     );
                     Ok(())
                 }
                 Err(super::supervisor::StartFailure::Shutdown) => Err(shutting_down_error()),
                 Err(super::supervisor::StartFailure::Message(message)) => {
-                    if let Some(err) = self.model_unavailable_error(target).await {
+                    let unavailable = if self.cfg.model(target).is_some() {
+                        self.model_unavailable_error(target).await
+                    } else {
+                        Some(model_not_found_error())
+                    };
+                    if let Some(err) = unavailable {
                         self.logger.event(
                             "info",
                             "model.switch.unavailable",
                             &format!(
                                 "Model {} was not started: not available locally or still downloading",
-                                self.cfg.require_model(target).name
+                                target_ref.name
                             ),
                             Logger::with_fields(vec![
-                                ("model", json!(self.cfg.require_model(target).name)),
-                                ("modelKey", json!(self.cfg.require_model(target).key)),
-                                ("upstreamModel", json!(self.cfg.require_model(target).id)),
+                                ("model", json!(target_ref.name.clone())),
+                                ("modelKey", json!(target_ref.key.clone())),
+                                ("upstreamModel", json!(target_ref.upstream_id.clone())),
                             ]),
                         );
                         Err(err)
@@ -404,9 +469,9 @@ impl Manager {
                             "model.switch.failed",
                             &format!("Model switch failed: {message}"),
                             Logger::with_fields(vec![
-                                ("model", json!(self.cfg.require_model(target).name)),
-                                ("modelKey", json!(self.cfg.require_model(target).key)),
-                                ("upstreamModel", json!(self.cfg.require_model(target).id)),
+                                ("model", json!(target_ref.name.clone())),
+                                ("modelKey", json!(target_ref.key.clone())),
+                                ("upstreamModel", json!(target_ref.upstream_id.clone())),
                             ]),
                         );
                         Err(ApiError::engine_failed(message))
@@ -421,5 +486,197 @@ impl Manager {
             inner.pending_switch = None;
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::state::RouterState;
+    use super::*;
+    use crate::config::Config;
+    use crate::shutdown::ShutdownPhase;
+    use crate::stats::StatsEngine;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize};
+    use tokio::sync::{Mutex, Notify, watch};
+
+    fn test_config(dir: &Path) -> Arc<Config> {
+        let path = dir.join("config.json");
+        let raw = json!({
+            "listen": { "port": 18080 },
+            "splash": {
+                "command": "true",
+                "port": 18081,
+                "stateFile": dir.join("state.json").to_string_lossy(),
+            },
+            "models": [
+                { "id": "owner/Model-A", "name": "Model-A" },
+                { "id": "owner/Model-B", "name": "Model-B" },
+            ],
+        });
+        std::fs::write(&path, raw.to_string()).unwrap();
+        Arc::new(Config::load(&path).unwrap())
+    }
+
+    fn test_manager(cfg: Arc<Config>) -> Arc<Manager> {
+        let model_slots = cfg.model_slots();
+        let (shutdown, keepalive) = watch::channel(ShutdownPhase::Running);
+        Arc::new(Manager {
+            cfg,
+            logger: Logger::new(None),
+            client: reqwest::Client::new(),
+            proxy_started_at: String::new(),
+            proxy_started_instant: Instant::now(),
+            inner: Mutex::new(RouterState::new(model_slots)),
+            stats: Arc::new(StatsEngine::in_memory(Logger::new(None))),
+            queue: Mutex::new(VecDeque::new()),
+            wake: Notify::new(),
+            lease_notify: Notify::new(),
+            active_count: AtomicUsize::new(0),
+            child: Mutex::new(None),
+            prep_handle: Mutex::new(None),
+            pending_checks: StdMutex::new(BTreeSet::new()),
+            check_wake: Notify::new(),
+            operation_lock: Arc::new(Mutex::new(())),
+            shutdown,
+            _shutdown_keepalive: keepalive,
+            shutdown_finished: AtomicBool::new(false),
+            serving_pid: AtomicI32::new(0),
+            prep_pid: AtomicI32::new(0),
+        })
+    }
+
+    #[tokio::test]
+    async fn grants_bind_ready_model_and_instance_for_request_and_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(test_config(dir.path()));
+        let model = mgr.cfg.model(0).unwrap();
+        let model_ref = ModelRef::from_model(&model);
+        let instance = {
+            let mut inner = mgr.inner.lock().await;
+            let (instance, _, _) = inner.begin_serving(0, &model.name, &model.id);
+            inner.remember_model_ref(model_ref.clone());
+            inner.set_starting_pid(Some(4711));
+            assert!(inner.mark_serving_ready(0).is_some());
+            instance
+        };
+
+        let (request_tx, request_rx) = oneshot::channel();
+        let (switch_tx, switch_rx) = oneshot::channel();
+        {
+            let mut queue = mgr.queue.lock().await;
+            queue.push_back(QueueEntry {
+                model: 0,
+                model_ref: model_ref.clone(),
+                kind: QueueKind::Request,
+                created_at: Instant::now(),
+                tx: request_tx,
+            });
+            queue.push_back(QueueEntry {
+                model: 0,
+                model_ref: model_ref.clone(),
+                kind: QueueKind::Switch,
+                created_at: Instant::now(),
+                tx: switch_tx,
+            });
+        }
+        let previous = ModelRef {
+            slot: 0,
+            key: "previous-key".into(),
+            name: "Previous".into(),
+            upstream_id: "owner/previous".into(),
+        };
+        mgr.inner.lock().await.last_model = Some(previous.clone());
+        mgr.grant_ready_entries(0, PreviousSource::Switch).await;
+
+        let request_grant = request_rx.await.unwrap().unwrap();
+        let switch_grant = switch_rx.await.unwrap().unwrap();
+        for grant in [&request_grant, &switch_grant] {
+            assert_eq!(grant.model, model_ref);
+            assert_eq!(grant.instance_id, instance);
+            assert_eq!(grant.previous_model, Some(previous.clone()));
+        }
+        assert!(request_grant.lease.is_some());
+        assert!(switch_grant.lease.is_none());
+        drop(request_grant);
+        drop(switch_grant);
+        assert_eq!(mgr.active_count.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn live_stats_use_stable_keys_and_keep_display_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(test_config(dir.path()));
+        let model = mgr.cfg.model(0).unwrap();
+        let model_ref = ModelRef::from_model(&model);
+        let id = mgr
+            .begin_request(
+                "POST",
+                "/v1/chat/completions",
+                model_ref.clone(),
+                None,
+                false,
+                None,
+                false,
+                None,
+            )
+            .await;
+        mgr.finish_request(id, Some(200), "ok", None, None).await;
+
+        let stats = mgr.stats_snapshot("all").await;
+        assert_eq!(stats["byModelKey"][model_ref.key.as_str()]["total"], 1);
+        assert_eq!(stats["byModel"][model_ref.name.as_str()]["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn queued_status_uses_snapshot_after_catalog_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(test_config(dir.path()));
+        let model = mgr.cfg.model(1).unwrap();
+        let model_ref = ModelRef::from_model(&model);
+        {
+            let mut inner = mgr.inner.lock().await;
+            inner.remember_model_ref(model_ref.clone());
+            inner.begin_serving(1, &model.name, &model.id);
+            inner.pending_switch = Some(1);
+            inner.last_model = Some(model_ref.clone());
+        }
+        let (tx, _rx) = oneshot::channel();
+        mgr.queue.lock().await.push_back(QueueEntry {
+            model: 1,
+            model_ref: model_ref.clone(),
+            kind: QueueKind::Request,
+            created_at: Instant::now(),
+            tx,
+        });
+        mgr.cfg.remove_model(1, None).unwrap();
+
+        let status = mgr.status_snapshot("all").await;
+        assert_eq!(
+            status["proxy"]["queued"][0]["model"].as_str(),
+            Some(model_ref.name.as_str())
+        );
+        assert_eq!(
+            status["proxy"]["queued"][0]["modelKey"].as_str(),
+            Some(model_ref.key.as_str())
+        );
+        assert_eq!(
+            status["proxy"]["currentModel"].as_str(),
+            Some(model_ref.name.as_str())
+        );
+        assert_eq!(
+            status["proxy"]["lastModel"].as_str(),
+            Some(model_ref.name.as_str())
+        );
+        assert_eq!(
+            status["proxy"]["pendingSwitch"].as_str(),
+            Some(model_ref.name.as_str())
+        );
+        assert_eq!(
+            status["proxy"]["upstreamModel"].as_str(),
+            Some(model_ref.upstream_id.as_str())
+        );
     }
 }

@@ -9,6 +9,24 @@ The versioning and release rules are described in
 
 ## [Unreleased]
 
+### Added
+
+- Optional generic tunnel listener (`tunnel.enabled`/`bind`/`port`/
+  `allowedCidrs`) so the HTTP API can be reached through an external
+  tunnel/VPN app without managing the tunnel in Freeside. Requests from
+  sources outside `allowedCidrs` are rejected with `403`; management routes
+  still require the Bearer token.
+
+### Removed
+
+- WireGuard support moved to a separate app. The server no longer starts a
+  WireGuard listener or manages tunnel peers, status, profiles, or the
+  privileged helper; the macOS app no longer bundles `wg`/`wireguard-go`,
+  configures remote access, or manages client tunnels. Removed configuration
+  keys (`wireguard`, `wireguardAdmin`), CLI commands, and
+  `/wireguard/*`/`/v1/proxy/wireguard/*` endpoints are rejected with `404` or
+  treated as unknown fields.
+
 ### Fixed
 
 - At server startup and before every model start, Freeside now detects an old or

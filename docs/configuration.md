@@ -8,16 +8,9 @@ Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 | `listen.port` | `8000` | Port of the local listener, which always binds to `127.0.0.1` (loopback). `listen.host` is not configurable and is rejected as an unknown field. |
 | `management.bind` | – | Optional bind address of a separate management-only listener. No additional listener is started when omitted; set `0.0.0.0` only for an explicit LAN deployment. |
 | `management.port` | `8002` | Port of the optional management-only listener; must differ from the other HTTP listeners. Requires `management.bind`. Startup-only. |
-| `wireguard.enabled` | `false` | Enable the WireGuard listener. |
-| `wireguard.bind` / `wireguard.port` | `0.0.0.0` / `8080` | Bind address and port of the WireGuard listener. |
-| `wireguard.allowedCidrs` | `["10.77.0.0/24"]` | Allowed source networks (socket peer address, not `X-Forwarded-For`). |
-| `wireguard.interface` | `utun7` | Preferred server tunnel interface name; the privileged helper allocates a free `utunN` automatically. Used as the manual-fallback interface name. |
-| `wireguard.listenPort` | `51820` | WireGuard UDP listen port. |
-| `wireguard.serverAddress` | `10.77.0.1/24` | Server address/subnet inside the tunnel. |
-| `wireguard.endpoint` | `ddns.domain:listenPort` or – | Endpoint advertised in client profiles (`host:port`). |
-| `wireguard.presharedKey` | `true` | Generate a preshared key for new peers. |
-| `wireguard.peers[]` | `[]` | Legacy/deprecated: migrated once to the server-managed `wireguard-peers.json` and ignored afterwards. Managed peers contain `name`, `publicKey`, a single `/32` in `allowedIps`, optional `presharedKey`, `createdAt`, `note`. |
-| `wireguardAdmin.enabled` | `wireguard.enabled` | Enable read-only `wg show all dump` status/doctor probe. |
+| `tunnel.enabled` | `false` | Enable the additional HTTP listener for clients reachable through an external tunnel/VPN (for example WireGuard). Freeside does not manage the tunnel itself. Startup-only. |
+| `tunnel.bind` / `tunnel.port` | `0.0.0.0` / `8080` | Bind address and port of the tunnel listener; must differ from `listen.port` (and from the management port when configured). Startup-only. |
+| `tunnel.allowedCidrs` | `["192.0.2.0/24"]` | Allowed source networks for the tunnel listener (socket peer address, not `X-Forwarded-For`). Must not be empty when enabled. |
 | `splash.command` | ignored | Legacy compatibility field (`splash`); only the bundled Splash payload is used. |
 | `splash.port` | `8001` | Internal Splash port (must differ from `listen.port`). |
 | `splash.defaultArgs` | `[]` | Arguments passed to every `splash serve`. |
@@ -32,7 +25,7 @@ Path: `~/Library/Application Support/Freeside/config.json` (or `--config PATH` /
 | `ddns.ipCheckUrl` | – | `https://` URL returning the current public IP as plain text. |
 | `ddns.intervalSeconds` | `300` | Check interval in seconds. The last reported IP is stored in `ddns.json` next to the state file. |
 | `splash.logFile` | `~/Library/Logs/Freeside/freeside.log` | JSON Lines log; `null` disables file logging. |
-| `splash.stateFile` | `~/Library/Application Support/Freeside/state.json` | PID/model of the running instance; `models.json`, `stats.jsonl`, `ddns.json`, `wireguard.json`, `wireguard-peers.json`, `management-token` and `freeside.lock` live alongside it (written with mode `0600`). |
+| `splash.stateFile` | `~/Library/Application Support/Freeside/state.json` | PID/model of the running instance; `models.json`, `stats.jsonl`, `ddns.json`, `management-token` and `freeside.lock` live alongside it (written with mode `0600`). |
 | `FREESIDE_MANAGEMENT_TOKEN` | generated `management-token` file | Optional environment override for the management Bearer token. The token is never stored in `config.json` or returned by the API. |
 | `splash.env` | `{}` | Additional environment variables for Splash. `SPLASH_API_KEY` is reserved and always overwritten by the generated internal key. |
 | `dependencies.splashDir` | `~/Library/Application Support/Freeside/runtime/splash` | Where bundled Splash payloads are installed. |
@@ -47,6 +40,24 @@ For an explicit local-network management listener, add for example:
 This listener serves only `/v1/admin/*`; it does not expose inference or the
 other proxy routes. It uses HTTP without TLS, so use a trusted LAN or a TLS
 reverse proxy for untrusted networks.
+
+To make the server reachable through a tunnel managed by another app (for
+example WireGuard), add a `tunnel` section:
+
+```json
+"tunnel": {
+  "enabled": true,
+  "bind": "0.0.0.0",
+  "port": 8080,
+  "allowedCidrs": ["192.0.2.0/24"]
+}
+```
+
+The tunnel listener exposes the HTTP API to sources in `allowedCidrs`; other
+source addresses receive `403`. Management routes still require the Bearer
+token, and local-listener-only controls remain unavailable through the tunnel.
+Binding `0.0.0.0` tolerates the tunnel interface appearing after server start;
+the CIDR allowlist restricts access to tunnel clients.
 
 Unknown configuration keys are rejected with an error naming the field, so a
 misspelled setting is never silently ignored. The internal Splash API key is
@@ -72,7 +83,9 @@ The catalog is the single source of truth for models and is managed by
 | `models[].key` | Stable, unique, never-reused identifier (also used in logs as `modelKey`, in stats and as Splash `served-model-name`). Generated on add; survives renames. |
 | `models[].id` | Hugging Face model ID for `splash serve --model`. |
 | `models[].name` / `models[].aliases` | Client-facing name and alternative names. |
-| `models[].args` / `models[].env` | Model-specific arguments/environment. |
+| `models[].generationDefaults` | Optional validated generation defaults: `temperature` (0–2), `topP` (0–1) and non-negative integer `topK`. Missing client values are filled at forwarding; explicit client values win. |
+| `models[].lora` | Optional typed LoRA reference (`id`, optional `revision` and local `path`). |
+| `models[].args` / `models[].env` | Legacy fields only; they are not accepted by the admin API and their values are not returned. New configurations must use the typed fields above. |
 | `models[].created` | Unix time for `/v1/models`. |
 | `models[].deletedAt` | Present on removed entries (tombstones); these stay in the file so keys are never reused and old log/stat references remain resolvable. |
 
@@ -101,7 +114,7 @@ replaces `config.json` atomically before calling `freeside config reload`.
 The CLI does not modify `config.json`; it validates and signals:
 
 ```sh
-freeside --config PATH config validate   # config.json + managed peer data
+freeside --config PATH config validate   # config.json
 freeside --config PATH config reload     # validate, then SIGHUP the server
 ```
 
@@ -112,24 +125,15 @@ same rule: `config validate` + `config reload` (or a restart). Server startup
 and reload only read the file; there is no regular reloading during
 operation.
 
-**What is reloaded live:** DynDNS configuration, WireGuard operator settings
-and the managed peer/key files are re-read on `SIGHUP` and the tunnel helper is
-updated (`DDNS` applies live; WireGuard listener fields `enabled`, `bind`,
-`port`, `allowedCidrs` still require a server restart). Model catalog changes
-applied through `freeside models` / the authenticated model API take effect live
-in the running server; manual edits of `models.json` require a restart.
-Startup-only settings (`listen`, `management`, `splash`, `maxBodyBytes`) always
-require a restart. Token/listener changes are not applied by `SIGHUP`.
+**What is reloaded live:** the DynDNS configuration is re-read on `SIGHUP`
+and applies live. Model catalog changes applied through `freeside models` /
+the authenticated model API take effect live in the running server; manual
+edits of `models.json` require a restart. Startup-only settings (`listen`,
+`management`, `tunnel`, `splash`, `maxBodyBytes`) always require a restart. Token and
+listener changes are not applied by `SIGHUP`.
 
 **Server-managed resources** are not stored in `config.json`:
 
-- `wireguard-peers.json` (next to the state files, mode `0600`) holds peer
-  metadata (`name`, `publicKey`, `allowedIps`, `presharedKey`, `createdAt`,
-  `note`). The server writes it through the local peer API; CLI `wireguard
-  peer` commands write it too and signal the running server. Legacy
-  `wireguard.peers[]` in `config.json` is migrated once at startup and ignored
-  afterwards (the server does not rewrite `config.json` to remove it).
-- `wireguard.json` holds the server/peer private keys.
 - `models.json` holds the model catalog (definitions, stable keys and
   removed-entry tombstones). It is written atomically with mode `0600`.
 - `management-token` holds the management API Bearer token. It is generated
@@ -137,13 +141,11 @@ require a restart. Token/listener changes are not applied by `SIGHUP`.
   the API or logs. Back it up together with the other state secrets.
 
 HTTP write endpoints for host configuration no longer exist:
-`POST /v1/proxy/wireguard/config` and `POST /v1/proxy/ddns` return `404`.
-`GET /v1/proxy/wireguard/config` and `GET /v1/proxy/ddns` remain read-only;
+`POST /v1/proxy/ddns` returns `404`. `GET /v1/proxy/ddns` remains read-only;
 `POST /v1/proxy/ddns/check|update` is local-listener-only.
 
 The macOS app updates host-level settings for the local server and shows
 DynDNS state read-only for remote profiles. See
 [installation.md](installation.md) for runtime dependencies and payload
 management, [docs/adr/0006-configuration-ownership-and-reload.md](adr/0006-configuration-ownership-and-reload.md)
-for the decision, and [ddns.md](ddns.md) /
-[wireguard-server.md](wireguard-server.md) for the respective setups.
+for the decision, and [ddns.md](ddns.md) for the DynDNS setup.

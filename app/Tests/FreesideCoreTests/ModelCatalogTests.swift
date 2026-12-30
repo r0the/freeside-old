@@ -16,6 +16,8 @@ import Testing
           "aliases": ["a", "A Alias"],
           "args": ["--lora", "~/loras/de"],
           "env": {"HF_HOME": "/tmp/hf"},
+          "generationDefaults": {"temperature": 0.7, "topP": 0.9, "topK": 40},
+          "lora": {"id": "owner/adapter", "path": "~/loras/de"},
           "created": 123,
           "default": true,
           "availability": {"state": "missing", "localAvailable": false}
@@ -43,6 +45,8 @@ import Testing
     #expect(model.aliases == ["a", "A Alias"])
     #expect(model.args == ["--lora", "~/loras/de"])
     #expect(model.env["HF_HOME"] == "/tmp/hf")
+    #expect(model.generationDefaults?.temperature == 0.7)
+    #expect(model.lora?.id == "owner/adapter")
     #expect(model.isDefault)
     #expect(model.availability?.state == "missing")
     #expect(catalog.removed.count == 1)
@@ -58,16 +62,22 @@ import Testing
         id: "owner/Model-C",
         name: "Model-C",
         aliases: ["c"],
-        args: ["--flag"],
-        env: ["K": "V"],
+        generationDefaults: GenerationDefaults(temperature: 0.7, topP: 0.9, topK: 40),
+        lora: LoraReference(id: "owner/adapter", path: "~/loras/de"),
         makeDefault: true
     )
     let addObject = try JSONSerialization.jsonObject(with: encoder.encode(add)) as? [String: Any]
     #expect(addObject?["id"] as? String == "owner/Model-C")
     #expect(addObject?["name"] as? String == "Model-C")
     #expect(addObject?["aliases"] as? [String] == ["c"])
-    #expect(addObject?["args"] as? [String] == ["--flag"])
-    #expect((addObject?["env"] as? [String: String])?["K"] == "V")
+    #expect(addObject?["args"] == nil)
+    #expect(addObject?["env"] == nil)
+    let defaults = addObject?["generationDefaults"] as? [String: Any]
+    #expect(defaults?["temperature"] as? Double == 0.7)
+    #expect(defaults?["topP"] as? Double == 0.9)
+    #expect(defaults?["topK"] as? Int == 40)
+    let lora = addObject?["lora"] as? [String: Any]
+    #expect(lora?["id"] as? String == "owner/adapter")
     #expect(addObject?["default"] as? Bool == true)
 
     let rename = ModelRenameRequest(name: "Neu", aliases: [])
@@ -118,4 +128,27 @@ import Testing
     let response = try JSONDecoder().decode(ModelDownloadResponse.self, from: json)
     #expect(response.model == "Model-A")
     #expect(response.availability?.state == "downloading")
+}
+
+@Test func decodesModelPresets() throws {
+    let json = """
+    {"object": "model.presets", "models": [
+      {"id": "owner/model:Q4", "name": "Model Q4", "aliases": ["q4"], "description": "Test"}
+    ]}
+    """.data(using: .utf8)!
+    let response = try JSONDecoder().decode(ModelPresetsResponse.self, from: json)
+    #expect(response.models.count == 1)
+    #expect(response.models[0].id == "owner/model:Q4")
+    #expect(response.models[0].aliases == ["q4"])
+}
+
+@Test func decodesModelSwitchResponse() throws {
+    let json = """
+    {"object": "proxy.switch", "model": "Model-A", "upstreamModel": "owner/Model-A",
+     "previousModel": "Model-B", "phase": "ready"}
+    """.data(using: .utf8)!
+    let response = try JSONDecoder().decode(ModelSwitchResponse.self, from: json)
+    #expect(response.model == "Model-A")
+    #expect(response.previousModel == "Model-B")
+    #expect(response.phase == "ready")
 }

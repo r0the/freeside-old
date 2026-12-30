@@ -743,7 +743,7 @@ impl UsageSink {
         *slot = Some(is_object);
     }
 
-    fn set_scalar_field(&mut self, field: KeyCat, value: Option<f64>) {
+    fn set_scalar_field(&mut self, value: Option<f64>) {
         let Some((group, key, _)) = self.direct_usage_field() else {
             return;
         };
@@ -765,7 +765,6 @@ impl UsageSink {
             }
             KeyCat::Usage | KeyCat::Message | KeyCat::Response | KeyCat::Other => {}
         }
-        let _ = field;
     }
 
     fn set_scalar_details_field(&mut self, value: Option<f64>) {
@@ -886,35 +885,34 @@ impl JsonTokenSink for UsageSink {
     }
 
     fn on_string(&mut self, _depth: usize, _value: &str, _overflow: bool, _raw_len: u64) {
-        self.set_scalar_field(KeyCat::Other, None);
+        self.set_scalar_field(None);
         self.set_scalar_details_field(None);
     }
 
     fn on_number(&mut self, _depth: usize, raw: &str, overflow: bool) {
         let v = parse_number(raw, overflow);
-        self.set_scalar_field(KeyCat::Other, v);
+        self.set_scalar_field(v);
         self.set_scalar_details_field(v);
     }
 
     fn on_bool(&mut self, _depth: usize, _value: bool) {
-        self.set_scalar_field(KeyCat::Other, None);
+        self.set_scalar_field(None);
         self.set_scalar_details_field(None);
     }
 
     fn on_null(&mut self, _depth: usize) {
-        self.set_scalar_field(KeyCat::Other, None);
+        self.set_scalar_field(None);
         self.set_scalar_details_field(None);
     }
 }
 
 impl UsageSink {
     fn pop_container(&mut self) {
-        if let Some(kind) = self.containers.pop() {
+        if self.containers.pop().is_some() {
             let depth = self.containers.len() + 1;
             if depth < self.keys.len() {
                 self.keys[depth] = KeyCat::Other;
             }
-            let _ = kind;
         }
     }
 }
@@ -1021,11 +1019,11 @@ impl ResponseObserver {
             let now = Instant::now();
             if self.first_token_at.is_none() {
                 self.first_token_at = Some(now);
-                // Live-TTFT sofort melden, damit die Statusseite den
-                // Prefill als abgeschlossen (decoding) zeigt, statt auf das
-                // Stream-Ende zu warten. `finish()` berechnet denselben Wert
-                // erneut; der Patch ist idempotent. Nur in einer Tokio-
-                // Runtime spawnen (reine Parser-Tests laufen ohne).
+                // Report live TTFT immediately so the status page shows
+                // prefill as complete (decoding) instead of waiting for the
+                // end of the stream. `finish()` calculates the same value
+                // again; the patch is idempotent. Only spawn in a Tokio
+                // runtime (pure parser tests run without one).
                 if tokio::runtime::Handle::try_current().is_ok() {
                     let manager = self.manager.clone();
                     let request_id = self.request_id;
@@ -1065,8 +1063,6 @@ impl ResponseObserver {
         {
             merge_patch(&mut self.patch, patch);
         }
-        let _ = &self.manager;
-        let _ = self.request_id;
         std::mem::take(&mut self.patch)
     }
 }
@@ -1214,13 +1210,6 @@ fn is_content_delta(obj: &Value) -> bool {
         }
     }
     false
-}
-
-/// Convenience wrapper used by tests and the non-SSE observer path.
-#[allow(dead_code)]
-fn usage_patch_from_json_bytes(bytes: &[u8]) -> Option<MetricsPatch> {
-    let obj: Value = serde_json::from_slice(bytes).ok()?;
-    extract_usage_patch(&obj)
 }
 
 #[cfg(test)]

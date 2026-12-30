@@ -2,10 +2,10 @@ use crate::config::Config;
 use crate::logger::Logger;
 use crate::shutdown::{ShutdownPhase, shutting_down_error};
 use crate::stats::{StatsEngine, start_persistence};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, oneshot, watch};
@@ -21,10 +21,8 @@ mod supervisor;
 use self::scheduler::QueueEntry;
 use self::state::{Lifecycle, RouterState};
 
-#[allow(unused_imports)]
-pub use self::scheduler::{Grant, Lease, QueueKind};
-#[allow(unused_imports)]
-pub use self::state::{MetricsPatch, Phase, SplashLogLine};
+pub use self::scheduler::{Lease, QueueKind};
+pub use self::state::{MetricsPatch, ModelRef};
 
 pub struct Manager {
     pub cfg: Arc<Config>,
@@ -33,9 +31,9 @@ pub struct Manager {
     proxy_started_at: String,
     proxy_started_instant: Instant,
     inner: Mutex<RouterState>,
-    /// Dedizierte Statistik-Komponente: inkrementelle
-    /// Aggregation, begrenzte Persistenz-Queue, kontinuierliche Retention.
-    /// Entkoppelt vom `RouterState`-Lock.
+    /// Dedicated statistics component: incremental
+    /// aggregation, a bounded persistence queue, and continuous retention.
+    /// Decoupled from the `RouterState` lock.
     stats: Arc<StatsEngine>,
     queue: Mutex<VecDeque<QueueEntry>>,
     wake: Notify,
@@ -43,6 +41,9 @@ pub struct Manager {
     active_count: AtomicUsize,
     child: Mutex<Option<Child>>,
     prep_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Checks deferred while another preparation job is running.
+    pending_checks: StdMutex<BTreeSet<usize>>,
+    check_wake: Notify,
     operation_lock: Arc<Mutex<()>>,
     shutdown: watch::Sender<ShutdownPhase>,
     _shutdown_keepalive: watch::Receiver<ShutdownPhase>,
@@ -64,8 +65,8 @@ impl Manager {
                 .await
                 .expect("stats load task"),
         );
-        // Hintergrund-Writer für stats.jsonl + periodische Retention-Wartung;
-        // der Request-Pfad macht keine Dateisystem-I/O mehr unter dem Lock.
+        // Background writer for stats.jsonl + periodic retention maintenance;
+        // the request path no longer performs filesystem I/O under the lock.
         start_persistence(&stats);
         let state = RouterState::new(cfg.model_slots());
         let (shutdown, shutdown_keepalive) = watch::channel(ShutdownPhase::Running);
@@ -84,6 +85,8 @@ impl Manager {
             active_count: AtomicUsize::new(0),
             child: Mutex::new(None),
             prep_handle: Mutex::new(None),
+            pending_checks: StdMutex::new(BTreeSet::new()),
+            check_wake: Notify::new(),
             operation_lock: Arc::new(Mutex::new(())),
             shutdown,
             _shutdown_keepalive: shutdown_keepalive,
@@ -106,6 +109,10 @@ impl Manager {
         let startup_check_mgr = mgr.clone();
         tokio::spawn(async move {
             startup_check_mgr.startup_check_loop().await;
+        });
+        let deferred_check_mgr = mgr.clone();
+        tokio::spawn(async move {
+            deferred_check_mgr.deferred_check_loop().await;
         });
         let memory_mgr = mgr.clone();
         tokio::spawn(async move {
@@ -144,6 +151,7 @@ impl Manager {
         // acquire), so no entry can be enqueued after this drain.
         let mut q = self.queue.lock().await;
         let drained: Vec<QueueEntry> = q.drain(..).collect();
+        self.pending_checks.lock().unwrap().clear();
         (cancel, drained)
     }
 
@@ -201,8 +209,8 @@ impl Manager {
         self.force_shutdown().await;
         // Give request finish/metrics tasks a chance to run before exit.
         tokio::task::yield_now().await;
-        // Statistik-Puffer final (bounded) persistieren, bevor der Splash-
-        // Stopp startet; der Writer-Task läuft danach nicht mehr.
+        // Flush the final (bounded) statistics buffer before Splash stops;
+        // the writer task no longer runs afterward.
         self.stats.flush().await;
         let shutdown_timeout = Duration::from_millis(self.cfg.splash.shutdown_timeout_ms);
 
@@ -239,7 +247,7 @@ impl Manager {
         self.stop_current().await;
         drop(lock_guard);
         let _ = tokio::fs::remove_file(&self.cfg.splash.state_file).await;
-        self.logger.info("proxy.stop", "Freeside gestoppt");
+        self.logger.info("proxy.stop", "Freeside stopped");
     }
 
     /// Best-effort synchronous cleanup for the hard outer deadline: kills the
@@ -252,12 +260,6 @@ impl Manager {
             kill_process_group(pid);
         }
         let _ = fs::remove_file(&self.cfg.splash.state_file);
-    }
-
-    #[allow(dead_code)]
-    pub async fn shutdown(&self) {
-        self.begin_shutdown().await;
-        self.finish_shutdown().await;
     }
 }
 
@@ -332,7 +334,7 @@ fn kill_process_group(pid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ListenConfig, ModelFile, ShutdownConfig, SplashConfig, WireguardConfig};
+    use crate::config::{ListenConfig, ModelFile, ShutdownConfig, SplashConfig};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Arc;
@@ -347,6 +349,8 @@ mod tests {
                 aliases: vec![],
                 args: vec![],
                 env: HashMap::new(),
+                generation_defaults: None,
+                lora: None,
                 created: None,
             }],
             None,
@@ -359,20 +363,12 @@ mod tests {
                 bind: None,
                 port: 8002,
             },
-            wireguard: WireguardConfig {
+            tunnel: crate::config::TunnelConfig {
                 enabled: false,
-                bind: "127.0.0.1".into(),
-                port: 0,
+                bind: "0.0.0.0".into(),
+                port: 8080,
                 allowed: vec![],
-                interface: "utun7".into(),
-                listen_port: 51820,
-                server_address: "10.77.0.1/24".into(),
-                endpoint: None,
-                preshared_key: true,
-                peers: vec![],
-                state_dir: dir.to_path_buf(),
             },
-            wireguard_admin: crate::config::WireguardAdminConfig { enabled: false },
             splash: SplashConfig {
                 command: "true".into(),
                 port: 0,
@@ -412,6 +408,8 @@ mod tests {
             active_count: AtomicUsize::new(0),
             child: Mutex::new(None),
             prep_handle: Mutex::new(None),
+            pending_checks: StdMutex::new(BTreeSet::new()),
+            check_wake: Notify::new(),
             operation_lock: Arc::new(Mutex::new(())),
             shutdown,
             _shutdown_keepalive: keepalive,

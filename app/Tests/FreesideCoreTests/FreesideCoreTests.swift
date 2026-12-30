@@ -51,8 +51,8 @@ import Testing
 @Test func normalizesBaseURL() {
     let local = ServerProfile(name: "Lokal", baseURL: "http://127.0.0.1:8000/", kind: .local)
     #expect(local.normalizedBaseURL == "http://127.0.0.1:8000")
-    let remote = ServerProfile(name: "WG", baseURL: "http://10.77.0.1:8080", kind: .remote)
-    #expect(remote.normalizedBaseURL == "http://10.77.0.1:8080")
+    let remote = ServerProfile(name: "Remote", baseURL: "http://192.0.2.10:8080", kind: .remote)
+    #expect(remote.normalizedBaseURL == "http://192.0.2.10:8080")
     let bad = ServerProfile(name: "X", baseURL: "ftp://example", kind: .remote)
     #expect(bad.normalizedBaseURL == nil)
     let noHost = ServerProfile(name: "X", baseURL: "http://", kind: .remote)
@@ -74,7 +74,7 @@ import Testing
 
     let profiles = [
         ServerProfile.localDefault,
-        ServerProfile(name: "Studio", baseURL: "http://10.77.0.1:8080", kind: .remote),
+        ServerProfile(name: "Studio", baseURL: "http://192.0.2.10:8080", kind: .remote),
     ]
     try ProfileStore.save(profiles, to: file)
     #expect(try ProfileStore.load(from: file) == profiles)
@@ -88,7 +88,7 @@ import Testing
 
     let profile = ServerProfile(
         name: "Remote",
-        baseURL: "http://10.77.0.1:8080",
+        baseURL: "http://192.0.2.10:8080",
         kind: .remote,
         managementToken: "secret-token"
     )

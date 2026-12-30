@@ -52,11 +52,6 @@ if [ -z "$payload_archive" ]; then
 fi
 [ -f "$payload_archive" ] || fail "payload archive not found: $payload_archive"
 
-tools_src="app/Resources/Tools"
-for tool in wg wireguard-go LICENSE.wireguard-go LICENSE.wireguard-tools VERSIONS; do
-    [ -f "$tools_src/$tool" ] || fail "bundled WireGuard file missing: $tools_src/$tool"
-done
-
 app_dir="$repo_root/app/build/Freeside.app"
 pkg_name="Freeside-$version.pkg"
 pkg="$dist_dir/$pkg_name"
@@ -64,13 +59,9 @@ app/scripts/make-bundle.sh "$version" "$payload_archive"
 app/scripts/make-pkg.sh "$version" "$app_dir" "$pkg"
 
 rm -rf "$stage" "$dist_dir/$name.tar.gz" "$dist_dir/SHA256SUMS"
-mkdir -p "$stage/tools"
+mkdir -p "$stage"
 cp "$binary" README.md LICENSE CHANGELOG.md config.example.json "$stage/"
 cp "$payload_archive" "$stage/splash-payload.tar.gz"
-cp "$tools_src/wg" "$tools_src/wireguard-go" \
-    "$tools_src/LICENSE.wireguard-go" "$tools_src/LICENSE.wireguard-tools" \
-    "$tools_src/VERSIONS" "$stage/tools/"
-chmod 755 "$stage/tools/wg" "$stage/tools/wireguard-go"
 tar -C "$dist_dir" -czf "$dist_dir/$name.tar.gz" "$name"
 (cd "$dist_dir" && shasum -a 256 "$name.tar.gz" "$pkg_name" >SHA256SUMS)
 

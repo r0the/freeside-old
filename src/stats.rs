@@ -12,10 +12,12 @@
 //! - The 90-day retention is enforced continuously: in-memory day buckets are
 //!   pruned and `stats.jsonl` is compacted atomically (temp file + rename) by
 //!   the writer task — not only at startup.
-//! - The public JSON shapes of `/status` and `/v1/proxy/stats` are unchanged,
-//!   except that the `succeeded`/`failed`/`aborted` outcome counters were
-//!   removed from the stats JSON; [`summarize_records`] remains only as a
-//!   test/verification reference.
+//! - The existing `byModel` JSON rollup remains keyed by display name for
+//!   compatibility. The additive `byModelKey` rollup uses stable catalog keys
+//!   (legacy records without a key fall back to the display name); the
+//!   `succeeded`/`failed`/`aborted` outcome counters remain removed from the
+//!   stats JSON. [`summarize_records`] remains only as a test/verification
+//!   reference.
 //! - `modelStarts`/history stays a bounded ring buffer in `RouterState` and
 //!   is deliberately not part of this module.
 
@@ -33,17 +35,17 @@ use std::time::Duration;
 
 const STATS_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
-/// Obergrenze der Statistik-Persistenz-Queue; volle Queue verwerfen neue
-/// Records (mit Warnung), statt den Request-Pfad zu blockieren.
+/// Maximum size of the statistics persistence queue; when full, new
+/// records are dropped (with a warning) instead of blocking the request path.
 const PERSIST_QUEUE_CAPACITY: usize = 4096;
 
-/// Maximal viele Records pro Schreib-Batch des Hintergrund-Writers.
+/// Maximum number of records per write batch of the background writer.
 const PERSIST_BATCH_MAX: usize = 128;
 
-/// Intervall der laufenden Wartung (Retention-Pruning + Datei-Kompaktierung).
+/// Interval for ongoing maintenance (retention pruning + file compaction).
 const STATS_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// Obergrenze für das Warten auf den Writer beim Shutdown-Flush.
+/// Maximum time to wait for the writer during the shutdown flush.
 const STATS_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -151,8 +153,7 @@ fn range_start_ms(range: &str) -> Option<i64> {
     }
 }
 
-/// Lokales Kalendertagsdatum eines UTC-Zeitstempels; `None` nur bei
-/// ungültigen Zeitstempeln.
+/// Local calendar date of a UTC timestamp; `None` only for invalid timestamps.
 fn local_date_ms(ts_ms: i64) -> Option<NaiveDate> {
     Some(
         DateTime::from_timestamp_millis(ts_ms)?
@@ -167,46 +168,58 @@ fn parse_finished_ms(rec: &StatRecord) -> Option<i64> {
         .map(|d| d.timestamp_millis())
 }
 
-/// Modell-Name für Aggregat-Gruppierung (identisch zu `summarize_records`).
+/// Stable aggregate grouping by catalog key. Only records from legacy
+/// persistence without `model_key` fall back to the display name.
+/// Upstream IDs are not used as a fallback because they can occur multiple
+/// times and could merge different catalog models.
 fn model_key(rec: &StatRecord) -> String {
+    rec.model_key.clone().unwrap_or_else(|| model_name(rec))
+}
+
+/// Display name for the backward-compatible `byModel` rollup.
+fn model_name(rec: &StatRecord) -> String {
     if rec.model.is_empty() {
-        rec.upstream_model
-            .clone()
-            .unwrap_or_else(|| "(unbekannt)".into())
+        "(unknown)".into()
     } else {
         rec.model.clone()
     }
 }
 
-/// Lock ohne Panik-Pflicht: Statistik darf nie über eine vergiftete Lock
-/// auf anderen Pfaden nach unten mitreißen (Schreibfehler dürfen Requests
-/// nicht beeinflussen).
+/// Recover from poisoned locks instead of panicking: statistics must never
+/// be affected by a poisoned lock on other paths (write errors must not
+/// affect requests).
 fn lock_stats<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-// ----- Aggregat-Zustand -----
+// ----- Aggregate state -----
 
 #[derive(Debug, Default)]
 struct Aggregates {
-    /// Summen über alle in diesem Prozess abgeschlossenen Requests
-    /// (Bildschirm: `stats.session`).
+    /// Totals for all requests completed in this process
+    /// (screen: `stats.session`).
     session_total: Agg,
+    /// Primary aggregation by stable catalog key (`byModelKey`).
     session_by_model: BTreeMap<String, Agg>,
-    /// Rollups pro lokalem Kalendertag; daraus werden `day`/`week`/`month`/
-    /// `all` abgeleitet (Bildschirm: `stats.overall`).
+    /// Legacy compatibility: `byModel` remains grouped by display name.
+    session_by_model_display: BTreeMap<String, Agg>,
+    /// Rollups per local calendar day; `day`/`week`/`month`/
+    /// `all` are derived from them (screen: `stats.overall`).
     daily: BTreeMap<NaiveDate, DayBucket>,
 }
 
 #[derive(Debug)]
 struct DayBucket {
-    /// Neuester `finished_at`-Zeitstempel im Bucket; wird für das
-    /// Retention-Pruning benötigt (ein Tag darf erst fallen, wenn alle seine
-    /// Records älter als das 90-Tage-Fenster sind).
+    /// Newest `finished_at` timestamp in the bucket; needed for
+    /// retention pruning (a day may be dropped only when all its
+    /// records are older than the 90-day window).
     max_finished_ms: i64,
+    /// Primary aggregation by stable catalog key (`byModelKey`).
     by_model: BTreeMap<String, Agg>,
+    /// Legacy compatibility: `byModel` remains grouped by display name.
+    by_model_display: BTreeMap<String, Agg>,
 }
 
 impl DayBucket {
@@ -214,12 +227,17 @@ impl DayBucket {
         Self {
             max_finished_ms: ts_ms,
             by_model: BTreeMap::new(),
+            by_model_display: BTreeMap::new(),
         }
     }
 
     fn add(&mut self, rec: &StatRecord, ts_ms: i64) {
         self.max_finished_ms = self.max_finished_ms.max(ts_ms);
         self.by_model.entry(model_key(rec)).or_default().add(rec);
+        self.by_model_display
+            .entry(model_name(rec))
+            .or_default()
+            .add(rec);
     }
 }
 
@@ -233,7 +251,7 @@ fn bucket_day(agg: &mut Aggregates, rec: &StatRecord, ts_ms: i64) {
         .add(rec, ts_ms);
 }
 
-// ----- Aggregat-Rechnung -----
+// ----- Aggregate calculation -----
 
 #[derive(Debug)]
 struct Agg {
@@ -307,8 +325,8 @@ impl Agg {
         }
     }
 
-    /// Aggregat aus mehreren Teil-Aggregaten aufbauen (Rollup über Tage/
-    /// Modelle); alle Felder sind rein additiv.
+    /// Build an aggregate from multiple partial aggregates (rollup over days/
+    /// models); all fields are purely additive.
     fn merge(&mut self, other: &Agg) {
         self.requests += other.requests;
         self.total_duration_ms += other.total_duration_ms;
@@ -324,8 +342,8 @@ impl Agg {
         self.decode_seconds += other.decode_seconds;
     }
 
-    /// Gewichtete Prefill-Rate (Tokens / Prefill-Sekunden), wie sie
-    /// `to_json` als `prefillTokPerSec` ausgibt; `None` ohne Messdaten.
+    /// Weighted prefill rate (tokens / prefill seconds), as emitted by
+    /// `to_json` as `prefillTokPerSec`; `None` without measurement data.
     fn prefill_rate(&self) -> Option<f64> {
         if self.prefill_seconds > 0.0 {
             Some(((self.prefill_tokens / self.prefill_seconds) * 100.0).round() / 100.0)
@@ -350,14 +368,14 @@ impl Agg {
 
 // ----- StatsEngine -----
 
-/// Dedizierte Statistik-Komponente, entkoppelt vom `RouterState`.
+/// Dedicated statistics component, decoupled from `RouterState`.
 ///
-/// - `record()` wird synchron vom Request-Finish aufgerufen (kurze separate
-///   Lock, keine I/O) und puffert den Record für den Hintergrund-Writer.
-/// - `snapshot()` leitet die öffentlichen Zusammenfassungen aus den
-///   Inkrement-Rollups ab (O(Tage × Modelle)).
-/// - Der Writer-Task persistiert `stats.jsonl` (Batch-Appends), pflegt die
-///   90-Tage-Retention und kompaktiert die Datei atomar.
+/// - `record()` is called synchronously from request finish (short separate
+///   lock, no I/O) and buffers the record for the background writer.
+/// - `snapshot()` derives the public summaries from the
+///   incremental rollups (O(days × models)).
+/// - The writer task persists `stats.jsonl` (batch appends), maintains the
+///   90-day retention, and compacts the file atomically.
 pub struct StatsEngine {
     file: Option<PathBuf>,
     logger: crate::logger::Logger,
@@ -368,8 +386,8 @@ pub struct StatsEngine {
 }
 
 impl StatsEngine {
-    /// Engine ohne Datei und ohne Writer (Tests, `StatsStore::load(None)`-
-    /// Äquivalent).
+    /// Engine without a file and without a writer (tests, equivalent to
+    /// `StatsStore::load(None)`).
     pub fn in_memory(logger: crate::logger::Logger) -> Self {
         Self {
             file: None,
@@ -381,9 +399,9 @@ impl StatsEngine {
         }
     }
 
-    /// Lädt vorhandene Records aus `stats.jsonl`, baut daraus die Tages-Rollups
-    /// auf und kompaktiert die Datei (alte/kaputte Zeilen entfernen).
-    /// Session-Summen bleiben bewusst leer: `session` = laufender Prozess.
+    /// Loads existing records from `stats.jsonl`, builds daily rollups from them,
+    /// and compacts the file (removing old/broken lines).
+    /// Session totals intentionally remain empty: `session` = current process.
     pub fn load(file: Option<PathBuf>, logger: crate::logger::Logger) -> Self {
         let engine = Self {
             file,
@@ -425,24 +443,30 @@ impl StatsEngine {
             if let Err(err) = write_records_atomic(path, &body) {
                 self.logger.warn(
                     "stats.rewrite_failed",
-                    &format!("stats.jsonl konnte nicht kompaktiert werden: {err}"),
+                    &format!("stats.jsonl compaction failed: {err}"),
                     Map::new(),
                 );
             }
         }
     }
 
-    /// Übergabe eines abgeschlossenen Records: inkrementell aggregieren
-    /// (kurze Lock, kein I/O) und für den Hintergrund-Writer einreihen.
-    /// Blockiert nie; eine volle Queue verwirft Records (mit gezählter
-    /// Warnung).
+    /// Hand off a completed record: aggregate incrementally
+    /// (short lock, no I/O) and enqueue it for the background writer.
+    /// Never blocks; a full queue drops records (with a counted
+    /// warning).
     pub fn record(&self, rec: &StatRecord) {
         let ts_ms = parse_finished_ms(rec);
         {
             let mut agg = lock_stats(&self.agg);
             agg.session_total.add(rec);
-            let name = model_key(rec);
-            agg.session_by_model.entry(name).or_default().add(rec);
+            agg.session_by_model
+                .entry(model_key(rec))
+                .or_default()
+                .add(rec);
+            agg.session_by_model_display
+                .entry(model_name(rec))
+                .or_default()
+                .add(rec);
             if let Some(ts) = ts_ms {
                 bucket_day(&mut agg, rec, ts);
             }
@@ -462,7 +486,7 @@ impl StatsEngine {
                     self.logger.warn(
                         "stats.persist_dropped",
                         &format!(
-                            "Statistik-Puffer voll oder Writer beendet; {dropped} Record(s) bisher nicht persistiert"
+                            "Statistics buffer full or writer stopped; {dropped} record(s) not yet persisted"
                         ),
                         Map::new(),
                     );
@@ -471,27 +495,42 @@ impl StatsEngine {
         }
     }
 
-    /// Prefill-Rate eines Modells in Tokens/Sekunde für die Fortschritts-
-    /// Schätzung aktiver Streaming-Requests: zuerst die laufende Session
-    /// (aktuelle Modell-Instanz), sonst die Tages-Rollups. `None`, wenn noch
-    /// keine Prefill-Messung für das Modell vorliegt — dann zeigt die
-    /// Statusseite einen unbestimmten Balken statt einer erfundenen Zahl.
+    /// Prefill rate of a model in tokens/second for the progress
+    /// estimate of active streaming requests: first the current session
+    /// (current model instance), otherwise the daily rollups. `model` can be a
+    /// stable catalog key or — for older callers — a display name.
+    /// Stable keys take precedence; `None` without prefill measurement.
     pub fn prefill_rate_for_model(&self, model: &str) -> Option<f64> {
         let agg = lock_stats(&self.agg);
-        if let Some(rate) = agg.session_by_model.get(model).and_then(Agg::prefill_rate) {
+        let stable_key = agg.session_by_model.contains_key(model)
+            || agg
+                .daily
+                .values()
+                .any(|bucket| bucket.by_model.contains_key(model));
+        let session = if stable_key {
+            &agg.session_by_model
+        } else {
+            &agg.session_by_model_display
+        };
+        if let Some(rate) = session.get(model).and_then(Agg::prefill_rate) {
             return Some(rate);
         }
         let mut merged = Agg::default();
         for bucket in agg.daily.values() {
-            if let Some(model_agg) = bucket.by_model.get(model) {
+            let model_agg = if stable_key {
+                bucket.by_model.get(model)
+            } else {
+                bucket.by_model_display.get(model)
+            };
+            if let Some(model_agg) = model_agg {
                 merged.merge(model_agg);
             }
         }
         merged.prefill_rate()
     }
 
-    /// Öffentliche Zusammenfassung (`session`, `overall`) für eine Range.
-    /// Kosten: O(Tage im Range × Modelle), unabhängig von der Gesamtnutzeranzahl.
+    /// Public summary (`session`, `overall`) for a range.
+    /// Cost: O(days in the range × models), independent of the total user count.
     pub fn snapshot(&self, range: &str) -> (Value, Value) {
         let from_ms = match range {
             "session" => None,
@@ -500,8 +539,8 @@ impl StatsEngine {
         self.snapshot_at(range, from_ms, Utc::now())
     }
 
-    /// Snapshot mit expliziten Grenzen (feste `from_ms`/`now`) für
-    /// deterministische Paritäts-Tests gegen `summarize_records`.
+    /// Snapshot with explicit bounds (fixed `from_ms`/`now`) for
+    /// deterministic parity tests against `summarize_records`.
     pub fn snapshot_at(
         &self,
         range: &str,
@@ -515,17 +554,18 @@ impl StatsEngine {
             now,
             &agg.session_total,
             &agg.session_by_model,
+            &agg.session_by_model_display,
         );
         let boundary_date = from_ms.and_then(local_date_ms);
-        let (total, by_model) = range_aggs(&agg.daily, boundary_date);
-        let overall = summary_json(range, from_ms, now, &total, &by_model);
+        let (total, by_model, by_model_display) = range_aggs(&agg.daily, boundary_date);
+        let overall = summary_json(range, from_ms, now, &total, &by_model, &by_model_display);
         (session, overall)
     }
 
-    /// Laufende Wartung: Tages-Buckets jenseits der 90-Tage-Retention
-    /// verwerfen und `stats.jsonl` atomar kompaktieren (temporäre Datei +
-    /// Rename). Wird periodisch vom Writer-Task gerufen; Fehler werden nur
-    /// geloggt und beeinflussen Requests niemals.
+    /// Ongoing maintenance: drop day buckets beyond the 90-day retention
+    /// and atomically compact `stats.jsonl` (temporary file +
+    /// rename). Called periodically by the writer task; errors are only
+    /// logged and never affect requests.
     pub async fn maintain(&self) {
         let cutoff_ms = Utc::now().timestamp_millis() - STATS_RETENTION_MS;
         let pruned_days = {
@@ -544,34 +584,36 @@ impl StatsEngine {
                 self.logger.info(
                     "stats.retention",
                     &format!(
-                        "Retention: {removed} Record(s) aus stats.jsonl und {pruned_days} Tages-Bucket(s) aus dem Speicher entfernt (90-Tage-Fenster)"
+                        "Retention: removed {removed} record(s) from stats.jsonl and {pruned_days} day bucket(s) from memory (90-day window)"
                     ),
                 );
             }
             Ok(Ok(None)) if pruned_days > 0 => {
                 self.logger.info(
                     "stats.retention",
-                    &format!("Retention: {pruned_days} Tages-Bucket(s) aus dem Speicher entfernt (90-Tage-Fenster)"),
+                    &format!(
+                        "Retention: removed {pruned_days} day bucket(s) from memory (90-day window)"
+                    ),
                 );
             }
             Ok(Ok(_)) => {}
             Ok(Err(err)) => self.logger.warn(
                 "stats.compact_failed",
-                &format!("stats.jsonl-Kompaktierung fehlgeschlagen: {err}"),
+                &format!("stats.jsonl compaction failed: {err}"),
                 Map::new(),
             ),
             Err(err) => self.logger.warn(
                 "stats.compact_task_failed",
-                &format!("Statistik-Wartungsaufgabe fehlgeschlagen: {err}"),
+                &format!("Statistics maintenance task failed: {err}"),
                 Map::new(),
             ),
         }
     }
 
-    /// Shutdown-Flush: Queue schließen, Writer Rest-Records schreiben und
-    /// beenden lassen (bounded). Nach einem Timeout läuft der Writer ohne
-    /// Sender selbstständig aus; das Emergency-Cleanup kann nicht mehr
-    /// warten und verwirft ggf. restliche Puffer-Records.
+    /// Shutdown flush: close the queue, let the writer write remaining records and
+    /// exit (bounded). After a timeout, the writer runs out on its own without
+    /// the sender; emergency cleanup can no longer wait and may drop remaining
+    /// buffered records.
     pub async fn flush(&self) {
         let tx = lock_stats(&self.persist_tx).take();
         drop(tx);
@@ -581,12 +623,12 @@ impl StatsEngine {
             Ok(Ok(())) => {}
             Ok(Err(err)) => self.logger.warn(
                 "stats.writer_failed",
-                &format!("Statistik-Writer fehlgeschlagen: {err}"),
+                &format!("Statistics writer failed: {err}"),
                 Map::new(),
             ),
             Err(_) => self.logger.warn(
                 "stats.flush_timeout",
-                "Statistik-Writer lief nach dem Shutdown-Timeout nicht an",
+                "Statistics writer did not start after the shutdown timeout",
                 Map::new(),
             ),
         }
@@ -603,8 +645,8 @@ impl StatsEngine {
     }
 }
 
-/// Startet den Hintergrund-Writer (Persistenz + periodische Wartung).
-/// Idempotent; ohne konfigurierte Stats-Datei eine No-op.
+/// Starts the background writer (persistence + periodic maintenance).
+/// Idempotent; a no-op without a configured stats file.
 pub fn start_persistence(engine: &Arc<StatsEngine>) {
     let Some(path) = engine.file.clone() else {
         return;
@@ -642,8 +684,8 @@ async fn writer_loop(
                 Some(rec) => Event::Record(Box::new(rec)),
                 None => Event::Closed,
             },
-            // Deadline statt `sleep(interval)`: unter Dauerlast darf die
-            // Wartung nicht verhungern, im Leerlauf muss sie trotzdem laufen.
+            // Use a deadline instead of `sleep(interval)`: under sustained load, maintenance
+            // must not starve; it must still run when idle.
             _ = tokio::time::sleep_until(deadline) => Event::Maintenance,
         };
         let mut closed = false;
@@ -666,8 +708,8 @@ async fn writer_loop(
             deadline = tokio::time::Instant::now() + interval;
         }
         if closed {
-            // Channel geschlossen (Flush angefordert): Rest leeren, schreiben,
-            // beenden.
+            // Channel closed (flush requested): drain the rest, write it,
+            // and exit.
             while let Ok(rec) = rx.try_recv() {
                 buf.push(rec);
             }
@@ -692,12 +734,12 @@ async fn flush_batch(engine: &StatsEngine, path: &Path, buf: &mut Vec<StatRecord
         Ok(Ok(())) => {}
         Ok(Err(err)) => engine.logger.warn(
             "stats.persist_failed",
-            &format!("Anhang an stats.jsonl fehlgeschlagen: {err}"),
+            &format!("Append to stats.jsonl failed: {err}"),
             Map::new(),
         ),
         Err(err) => engine.logger.warn(
             "stats.persist_task_failed",
-            &format!("Statistik-Persistenz-Task fehlgeschlagen: {err}"),
+            &format!("Statistics persistence task failed: {err}"),
             Map::new(),
         ),
     }
@@ -725,9 +767,9 @@ fn append_lines(path: &Path, lines: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Entfernt Records außerhalb der Retention (und kaputte Zeilen) aus
-/// `stats.jsonl`; gibt die Anzahl entfernter Zeilen zurück, falls die Datei
-/// neu geschrieben werden musste.
+/// Removes records outside retention (and broken lines) from
+/// `stats.jsonl`; returns the number of removed lines if the file
+/// had to be rewritten.
 fn compact_file(path: &Path, cutoff_ms: i64) -> std::io::Result<Option<usize>> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Ok(None);
@@ -767,7 +809,7 @@ fn serialize_records(records: &[StatRecord]) -> String {
     body
 }
 
-/// Atomarer Ersatz: erst temporäre Datei (0600) schreiben, dann umbenennen.
+/// Atomic replacement: write a temporary file (0600) first, then rename it.
 fn write_records_atomic(path: &Path, body: &str) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
@@ -784,12 +826,12 @@ fn write_records_atomic(path: &Path, body: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-// ----- Referenz-Aggregation (nur Tests/Verifikation) -----
+// ----- Reference aggregation (tests/verification only) -----
 
-/// Referenzimplementation über die komplette Record-Liste; dient ausschließlich
-/// Tests/Verifikation der inkrementellen Aggregation. Produktion
-/// leitet Snapshots aus den StatsEngine-Rollups ab; die öffentliche JSON-Form
-/// ist über `summary_json`/`summary_from_parts` identisch gehalten.
+/// Reference implementation over the complete record list; used exclusively
+/// for tests/verification of incremental aggregation. Production
+/// derives snapshots from StatsEngine rollups; the public JSON shape
+/// is kept identical through `summary_json`/`summary_from_parts`.
 #[allow(dead_code)]
 pub fn summarize_records(
     records: &[StatRecord],
@@ -829,6 +871,7 @@ fn summary_from_parts(
 ) -> Value {
     let mut total = Agg::default();
     let mut by_model: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut by_model_display: BTreeMap<String, Agg> = BTreeMap::new();
     for rec in records {
         if let Some(from) = from_ms {
             let t = parse_finished_ms(rec).unwrap_or(i64::MIN);
@@ -837,20 +880,26 @@ fn summary_from_parts(
             }
         }
         total.add(rec);
-        let name = model_key(rec);
-        by_model.entry(name).or_default().add(rec);
+        by_model.entry(model_key(rec)).or_default().add(rec);
+        by_model_display
+            .entry(model_name(rec))
+            .or_default()
+            .add(rec);
     }
-    summary_json(range, from_ms, now, &total, &by_model)
+    summary_json(range, from_ms, now, &total, &by_model, &by_model_display)
 }
 
-/// Einzige Quelle der öffentlichen Summary-JSON-Form (`/status`,
-/// `/v1/proxy/stats`): Engine und Referenz bauen hieraus.
+/// Sole source of the public summary JSON shape (`/status`,
+/// `/v1/proxy/stats`): the engine and reference build from this. `byModel` remains
+/// grouped by display name for compatibility reasons; `byModelKey` is the
+/// additive, stable catalog-key aggregation (legacy without a key: display name).
 fn summary_json(
     range: &str,
     from_ms: Option<i64>,
     now: DateTime<Utc>,
     total: &Agg,
     by_model: &BTreeMap<String, Agg>,
+    by_model_display: &BTreeMap<String, Agg>,
 ) -> Value {
     let from_value = match from_ms {
         Some(ms) => Utc
@@ -861,8 +910,12 @@ fn summary_json(
         None => Value::Null,
     };
     let mut by_model_json = Map::new();
-    for (name, agg) in by_model {
+    for (name, agg) in by_model_display {
         by_model_json.insert(name.clone(), agg.to_json());
+    }
+    let mut by_model_key_json = Map::new();
+    for (key, agg) in by_model {
+        by_model_key_json.insert(key.clone(), agg.to_json());
     }
     json!({
         "range": range,
@@ -870,18 +923,20 @@ fn summary_json(
         "to": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "totals": total.to_json(),
         "byModel": Value::Object(by_model_json),
+        "byModelKey": Value::Object(by_model_key_json),
     })
 }
 
-/// Rollup über die Tages-Buckets ab `boundary` (lokal); `None` = alles.
-/// Da alle Range-Grenzen lokale Mitternacht sind, ist der Tagesvergleich
-/// exakt äquivalent zum Zeitstempel-Filter `finished_at >= from`.
+/// Rollup over day buckets from `boundary` (local); `None` = all.
+/// Since all range boundaries are local midnight, the day comparison
+/// is exactly equivalent to the timestamp filter `finished_at >= from`.
 fn range_aggs(
     daily: &BTreeMap<NaiveDate, DayBucket>,
     boundary: Option<NaiveDate>,
-) -> (Agg, BTreeMap<String, Agg>) {
+) -> (Agg, BTreeMap<String, Agg>, BTreeMap<String, Agg>) {
     let mut total = Agg::default();
     let mut by_model: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut by_model_display: BTreeMap<String, Agg> = BTreeMap::new();
     for (day, bucket) in daily {
         if let Some(boundary) = boundary
             && day < &boundary
@@ -892,8 +947,11 @@ fn range_aggs(
             total.merge(agg);
             by_model.entry(name.clone()).or_default().merge(agg);
         }
+        for (name, agg) in &bucket.by_model_display {
+            by_model_display.entry(name.clone()).or_default().merge(agg);
+        }
     }
-    (total, by_model)
+    (total, by_model, by_model_display)
 }
 
 #[cfg(test)]
@@ -909,8 +967,8 @@ mod tests {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     }
 
-    /// Record mit ganzzahligen, exakt darstellbaren Werten (Paritäts Tests
-    /// vergleichen JSON exakt; Float-Summenordnung darf nichts kippen).
+    /// Record with integer, exactly representable values (parity tests
+    /// compare JSON exactly; float summation order must not change anything).
     fn record(id: u64, finished_ms: i64, model: &str, outcome: &str) -> StatRecord {
         StatRecord {
             request_id: id,
@@ -955,14 +1013,14 @@ mod tests {
             .collect()
     }
 
-    /// Parität inkrementelle Aggregation ↔ `summarize_records` über alle
-    /// Ranges, inklusive lokaler Zeitgrenzen (Acceptance-Kriterium 1).
+    /// Parity between incremental aggregation and `summarize_records` across all
+    /// ranges, including local time boundaries (acceptance criterion 1).
     #[test]
     fn incremental_aggregation_matches_summarize_records() {
         let now = Utc::now();
         let now_ms = now.timestamp_millis();
-        // Offsets innerhalb der 90-Tage-Retention, verteilt über Tag/Woche/
-        // Monat-Grenzen relativ zu "jetzt".
+        // Offsets within the 90-day retention, distributed across day/week/
+        // month boundaries relative to "now".
         let offsets_ms = [
             60_000,
             3_600_000,
@@ -1003,22 +1061,91 @@ mod tests {
                 "range {range}"
             );
         }
-        // Zusätzliche Prüfung gegen die öffentliche Referenzfunktion für
-        // "all" (ohne Zeitgrenze damit deterministisch vergleichbar).
+        // Additional check against the public reference function for
+        // "all" (without a time bound, making it deterministically comparable).
         let reference = summarize_records(&records, "all", None);
         let (_, engine_all) = engine.snapshot_at("all", None, now);
         assert_eq!(reference["totals"], engine_all["totals"]);
         assert_eq!(reference["byModel"], engine_all["byModel"]);
     }
 
-    /// Range-Grenze ist inklusiv: Record exakt auf lokaler Mitternacht zählt
-    /// zur neuen Periode, eine Millisekunde davor nicht.
+    /// Stable catalog keys remain separate even when names are renamed and display
+    /// names are identical; legacy records without a key use the name.
+    #[test]
+    fn stable_model_key_aggregation_handles_renames_and_legacy_records() {
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let mut old_name = record(1, now_ms - 1_000, "Old-Name", "ok");
+        old_name.model_key = Some("catalog-a".into());
+        old_name.upstream_model = Some("shared-upstream".into());
+        let mut new_name = record(2, now_ms - 2_000, "New-Name", "ok");
+        new_name.model_key = Some("catalog-a".into());
+        new_name.upstream_model = Some("shared-upstream".into());
+        let mut first_shared = record(3, now_ms - 3_000, "Shared-Display", "ok");
+        first_shared.model_key = Some("catalog-b".into());
+        first_shared.upstream_model = Some("shared-upstream".into());
+        let mut second_shared = record(4, now_ms - 4_000, "Shared-Display", "ok");
+        second_shared.model_key = Some("catalog-c".into());
+        second_shared.upstream_model = Some("shared-upstream".into());
+        let mut legacy = record(5, now_ms - 5_000, "Legacy-Model", "ok");
+        legacy.model_key = None;
+        legacy.upstream_model = Some("shared-upstream".into());
+        let records = vec![old_name, new_name, first_shared, second_shared, legacy];
+
+        let engine = in_memory_engine();
+        for rec in &records {
+            engine.record(rec);
+        }
+        let (session, overall) = engine.snapshot_at("all", None, now);
+        assert_eq!(overall, summarize_at(&records, "all", None, now));
+
+        for summary in [&session, &overall] {
+            let by_key = summary["byModelKey"].as_object().unwrap();
+            assert_eq!(by_key.len(), 4);
+            assert_eq!(by_key["catalog-a"]["requests"], 2);
+            assert_eq!(by_key["catalog-b"]["requests"], 1);
+            assert_eq!(by_key["catalog-c"]["requests"], 1);
+            assert_eq!(by_key["Legacy-Model"]["requests"], 1);
+            assert!(!by_key.contains_key("shared-upstream"));
+
+            let by_name = summary["byModel"].as_object().unwrap();
+            assert_eq!(by_name["Old-Name"]["requests"], 1);
+            assert_eq!(by_name["New-Name"]["requests"], 1);
+            assert_eq!(by_name["Shared-Display"]["requests"], 2);
+            assert_eq!(by_name["Legacy-Model"]["requests"], 1);
+        }
+    }
+
+    /// Prefill lookup prefers stable keys and continues to accept
+    /// display names for legacy callers.
+    #[test]
+    fn prefill_lookup_supports_stable_keys_and_legacy_display_names() {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut first = record(1, now_ms - 1_000, "Display-A", "ok");
+        first.model_key = Some("catalog-a".into());
+        first.prefill_tokens = Some(100.0);
+        first.prefill_tok_per_sec = Some(100.0);
+        let mut second = record(2, now_ms - 2_000, "Display-B", "ok");
+        second.model_key = Some("catalog-b".into());
+        second.prefill_tokens = Some(100.0);
+        second.prefill_tok_per_sec = Some(200.0);
+        let engine = in_memory_engine();
+        engine.record(&first);
+        engine.record(&second);
+        assert_eq!(engine.prefill_rate_for_model("catalog-a"), Some(100.0));
+        assert_eq!(engine.prefill_rate_for_model("catalog-b"), Some(200.0));
+        assert_eq!(engine.prefill_rate_for_model("Display-A"), Some(100.0));
+        assert_eq!(engine.prefill_rate_for_model("Display-B"), Some(200.0));
+    }
+
+    /// Range boundary is inclusive: a record exactly at local midnight counts
+    /// toward the new period; one millisecond before does not.
     #[test]
     fn range_boundary_is_inclusive_at_local_midnight() {
         let now = Utc::now();
         for range in ["day", "week", "month"] {
             let Some(from_ms) = range_start_ms(range) else {
-                continue; // DST-Sonderfall: Engine und Referenz schließen beide alles ein.
+                continue; // DST special case: both engine and reference include all records.
             };
             let records = vec![
                 record(1, from_ms - 1, "Model-A", "ok"),
@@ -1039,7 +1166,7 @@ mod tests {
         }
     }
 
-    /// Parität auch für beim Start aus `stats.jsonl` geladene Records.
+    /// Parity also for records loaded from `stats.jsonl` at startup.
     #[test]
     fn loaded_records_match_summarize_records() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1070,8 +1197,8 @@ mod tests {
             let from_ms = range_start_ms(range);
             let (session, overall) = engine.snapshot_at(range, from_ms, now);
             if range == "session" {
-                // Session enthält nur den laufenden Prozess (leer); Overall
-                // spiegelt die geladenen Records.
+                // Session contains only the current process (empty); Overall
+                // reflects the loaded records.
                 assert_eq!(session["totals"]["requests"], 0);
                 assert_eq!(overall["totals"]["requests"], records.len());
                 continue;
@@ -1082,7 +1209,7 @@ mod tests {
                 "range {range}"
             );
         }
-        // Kein Rewrite nötig (alles innerhalb der Retention, nichts kaputt).
+        // No rewrite needed (everything is within retention, nothing broken).
         let expected: Vec<String> = serialize_records(&records)
             .lines()
             .map(String::from)
@@ -1090,9 +1217,9 @@ mod tests {
         assert_eq!(read_lines(&path), expected);
     }
 
-    /// Laufende Retention/Kompaktierung ohne Neustart (Acceptance-Kriterium 2):
-    /// ein Record, der während des Betriebs über 90 Tage altert, verschwindet
-    /// aus Speicher und Datei.
+    /// Ongoing retention/compaction without restart (acceptance criterion 2):
+    /// a record that ages beyond 90 days during operation disappears
+    /// from memory and the file.
     #[tokio::test]
     async fn retention_prunes_memory_and_file_at_runtime() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1112,8 +1239,8 @@ mod tests {
         let (_, all) = engine.snapshot_at("all", None, Utc::now());
         assert_eq!(all["totals"]["requests"], 2);
 
-        // Record, der inzwischen über die Retention gealtert ist, trifft ein
-        // und wird zunächst auch aggregiert (parity zum bisherigen Verhalten).
+        // Record that has now aged beyond retention is received
+        // and is initially aggregated too (parity with previous behavior).
         engine.record(&old);
         let (_, all) = engine.snapshot_at("all", None, Utc::now());
         assert_eq!(all["totals"]["requests"], 3);
@@ -1121,24 +1248,24 @@ mod tests {
         let lines = read_lines(&path);
         assert_eq!(lines.len(), 3);
 
-        // Laufende Wartung entfernt ihn aus Speicher und Datei.
+        // Ongoing maintenance removes it from memory and the file.
         engine.maintain().await;
         let (_, all) = engine.snapshot_at("all", None, Utc::now());
         assert_eq!(all["totals"]["requests"], 2);
         let lines = read_lines(&path);
         assert_eq!(lines.len(), 2);
         assert!(lines.iter().all(|l| !l.contains("Model-C")));
-        // Keine temporären Dateien zurückgelassen.
+        // No temporary files left behind.
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".tmp-"))
             .collect();
-        assert!(leftovers.is_empty(), "temporäre Dateien: {leftovers:?}");
+        assert!(leftovers.is_empty(), "temporary files: {leftovers:?}");
     }
 
-    /// Kaputte/abgeschnittene Zeilen werden ignoriert und beim Laden
-    /// aus der Datei entfernt (Acceptance-Kriterium 3).
+    /// Broken/truncated lines are ignored and removed from the file when loading
+    /// (acceptance criterion 3).
     #[test]
     fn load_ignores_corrupt_and_old_lines() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1149,9 +1276,9 @@ mod tests {
         let mut content = String::new();
         content.push_str(&serde_json::to_string(&valid).unwrap());
         content.push('\n');
-        content.push('\n'); // Leerzeile
-        content.push_str("{\"request_id\": 9, \"finished_at\": \"2026-13-45T99:99\n"); // abgeschnitten
-        content.push_str("definitiv-kein-json\n");
+        content.push('\n'); // Blank line
+        content.push_str("{\"request_id\": 9, \"finished_at\": \"2026-13-45T99:99\n"); // Truncated
+        content.push_str("definitely-not-json\n");
         content.push_str(&serde_json::to_string(&old).unwrap());
         content.push('\n');
         fs::write(&path, content).unwrap();
@@ -1164,8 +1291,8 @@ mod tests {
         assert_eq!(all["totals"]["requests"], 1);
     }
 
-    /// Voller/Closed Queue blockiert den Request-Pfad nie; Verwerfen wird
-    /// gezählt (bounded Channel).
+    /// A full/Closed queue never blocks the request path; dropping is counted
+    /// (bounded channel).
     #[test]
     fn persist_queue_is_bounded_and_never_blocks() {
         let engine = StatsEngine::in_memory(crate::logger::Logger::new(None));
@@ -1177,7 +1304,7 @@ mod tests {
         }
         assert!(engine.persist_dropped() >= 3);
 
-        // Geschlossener Channel: kein Panic, Count steigt.
+        // Closed channel: no panic, count increases.
         let engine2 = StatsEngine::in_memory(crate::logger::Logger::new(None));
         let (tx2, rx2) = tokio::sync::mpsc::channel::<StatRecord>(1);
         drop(rx2);
@@ -1186,7 +1313,7 @@ mod tests {
         assert_eq!(engine2.persist_dropped(), 1);
     }
 
-    /// Shutdown-Flush schreibt alle gepufferten Records nach `stats.jsonl`.
+    /// Shutdown flush writes all buffered records to `stats.jsonl`.
     #[tokio::test]
     async fn flush_persists_buffered_records() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1202,12 +1329,12 @@ mod tests {
         }
         engine.flush().await;
         assert_eq!(read_lines(&path).len(), 3);
-        // Zweiter Flush ist idempotent.
+        // Second flush is idempotent.
         engine.flush().await;
         assert_eq!(read_lines(&path).len(), 3);
     }
 
-    /// Concurrent Append + Snapshot: keine Panik, keine verlorenen Updates.
+    /// Concurrent append + snapshot: no panic, no lost updates.
     #[tokio::test]
     async fn concurrent_records_and_snapshots_stay_consistent() {
         let engine = Arc::new(in_memory_engine());
@@ -1253,8 +1380,8 @@ mod tests {
         assert_eq!(session["totals"]["requests"], total);
     }
 
-    /// Prefill-Rate pro Modell: Session bevorzugt, Fallback auf Rollups,
-    /// `None` ohne Messdaten (keine erfundene Rate für die Statusseite).
+    /// Prefill rate per model: prefer session, fall back to rollups,
+    /// `None` without measurement data (no invented rate for the status page).
     #[test]
     fn prefill_rate_prefers_session_then_daily_rollups() {
         let now_ms = Utc::now().timestamp_millis();
@@ -1273,7 +1400,7 @@ mod tests {
         assert_eq!(engine.prefill_rate_for_model("Model-B"), Some(500.0));
         assert_eq!(engine.prefill_rate_for_model("Model-C"), None);
 
-        // Aus einem geladenen Rollup (ohne Session) wird die Rate abgeleitet.
+        // The rate is derived from a loaded rollup (without session).
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("stats.jsonl");
         write_lines(&path, &[session_rec]);
@@ -1281,7 +1408,7 @@ mod tests {
         assert_eq!(loaded.prefill_rate_for_model("Model-A"), Some(1000.0));
     }
 
-    /// Speicher bleibt über 400 Tage Historie begrenzt (Acceptance-Kriterium 4).
+    /// Memory remains bounded for over 400 days of history (acceptance criterion 4).
     #[test]
     fn memory_stays_bounded_for_long_histories() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1301,24 +1428,24 @@ mod tests {
 
         let engine = StatsEngine::load(Some(path.clone()), crate::logger::Logger::new(None));
         let buckets = engine.day_bucket_count();
-        assert!(buckets <= 91, "zu viele Tages-Buckets: {buckets}");
-        assert!(buckets >= 80, "verdächtig wenige Tages-Buckets: {buckets}");
+        assert!(buckets <= 91, "too many day buckets: {buckets}");
+        assert!(buckets >= 80, "suspiciously few day buckets: {buckets}");
         let (_, all) = engine.snapshot_at("all", None, Utc::now());
         assert!(all["totals"]["requests"].as_u64().unwrap() <= 91);
     }
 
-    /// Grobe Soak-Prüfung (manuell: `cargo test --release -- --ignored
-    /// --nocapture`): Snapshot-Lazität hängt von Buckets ab, nicht von der
-    /// Gesamtnutzeranzahl.
+    /// Rough soak test (manual: `cargo test --release -- --ignored
+    /// --nocapture`): snapshot latency depends on buckets, not on the
+    /// total user count.
     #[test]
-    #[ignore = "Benchmark: manuell ausführen (siehe Kommentar)"]
+    #[ignore = "Benchmark: run manually (see comment)"]
     fn soak_snapshot_latency_is_independent_of_record_count() {
         let engine = in_memory_engine();
         let now_ms = Utc::now().timestamp_millis();
         const COUNT: i64 = 200_000;
         let started = Instant::now();
         for i in 0..COUNT {
-            // Verteilung der letzten ~90 Tage in Stunden-Buckets.
+            // Distribution of the last ~90 days in hourly buckets.
             let ts = now_ms - (i % (90 * 24)) * 3_600_000;
             let model = if i % 2 == 0 { "Model-A" } else { "Model-B" };
             engine.record(&record(i as u64 + 1, ts, model, "ok"));
@@ -1328,7 +1455,7 @@ mod tests {
         let (session, overall) = engine.snapshot("all");
         let snapshot = snap_started.elapsed();
         println!(
-            "Ingest {COUNT} Records: {ingest:?}, Snapshot 'all': {snapshot:?}, Tages-Buckets: {}",
+            "Ingest {COUNT} records: {ingest:?}, Snapshot 'all': {snapshot:?}, day buckets: {}",
             engine.day_bucket_count()
         );
         assert_eq!(session["totals"]["requests"].as_u64(), Some(COUNT as u64));
@@ -1336,7 +1463,7 @@ mod tests {
         assert!(engine.day_bucket_count() <= 91);
         assert!(
             snapshot < Duration::from_secs(1),
-            "Snapshot zu langsam: {snapshot:?}"
+            "Snapshot too slow: {snapshot:?}"
         );
     }
 

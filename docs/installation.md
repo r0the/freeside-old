@@ -12,11 +12,8 @@ are managed, and what to observe when running the server.
 ├── state.json                     # PID/model of the running instance (0600)
 ├── stats.jsonl                    # request statistics (0600)
 ├── ddns.json                      # last reported DDNS IP (0600)
-├── wireguard.json                 # WireGuard server/peer keys (0600)
-├── wireguard-peers.json           # server-managed WireGuard peer metadata (0600)
 ├── freeside.lock                  # single-instance lock
 ├── .config.json.lock              # advisory lock for app config edits
-├── tools/                         # bundled wg + wireguard-go, licenses, VERSIONS
 └── runtime/
 │   └── splash/
 │       └── <version>/             # versioned payload
@@ -63,8 +60,7 @@ Installing and starting the local server are separate steps:
 **Installieren** (or **Aktualisieren** when a newer server version is
 available) prepares the local server for the logged-in user:
 
-1. Copy the core to `~/Library/Application Support/Freeside/freeside` and
-   the bundled WireGuard tools to `~/Library/Application Support/Freeside/tools/`.
+1. Copy the core to `~/Library/Application Support/Freeside/freeside`.
 2. Install or update the bundled Splash payload to
    `~/Library/Application Support/Freeside/runtime/splash/<version>/`.
 3. Write `~/Library/Application Support/Freeside/config.json` from the
@@ -131,7 +127,10 @@ freeside deps models                     # id, size, available (inventory)
 freeside deps models remove <id>         # delete selection + unpinned cache blobs (asks first; --yes for scripts)
 
 freeside models list                     # catalog (models.json) with stable keys
-freeside models add <id> [--name …] [--alias …] [--arg …] [--env K=V] [--default]
+freeside models presets                  # curated model presets
+freeside models add-preset <preset> [--name …] [--alias …] [--default]
+freeside models add <id> [--name …] [--alias …] [--temperature …] [--top-p …] [--top-k …] [--lora-id …] [--lora-revision …] [--lora-path …] [--default]
+# Legacy only: [--arg …] [--env K=V]; new API clients must use typed fields.
 freeside models rename <model> [--name …] [--alias …] [--clear-aliases]
 freeside models default <model>
 freeside models remove <model> [--new-default …]   # catalog entry only; weights stay
@@ -165,11 +164,13 @@ rename or removal.
 
 ### Model sizes in the inventory
 
-`~/.cache/huggingface/hub` holds the local weights. The inventory maps a
-store selection (`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL`) to its cache
-repository (`models--unsloth--Qwen4-35B-A3B-GGUF`, dropping the
-quantization suffix) and sums the files in its snapshot directories, so the
-reported size for a model matches `du`.
+`~/.cache/huggingface/hub` holds the local weights. The inventory resolves the
+selection's `model.json` assembly and uses its `sources`/`files` entries to find
+the exact repositories, revisions and files required by that selection. Size
+and availability are calculated only for those concrete snapshots; shared
+blobs are counted once per selection. Other snapshots in the same Hugging Face
+repository do not inflate the result. Missing or unreadable assembly metadata
+is reported as unavailable with an unknown size rather than guessed.
 
 ## 4. Running the server
 
@@ -178,8 +179,9 @@ The server runs as the **logged-in user**, as a LaunchAgent in the
 enable auto-login for the operator account.
 
 The local listener always binds to `127.0.0.1` (loopback); `listen.host` is
-not configurable. Remote clients connect through the optional WireGuard
-listener instead.
+not configurable. Remote clients can use the optional tunnel listener
+(`tunnel` section, reachable through a separate tunnel/VPN app such as
+WireGuard) or the optional management-only listener.
 
 ### Manual LaunchAgent setup
 
@@ -205,8 +207,9 @@ app or by `freeside service`, and it is not covered by the standard setup.
 - [ ] Operator account logged in (or auto-login enabled) for the server to run.
 - [ ] The server host has a stable network address if clients connect
       from outside the local network.
-- [ ] Firewall: allow the core binary; the WireGuard listener expects
-      allowlisted sources only.
+- [ ] Tunnel listener (if used): `tunnel.enabled`, bind address/port and
+      `allowedCidrs` configured; the tunnel app provides the interface.
+- [ ] Firewall: allow the core binary only on the intended interfaces.
 - [ ] Models present locally, or a download started from the status page.
 - [ ] `freeside deps doctor` clean.
 - [ ] Config file mode `0600`, secrets not in the config where avoidable
