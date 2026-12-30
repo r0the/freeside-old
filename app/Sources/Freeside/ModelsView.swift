@@ -1,25 +1,84 @@
 import FreesideCore
 import SwiftUI
 
-/// Model catalog management for the local server (`models.json`):
+/// Shared model catalog management for local and remote servers (`models.json`):
 /// add, rename, set default, remove from catalog, and explicitly delete
 /// weights of removed entries. Mutation endpoints require the management token.
 struct ModelsView: View {
     @EnvironmentObject private var localServer: LocalServerViewModel
+    @EnvironmentObject private var appViewModel: AppViewModel
+
+    let kind: ProfileKind
+
+    init(kind: ProfileKind = .local) {
+        self.kind = kind
+    }
 
     @State private var showingAdd = false
     @State private var renameTarget: CatalogModel?
     @State private var removeTarget: CatalogModel?
     @State private var deleteWeightsTarget: RemovedCatalogModel?
 
-    private var catalog: ModelCatalog? { localServer.modelCatalog }
+    private var modelCatalog: ModelCatalogViewModel {
+        if kind == .local {
+            return ModelCatalogViewModel(
+                catalog: localServer.modelCatalog,
+                errorMessage: localServer.modelCatalogError,
+                message: localServer.modelCatalogMessage,
+                busy: localServer.modelCatalogBusy,
+                isRunning: localServer.isRunning,
+                canManage: localServer.canManage,
+                runningHint: "Der lokale Server muss laufen, um Modelle zu verwalten.",
+                managementHint: "Der lokale Server läuft unter einem anderen Benutzer und kann hier nicht verwaltet werden.",
+                loadCatalog: { clearError in await localServer.loadModelCatalog(clearError: clearError) },
+                clearFeedback: { localServer.clearModelCatalogFeedback() },
+                addModel: { request in await localServer.addModel(request) },
+                renameModel: { key, name, aliases in
+                    await localServer.renameModel(key: key, name: name, aliases: aliases)
+                },
+                setDefaultModel: { key in await localServer.setDefaultModel(key: key) },
+                removeModel: { key, newDefault in
+                    await localServer.removeModel(key: key, newDefault: newDefault)
+                },
+                downloadModel: { key in await localServer.downloadModel(key: key) },
+                cancelModelDownload: { key in await localServer.cancelModelDownload(key: key) },
+                deleteModelWeights: { key in await localServer.deleteModelWeights(key: key) }
+            )
+        }
+
+        return ModelCatalogViewModel(
+            catalog: appViewModel.remoteModelCatalog,
+            errorMessage: appViewModel.remoteModelCatalogError,
+            message: appViewModel.remoteModelCatalogMessage,
+            busy: appViewModel.remoteModelCatalogBusy,
+            isRunning: appViewModel.remoteModelCatalogIsRunning,
+            canManage: appViewModel.remoteModelCatalogCanManage,
+            runningHint: "Der Remote-Server muss laufen, um Modelle zu verwalten.",
+            managementHint: "Für die Remote-Modellverwaltung wird ein Management-Token benötigt.",
+            loadCatalog: { clearError in await appViewModel.loadRemoteModelCatalog(clearError: clearError) },
+            clearFeedback: { appViewModel.clearRemoteModelCatalogFeedback() },
+            addModel: { request in await appViewModel.addRemoteModel(request) },
+            renameModel: { key, name, aliases in
+                await appViewModel.renameRemoteModel(key: key, name: name, aliases: aliases)
+            },
+            setDefaultModel: { key in await appViewModel.setDefaultRemoteModel(key: key) },
+            removeModel: { key, newDefault in
+                await appViewModel.removeRemoteModel(key: key, newDefault: newDefault)
+            },
+            downloadModel: { key in await appViewModel.downloadRemoteModel(key: key) },
+            cancelModelDownload: { key in await appViewModel.cancelRemoteModelDownload(key: key) },
+            deleteModelWeights: { key in await appViewModel.deleteRemoteModelWeights(key: key) }
+        )
+    }
+
+    private var catalog: ModelCatalog? { modelCatalog.catalog }
 
     var body: some View {
         ScrollView {
             GlassEffectContainer(spacing: 16) {
                 VStack(alignment: .leading, spacing: 16) {
                     introPanel
-                    if let error = localServer.modelCatalogError {
+                    if let error = modelCatalog.errorMessage {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                             .textSelection(.enabled)
@@ -27,7 +86,7 @@ struct ModelsView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    if let message = localServer.modelCatalogMessage {
+                    if let message = modelCatalog.message {
                         Label(message, systemImage: "checkmark.circle")
                             .foregroundStyle(.green)
                             .padding(10)
@@ -45,27 +104,27 @@ struct ModelsView: View {
         }
         .navigationTitle("Modelle")
         .task {
-            await localServer.loadModelCatalog()
+            await modelCatalog.loadCatalog(true)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled else { break }
-                await localServer.loadModelCatalog(clearError: false)
+                await modelCatalog.loadCatalog(false)
             }
         }
         .onAppear {
-            localServer.clearModelCatalogFeedback()
+            modelCatalog.clearFeedback()
         }
         .sheet(isPresented: $showingAdd) {
-            AddModelSheet()
+            AddModelSheet(modelCatalog: modelCatalog)
         }
         .sheet(item: $renameTarget) { model in
-            RenameModelSheet(model: model)
+            RenameModelSheet(model: model, modelCatalog: modelCatalog)
         }
         .sheet(item: $removeTarget) { model in
-            RemoveModelSheet(model: model)
+            RemoveModelSheet(model: model, modelCatalog: modelCatalog)
         }
         .sheet(item: $deleteWeightsTarget) { model in
-            DeleteWeightsSheet(model: model)
+            DeleteWeightsSheet(model: model, modelCatalog: modelCatalog)
         }
     }
 
@@ -87,17 +146,17 @@ struct ModelsView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
-            if !localServer.isRunning {
+            if !modelCatalog.isRunning {
                 Label(
-                    "Der lokale Server muss laufen, um Modelle zu verwalten.",
+                    modelCatalog.runningHint,
                     systemImage: "server.rack"
                 )
                 .font(.callout)
                 .foregroundStyle(.orange)
             }
-            if !localServer.canManage {
+            if !modelCatalog.canManage {
                 Label(
-                    "Der lokale Server läuft unter einem anderen Benutzer und kann hier nicht verwaltet werden.",
+                    modelCatalog.managementHint,
                     systemImage: "person.crop.circle.badge.exclamationmark"
                 )
                 .font(.callout)
@@ -106,24 +165,24 @@ struct ModelsView: View {
             Divider()
             HStack(spacing: 8) {
                 Button {
-                    Task { await localServer.loadModelCatalog() }
+                    Task { await modelCatalog.loadCatalog(true) }
                 } label: {
                     Label("Aktualisieren", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.glass)
-                .disabled(localServer.modelCatalogBusy)
+                .disabled(modelCatalog.busy)
 
                 Button {
-                    localServer.clearModelCatalogFeedback()
+                    modelCatalog.clearFeedback()
                     showingAdd = true
                 } label: {
                     Label("Modell hinzufügen", systemImage: "plus")
                 }
                 .buttonStyle(.glassProminent)
                 .disabled(
-                    !localServer.isRunning
-                        || !localServer.canManage
-                        || localServer.modelCatalogBusy
+                    !modelCatalog.isRunning
+                        || !modelCatalog.canManage
+                        || modelCatalog.busy
                 )
             }
         }
@@ -134,9 +193,9 @@ struct ModelsView: View {
     private var catalogPanel: some View {
         let models = catalog?.models ?? []
         return GlassPanel(title: "Modelle", subtitle: "\(models.count) aktiv") {
-            if localServer.modelCatalog == nil {
+            if modelCatalog.catalog == nil {
                 Text(
-                    localServer.isRunning
+                    modelCatalog.isRunning
                         ? "Katalog wird geladen …"
                         : "Server nicht gestartet."
                 )
@@ -251,41 +310,41 @@ struct ModelsView: View {
                 downloadControl(model, anyPreparing: anyPreparing)
                 if !model.isDefault {
                     Button {
-                        localServer.clearModelCatalogFeedback()
-                        Task { await localServer.setDefaultModel(key: model.key) }
+                        modelCatalog.clearFeedback()
+                        Task { await modelCatalog.setDefaultModel(model.key) }
                     } label: {
                         Label("Als Standard", systemImage: "star")
                     }
                     .buttonStyle(.glass)
                     .disabled(
-                        !localServer.canManage
-                            || !localServer.isRunning
-                            || localServer.modelCatalogBusy
+                        !modelCatalog.canManage
+                            || !modelCatalog.isRunning
+                            || modelCatalog.busy
                     )
                 }
                 Button {
-                    localServer.clearModelCatalogFeedback()
+                    modelCatalog.clearFeedback()
                     renameTarget = model
                 } label: {
                     Label("Umbenennen", systemImage: "pencil")
                 }
                 .buttonStyle(.glass)
                 .disabled(
-                    !localServer.canManage
-                        || !localServer.isRunning
-                        || localServer.modelCatalogBusy
+                    !modelCatalog.canManage
+                        || !modelCatalog.isRunning
+                        || modelCatalog.busy
                 )
                 Button(role: .destructive) {
-                    localServer.clearModelCatalogFeedback()
+                    modelCatalog.clearFeedback()
                     removeTarget = model
                 } label: {
                     Label("Entfernen", systemImage: "trash")
                 }
                 .buttonStyle(.glass)
                 .disabled(
-                    !localServer.canManage
-                        || !localServer.isRunning
-                        || localServer.modelCatalogBusy
+                    !modelCatalog.canManage
+                        || !modelCatalog.isRunning
+                        || modelCatalog.busy
                         || total <= 1
                 )
                 Spacer(minLength: 0)
@@ -297,13 +356,13 @@ struct ModelsView: View {
     @ViewBuilder
     private func downloadControl(_ model: CatalogModel, anyPreparing: Bool) -> some View {
         let state = model.availability?.state
-        let unavailable = !localServer.canManage
-            || !localServer.isRunning
-            || localServer.modelCatalogBusy
+        let unavailable = !modelCatalog.canManage
+            || !modelCatalog.isRunning
+            || modelCatalog.busy
         if state == "downloading" || state == "checking" {
             Button(role: .destructive) {
-                localServer.clearModelCatalogFeedback()
-                Task { await localServer.cancelModelDownload(key: model.key) }
+                modelCatalog.clearFeedback()
+                Task { await modelCatalog.cancelModelDownload(model.key) }
             } label: {
                 Label("Abbrechen", systemImage: "xmark.circle")
             }
@@ -318,8 +377,8 @@ struct ModelsView: View {
                 .foregroundStyle(.green)
         } else {
             Button {
-                localServer.clearModelCatalogFeedback()
-                Task { await localServer.downloadModel(key: model.key) }
+                modelCatalog.clearFeedback()
+                Task { await modelCatalog.downloadModel(model.key) }
             } label: {
                 Label(
                     state == "failed" ? "Erneut herunterladen" : "Herunterladen",
@@ -382,16 +441,16 @@ struct ModelsView: View {
                 }
                 Spacer(minLength: 8)
                 Button(role: .destructive) {
-                    localServer.clearModelCatalogFeedback()
+                    modelCatalog.clearFeedback()
                     deleteWeightsTarget = model
                 } label: {
                     Label("Gewichte löschen …", systemImage: "trash.slash")
                 }
                 .buttonStyle(.glass)
                 .disabled(
-                    !localServer.canManage
-                        || !localServer.isRunning
-                        || localServer.modelCatalogBusy
+                    !modelCatalog.canManage
+                        || !modelCatalog.isRunning
+                        || modelCatalog.busy
                 )
             }
         }
@@ -402,7 +461,7 @@ struct ModelsView: View {
 
 private struct AddModelSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var localServer: LocalServerViewModel
+    let modelCatalog: ModelCatalogViewModel
 
     @State private var id = ""
     @State private var name = ""
@@ -416,7 +475,7 @@ private struct AddModelSheet: View {
     private var canSubmit: Bool {
         !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !submitting
-            && !localServer.modelCatalogBusy
+            && !modelCatalog.busy
     }
 
     var body: some View {
@@ -498,10 +557,10 @@ private struct AddModelSheet: View {
             env: env,
             makeDefault: makeDefault
         )
-        if await localServer.addModel(request) {
+        if await modelCatalog.addModel(request) {
             dismiss()
         } else {
-            localError = localServer.modelCatalogError ?? "Modell konnte nicht hinzugefügt werden."
+            localError = modelCatalog.errorMessage ?? "Modell konnte nicht hinzugefügt werden."
         }
     }
 }
@@ -510,16 +569,17 @@ private struct AddModelSheet: View {
 
 private struct RenameModelSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var localServer: LocalServerViewModel
 
     let model: CatalogModel
+    let modelCatalog: ModelCatalogViewModel
     @State private var name: String
     @State private var aliasesText: String
     @State private var localError: String?
     @State private var submitting = false
 
-    init(model: CatalogModel) {
+    init(model: CatalogModel, modelCatalog: ModelCatalogViewModel) {
         self.model = model
+        self.modelCatalog = modelCatalog
         _name = State(initialValue: model.name)
         _aliasesText = State(initialValue: model.aliases.joined(separator: ", "))
     }
@@ -557,7 +617,7 @@ private struct RenameModelSheet: View {
                 .disabled(
                     name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || submitting
-                        || localServer.modelCatalogBusy
+                        || modelCatalog.busy
                 )
             }
         }
@@ -578,10 +638,10 @@ private struct RenameModelSheet: View {
             .filter { !$0.isEmpty }
         submitting = true
         defer { submitting = false }
-        if await localServer.renameModel(key: model.key, name: trimmedName, aliases: aliases) {
+        if await modelCatalog.renameModel(model.key, trimmedName, aliases) {
             dismiss()
         } else {
-            localError = localServer.modelCatalogError ?? "Modell konnte nicht umbenannt werden."
+            localError = modelCatalog.errorMessage ?? "Modell konnte nicht umbenannt werden."
         }
     }
 }
@@ -590,15 +650,15 @@ private struct RenameModelSheet: View {
 
 private struct RemoveModelSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var localServer: LocalServerViewModel
 
     let model: CatalogModel
+    let modelCatalog: ModelCatalogViewModel
     @State private var newDefaultKey = ""
     @State private var localError: String?
     @State private var submitting = false
 
     private var candidates: [CatalogModel] {
-        (localServer.modelCatalog?.models ?? []).filter { $0.key != model.key }
+        (modelCatalog.catalog?.models ?? []).filter { $0.key != model.key }
     }
 
     var body: some View {
@@ -664,7 +724,7 @@ private struct RemoveModelSheet: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(
                     submitting
-                        || localServer.modelCatalogBusy
+                        || modelCatalog.busy
                         || (model.isDefault && newDefaultKey.isEmpty)
                 )
             }
@@ -678,10 +738,10 @@ private struct RemoveModelSheet: View {
         submitting = true
         defer { submitting = false }
         let newDefault = model.isDefault ? newDefaultKey : nil
-        if await localServer.removeModel(key: model.key, newDefault: newDefault) {
+        if await modelCatalog.removeModel(model.key, newDefault) {
             dismiss()
         } else {
-            localError = localServer.modelCatalogError ?? "Modell konnte nicht entfernt werden."
+            localError = modelCatalog.errorMessage ?? "Modell konnte nicht entfernt werden."
         }
     }
 }
@@ -690,9 +750,9 @@ private struct RemoveModelSheet: View {
 
 private struct DeleteWeightsSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var localServer: LocalServerViewModel
 
     let model: RemovedCatalogModel
+    let modelCatalog: ModelCatalogViewModel
     @State private var confirmation = ""
     @State private var localError: String?
     @State private var submitting = false
@@ -746,7 +806,7 @@ private struct DeleteWeightsSheet: View {
                 }
                 .buttonStyle(.glass)
                 .keyboardShortcut(.defaultAction)
-                .disabled(!matchesKey || submitting || localServer.modelCatalogBusy)
+                .disabled(!matchesKey || submitting || modelCatalog.busy)
             }
         }
         .padding()
@@ -757,10 +817,10 @@ private struct DeleteWeightsSheet: View {
         localError = nil
         submitting = true
         defer { submitting = false }
-        if await localServer.deleteModelWeights(key: model.key) {
+        if await modelCatalog.deleteModelWeights(model.key) {
             dismiss()
         } else {
-            localError = localServer.modelCatalogError ?? "Gewichte konnten nicht gelöscht werden."
+            localError = modelCatalog.errorMessage ?? "Gewichte konnten nicht gelöscht werden."
         }
     }
 }

@@ -19,14 +19,15 @@ menu-bar extra.
 - `Sources/Freeside/` – SwiftUI app shell: `AppViewModel` (2 s polling),
   `ContentView` with a sidebar divided into **Lokal** (**Server**,
   **Modelle**, **Aktivität**, **Remote-Zugang** and **DynDNS**) and **Remote**
-  (the configured remote provider profiles). Selecting **Modelle**
-  (`ModelsView`) manages the local server's
-  model catalog (`models.json`): add models (id, name, aliases, args, env,
-  default), rename, set default, remove from the catalog (weights are kept)
-  and delete weights of removed entries after explicit confirmation by
-  entering the model key. Active models show availability/progress and offer
-  download/cancel controls. Mutation controls are disabled when the local
-  server is not running or belongs to another user.
+  (**Modelle** and **Aktivität**). Both **Modelle** destinations use the same
+  `ModelsView` for the model catalog (`models.json`): add models (id, name,
+  aliases, args, env, default), rename, set default, remove from the catalog
+  (weights are kept) and delete weights of removed entries after explicit
+  confirmation by entering the model key. Active models show availability/
+  progress and offer download/cancel controls. The local destination uses the
+  local server profile; the remote destination uses the single configured
+  remote profile and its management token. Mutation controls are disabled when
+  the selected server cannot be managed.
   Selecting **Server** opens the local server view with installation and
   service control (**Server-Management**) and a combined **Doctor** panel
   below it showing all diagnostic checks and the Splash dependency status.
@@ -53,13 +54,11 @@ menu-bar extra.
   The helper stores a single `0600` desired state (`mode` server or client)
   and restores it after restart/reboot. Route conflicts with foreign
   interfaces are reported instead of taking over the route.
-  Selecting **Aktivität** under **Lokal** opens the former local provider
-  dashboard as an activity view without a model overview. Selecting a remote
-  provider opens `DashboardView` with **Modelle** (`RemoteModelsTabView`:
-  configured models and model-store inventory), **Aktivität** (status without
-  a model overview) and **Abhängigkeiten** (`DependenciesTabView`: Splash
-  version/source) tabs, plus a `MenuBarExtra`. The DynDNS configuration is
-  edited in the local **DynDNS** view directly in `config.json` (locked,
+  Selecting **Aktivität** under either **Lokal** or **Remote** opens the same
+  `DashboardView`: **Aktivität** (status without a model overview) and
+  **Abhängigkeiten** (`DependenciesTabView`: Splash version/source), plus a
+  `MenuBarExtra`. The DynDNS configuration is edited in the local **DynDNS**
+  view directly in `config.json` (locked,
   `0600` temp file, CLI-validated, atomically replaced); the app then calls
   `freeside config reload` (SIGHUP) so the running server applies it live.
 - Host-level WireGuard settings are edited the same way by the local

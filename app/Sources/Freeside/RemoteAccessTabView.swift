@@ -289,7 +289,7 @@ struct RemoteAccessTabView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            Text("Peer-Konfigurationen werden als JSON kopiert und beim Hinzufügen eines Remote-Anbieters importiert.")
+            Text("Peer-Konfigurationen werden als JSON kopiert und für die Remote-Profilkonfiguration verwendet.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -300,7 +300,7 @@ struct RemoteAccessTabView: View {
     private var clientPanel: some View {
         GlassPanel(title: "WireGuard-Client") {
             if viewModel.wireguardProfiles.isEmpty {
-                Text("Noch kein WireGuard-Profil vorhanden. Bei „Anbieter hinzufügen“ die Option „Über WireGuard erreichbar“ aktivieren und das JSON aus dem Server-Peer einfügen.")
+                Text("Noch kein WireGuard-Profil vorhanden. Das Remote-Profil muss bereits mit „Über WireGuard erreichbar“ konfiguriert sein.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else if let selected = viewModel.wireguardClientProfileID,

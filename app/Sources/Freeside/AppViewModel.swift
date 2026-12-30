@@ -14,6 +14,10 @@ final class AppViewModel: ObservableObject {
     @Published var splashLines: [SplashLogLine] = []
     @Published var splashDroppedLines = 0
     @Published var dependencies: DependencyStatus?
+    @Published var remoteModelCatalog: ModelCatalog?
+    @Published var remoteModelCatalogError: String?
+    @Published var remoteModelCatalogMessage: String?
+    @Published var remoteModelCatalogBusy = false
     @Published var wireguardPeers: [WireguardPeer] = []
     @Published var wireguardError: String?
     @Published var wireguardBusy = false
@@ -90,6 +94,27 @@ final class AppViewModel: ObservableObject {
         profiles.first { $0.id == selectedProfileID }
     }
 
+    /// The single remote profile used by the remote sidebar views. If another
+    /// profile is currently selected, fall back to the first remote profile.
+    var remoteProfile: ServerProfile? {
+        if let selected = selectedProfile, selected.kind == .remote {
+            return selected
+        }
+        return profiles.first { $0.kind == .remote }
+    }
+
+    var remoteModelCatalogIsRunning: Bool {
+        guard let remoteProfile, selectedProfileID == remoteProfile.id else { return false }
+        return status != nil || health != nil
+    }
+
+    var remoteModelCatalogCanManage: Bool {
+        guard let remoteProfile else { return false }
+        if remoteProfile.managementToken != nil { return true }
+        guard let token = try? managementTokens.load(for: remoteProfile.id) else { return false }
+        return !token.isEmpty
+    }
+
     var isLocalProfile: Bool {
         selectedProfile?.kind == .local
     }
@@ -109,6 +134,9 @@ final class AppViewModel: ObservableObject {
         health = nil
         status = nil
         dependencies = nil
+        remoteModelCatalog = nil
+        remoteModelCatalogError = nil
+        remoteModelCatalogMessage = nil
         wireguardPeers = []
         wireguardError = nil
         wireguardBusy = false
@@ -222,6 +250,128 @@ final class AppViewModel: ObservableObject {
         } catch {
             guard selectedProfileID == profileID, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Model catalog (remote server)
+
+    func clearRemoteModelCatalogFeedback() {
+        remoteModelCatalogError = nil
+        remoteModelCatalogMessage = nil
+    }
+
+    func loadRemoteModelCatalog(clearError: Bool = true) async {
+        guard let profile = remoteProfile, remoteModelCatalogIsRunning else {
+            remoteModelCatalog = nil
+            if clearError { remoteModelCatalogError = nil }
+            return
+        }
+        let authenticated = profileWithManagementToken(profile)
+        let profileID = profile.id
+        do {
+            let catalog = try await client.modelCatalog(for: authenticated)
+            guard selectedProfileID == profileID, !Task.isCancelled else { return }
+            remoteModelCatalog = catalog
+            if clearError { remoteModelCatalogError = nil }
+        } catch {
+            guard selectedProfileID == profileID, !Task.isCancelled else { return }
+            remoteModelCatalogError = error.localizedDescription
+        }
+    }
+
+    private func performRemoteModelChange(
+        _ operation: (ServerProfile) async throws -> String
+    ) async -> Bool {
+        guard let profile = remoteProfile, remoteModelCatalogIsRunning else {
+            remoteModelCatalogError = "Der Remote-Server muss laufen, um Modelle zu verwalten."
+            remoteModelCatalogMessage = nil
+            return false
+        }
+        guard remoteModelCatalogCanManage else {
+            remoteModelCatalogError = "Für die Remote-Modellverwaltung wird ein Management-Token benötigt."
+            remoteModelCatalogMessage = nil
+            return false
+        }
+        remoteModelCatalogBusy = true
+        defer { remoteModelCatalogBusy = false }
+        let authenticated = profileWithManagementToken(profile)
+        let profileID = profile.id
+        do {
+            let message = try await operation(authenticated)
+            guard selectedProfileID == profileID, !Task.isCancelled else { return false }
+            remoteModelCatalogMessage = message
+            remoteModelCatalogError = nil
+            await loadRemoteModelCatalog(clearError: false)
+            return true
+        } catch {
+            guard selectedProfileID == profileID, !Task.isCancelled else { return false }
+            remoteModelCatalogError = error.localizedDescription
+            remoteModelCatalogMessage = nil
+            return false
+        }
+    }
+
+    @discardableResult
+    func addRemoteModel(_ request: ModelAddRequest) async -> Bool {
+        await performRemoteModelChange { profile in
+            let model = try await self.client.addModel(for: profile, request: request)
+            return "Modell \(model.name) hinzugefügt (Key \(model.key))."
+        }
+    }
+
+    @discardableResult
+    func renameRemoteModel(key: String, name: String, aliases: [String]) async -> Bool {
+        await performRemoteModelChange { profile in
+            let model = try await self.client.renameModel(
+                for: profile,
+                key: key,
+                request: ModelRenameRequest(name: name, aliases: aliases))
+            return "Modell \(model.name) aktualisiert (Key \(model.key))."
+        }
+    }
+
+    @discardableResult
+    func setDefaultRemoteModel(key: String) async -> Bool {
+        await performRemoteModelChange { profile in
+            let model = try await self.client.setDefaultModel(for: profile, key: key)
+            return "\(model.name) ist jetzt das Standardmodell."
+        }
+    }
+
+    @discardableResult
+    func removeRemoteModel(key: String, newDefault: String? = nil) async -> Bool {
+        await performRemoteModelChange { profile in
+            let model = try await self.client.removeModel(
+                for: profile, key: key, newDefault: newDefault)
+            return "\(model.name) aus dem Katalog entfernt – die Gewichte bleiben erhalten."
+        }
+    }
+
+    @discardableResult
+    func downloadRemoteModel(key: String) async -> Bool {
+        await performRemoteModelChange { profile in
+            let response = try await self.client.downloadModel(for: profile, model: key)
+            let label = response.model ?? key
+            return "Download für \(label) gestartet."
+        }
+    }
+
+    @discardableResult
+    func cancelRemoteModelDownload(key: String) async -> Bool {
+        await performRemoteModelChange { profile in
+            let response = try await self.client.cancelModelDownload(for: profile, model: key)
+            let label = response.model ?? key
+            return "Download für \(label) wird abgebrochen."
+        }
+    }
+
+    @discardableResult
+    func deleteRemoteModelWeights(key: String) async -> Bool {
+        await performRemoteModelChange { profile in
+            let result = try await self.client.deleteModelWeights(for: profile, key: key)
+            let name = result.name ?? key
+            let freed = result.bytesFreed.map { formatByteCount($0) } ?? "0 B"
+            return "Gewichte von \(name) gelöscht (\(freed) frei)."
         }
     }
 
