@@ -68,7 +68,7 @@ pub fn path_for(lora: &Lora) -> Result<PathBuf, String> {
         return Ok(expand_home(&path.to_string_lossy()));
     }
 
-    if std::env::var_os("HOME").map_or(true, |home| home.is_empty()) {
+    if std::env::var_os("HOME").is_none_or(|home| home.is_empty()) {
         return Err("cannot determine the default LoRA directory: HOME is not set".into());
     }
     let root = expand_home("~/.local/share/freeside/loras");

@@ -1106,7 +1106,6 @@ async fn handle_inner(
         ));
     }
 
-    let received = Instant::now();
     if manager.shutdown_phase().is_shutting_down() {
         return Err(shutting_down_error());
     }
@@ -1146,7 +1145,7 @@ async fn handle_inner(
                         if m.aliases.is_empty() {
                             m.name.clone()
                         } else {
-                            format!("{} (Aliase: {})", m.name, m.aliases.join(", "))
+                            format!("{} (aliases: {})", m.name, m.aliases.join(", "))
                         }
                     })
                     .collect::<Vec<_>>()
@@ -1205,6 +1204,7 @@ async fn handle_inner(
 
     let streaming = streaming_body || content_type.contains("text/event-stream");
 
+    let queue_started = Instant::now();
     let grant = manager.acquire(model_key, QueueKind::Request).await?;
     let granted_model = grant.model.clone();
     let granted_instance = grant.instance_id;
@@ -1227,7 +1227,7 @@ async fn handle_inner(
             "model is not configured",
         ));
     }
-    let queue_wait_ms = received.elapsed().as_millis() as f64;
+    let queue_wait_ms = queue_started.elapsed().as_millis() as f64;
     if queue_wait_ms >= 5.0 {
         manager.logger.event(
             "info",
@@ -1440,15 +1440,11 @@ async fn forward(
         .status(StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY))
         .body(Body::from_stream(stream))
         .unwrap();
-    copy_response_headers(&resp_headers, res.headers_mut(), None);
+    copy_response_headers(&resp_headers, res.headers_mut());
     Ok(res)
 }
 
-fn copy_response_headers(
-    src: &reqwest::header::HeaderMap,
-    dst: &mut HeaderMap,
-    content_length: Option<usize>,
-) {
+fn copy_response_headers(src: &reqwest::header::HeaderMap, dst: &mut HeaderMap) {
     for (name, value) in src.iter() {
         let lower = name.as_str().to_lowercase();
         if HOP_BY_HOP.contains(&lower.as_str()) || lower == "content-length" {
@@ -1456,15 +1452,10 @@ fn copy_response_headers(
         }
         if let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(name.as_str().as_bytes()),
-            HeaderValue::from_str(value.to_str().unwrap_or("")),
+            HeaderValue::from_bytes(value.as_bytes()),
         ) {
-            dst.insert(hn, hv);
+            dst.append(hn, hv);
         }
-    }
-    if let Some(len) = content_length
-        && let Ok(v) = HeaderValue::from_str(&len.to_string())
-    {
-        dst.insert(CONTENT_LENGTH, v);
     }
 }
 
@@ -2004,5 +1995,23 @@ mod tests {
         assert_eq!(upstream["content-encoding"], "identity");
         assert_eq!(upstream[CONTENT_LENGTH], "11");
         assert_eq!(upstream["authorization"], "Bearer key");
+    }
+
+    #[test]
+    fn response_headers_preserve_duplicates_and_non_utf8_values() {
+        let mut src = reqwest::header::HeaderMap::new();
+        src.append("x-test", HeaderValue::from_static("one"));
+        src.append("x-test", HeaderValue::from_static("two"));
+        src.append("x-binary", HeaderValue::from_bytes(b"\xff").unwrap());
+        let mut dst = HeaderMap::new();
+        copy_response_headers(&src, &mut dst);
+
+        let values: Vec<_> = dst
+            .get_all("x-test")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(values, vec!["one", "two"]);
+        assert_eq!(dst["x-binary"].as_bytes(), b"\xff");
     }
 }

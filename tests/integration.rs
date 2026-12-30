@@ -680,7 +680,7 @@ async fn drain_waits_for_running_request() {
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(200),
-        "switch dauerte nur {elapsed:?}"
+        "switch took only {elapsed:?}"
     );
     let slow_body = slow.await.unwrap();
     assert_eq!(slow_body["model"], "a");
@@ -2551,7 +2551,7 @@ async fn wireguard_peer_api_creates_rotates_shows_qr_and_removes_peers() {
     assert_eq!(empty["peers"].as_array().unwrap().len(), 0);
     assert_eq!(empty["endpoint"], "freeside.example.com:51820");
 
-    let create_body = json!({"name": "iphone", "note": "Beispielgerät"});
+    let create_body = json!({"name": "iphone", "note": "Example device"});
     let missing_action = srv
         .client()
         .post(format!("{}/v1/proxy/wireguard/peers", srv.base))
@@ -2584,7 +2584,7 @@ async fn wireguard_peer_api_creates_rotates_shows_qr_and_removes_peers() {
     assert_eq!(created["peer"]["allowedIps"][0], "10.77.0.2/32");
     assert_eq!(created["peer"]["presharedKeySet"], true);
     assert_eq!(created["peer"]["hasStoredPrivateKey"], true);
-    assert_eq!(created["peer"]["note"], "Beispielgerät");
+    assert_eq!(created["peer"]["note"], "Example device");
     assert_eq!(created["profile"]["format"], "freeside-tunnel");
     assert_eq!(created["profile"]["version"], 1);
     assert_eq!(

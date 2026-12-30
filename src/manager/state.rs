@@ -52,8 +52,8 @@ impl serde::Serialize for ModelRef {
     }
 }
 
-/// Lokale Verfügbarkeit eines Modells (Fakt über den lokalen Cache),
-/// unabhängig davon, ob gerade ein Preparation-Job läuft.
+/// Local availability of a model (fact about the local cache),
+/// regardless of whether a preparation job is currently running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Local {
     Unknown { last_error: Option<String> },
@@ -95,7 +95,7 @@ impl ServeFailure {
     }
 }
 
-/// Lebenszyklus der einen Serving-Instanz.
+/// Lifecycle of the single serving instance.
 #[derive(Debug)]
 pub(super) enum Serving {
     Idle,
@@ -203,7 +203,7 @@ impl Serving {
     }
 }
 
-/// Projektion der Serving-Phase für API/Status (kein gespeicherter Zustand).
+/// Projection of the serving phase for API/status (not stored state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Stopped,
@@ -281,7 +281,7 @@ impl DownloadProgress {
     }
 }
 
-/// Faktische lokale Verfügbarkeit eines Modells.
+/// Actual local availability of a model.
 #[derive(Debug, Clone)]
 pub(super) struct ModelSlot {
     pub(super) local: Local,
@@ -324,7 +324,7 @@ impl PrepStage {
     }
 }
 
-/// Der höchstens eine globale Preparation-Job (Check/Download/Finalisierung).
+/// At most one global preparation job (check/download/finalization).
 #[derive(Debug)]
 pub(super) struct PrepJob {
     pub(super) model: usize,
@@ -381,9 +381,9 @@ pub(super) struct ActiveRequest {
     pub(super) generation: bool,
     pub(super) started_at: String,
     pub(super) started_ms: Instant,
-    /// Heuristische Kontextgröße (Body-Scan, Zeichen/4) — nur für die
-    /// Prefill-Schätzung aktiver Streaming-Requests; `tokens_in` ersetzt sie,
-    /// sobald die `usage` des Upstreams eingetroffen ist.
+    /// Heuristic context size (body scan, characters / 4) — only for the
+    /// prefill estimate of active streaming requests; `tokens_in` replaces it,
+    /// once the upstream's `usage` has arrived.
     pub(super) estimated_prompt_tokens: Option<u64>,
     pub(super) tokens_in: Option<f64>,
     pub(super) tokens_out: Option<f64>,
@@ -423,15 +423,15 @@ pub struct MetricsPatch {
     pub effort: Option<String>,
 }
 
-/// Einzige Wahrheit über Serving-, lokale Verfügbarkeits-, Preparation- und
-/// Lebenszyklus-Zustände. Übergänge laufen ausschließlich über die Methoden
-/// dieses Typs; Status-/API-Ansichten werden daraus abgeleitet.
+/// Single source of truth for serving, local availability, preparation, and
+/// lifecycle states. Transitions go exclusively through this type's methods;
+/// status/API views are derived from them.
 ///
-/// Abgrenzung Statistik: Request-Statistiken liegen nicht mehr
-/// hier (keine `session_records`, kein `StatsStore`); sie werden inkrementell
-/// von der dedizierten `StatsEngine` (`src/stats.rs`) geführt. Hier bleiben
-/// nur Live-Zähler (`request_counts`, `by_model_counts`), der begrenzte
-/// `model_history`-Ringpuffer und `last_generation`.
+/// Statistics boundary: request statistics are no longer
+/// kept here (no `session_records`, no `StatsStore`); they are maintained
+/// incrementally by the dedicated `StatsEngine` (`src/stats.rs`). Only live
+/// counters (`request_counts`, `by_model_counts`), the bounded
+/// `model_history` ring buffer, and `last_generation` remain here.
 pub(super) struct RouterState {
     pub(super) serving: Serving,
     pub(super) lifecycle: Lifecycle,
@@ -504,9 +504,9 @@ impl RouterState {
         self.model_refs.get(&slot).cloned()
     }
 
-    // ----- Serving-Übergänge -----
+    // ----- Serving transitions -----
 
-    /// `Idle`/`Failed` → `Starting`; erhöht die Instanz-ID und ersetzt den Logpuffer.
+    /// `Idle`/`Failed` → `Starting`; increments the instance ID and replaces the log buffer.
     pub(super) fn begin_serving(
         &mut self,
         model_key: usize,
@@ -539,7 +539,7 @@ impl RouterState {
         }
     }
 
-    /// `Starting` → `Ready` (benötigt eine PID), setzt das Modell lokal auf `Available`.
+    /// `Starting` → `Ready` (requires a PID); sets the model's local state to `Available`.
     pub(super) fn mark_serving_ready(&mut self, model_key: usize) -> Option<String> {
         match std::mem::replace(&mut self.serving, Serving::Idle) {
             Serving::Starting {
@@ -616,8 +616,8 @@ impl RouterState {
         self.loading_progress = None;
     }
 
-    /// Fehlgeschlagener Start: bei fehlendem Modell wird `Local::Missing` gesetzt
-    /// und die Instanz bleibt `Idle`; sonst `Serving::Failed` + `Local::Unknown`.
+    /// Failed start: if the model is missing, `Local::Missing` is set
+    /// and the instance remains `Idle`; otherwise `Serving::Failed` + `Local::Unknown`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn mark_start_failed(
         &mut self,
@@ -677,7 +677,7 @@ impl RouterState {
         missing
     }
 
-    // ----- Lokale Verfügbarkeit -----
+    // ----- Local availability -----
 
     pub(super) fn set_local(&mut self, model_key: usize, local: Local) {
         if let Some(slot) = self.models.get_mut(model_key) {
@@ -690,8 +690,8 @@ impl RouterState {
         self.models.get(model_key).map(|s| &s.local)
     }
 
-    /// Effektiver Verfügbarkeits-String (Job-Zustand vor lokalem Zustand),
-    /// wie ihn `/status`, `/v1/models` und Fehlermeldungen verwenden.
+    /// Effective availability string (job state before local state),
+    /// as used by `/status`, `/v1/models`, and error messages.
     pub(super) fn availability_state(&self, model_key: usize) -> &'static str {
         if let Some(job) = self.prep.as_ref().filter(|j| j.model == model_key) {
             job.stage.as_str()

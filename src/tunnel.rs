@@ -1510,7 +1510,7 @@ mod tests {
         assert!(service.peers_json()["peers"].as_array().unwrap().is_empty());
 
         let enrollment = service
-            .create_peer("iphone", Some("Beispielgerät"), None)
+            .create_peer("iphone", Some("Example device"), None)
             .await
             .unwrap();
         assert_eq!(enrollment.peer.name, "iphone");
@@ -1533,7 +1533,7 @@ mod tests {
         assert!(peer_json.get("privateKey").is_none());
         assert!(peer_json.get("publicKey").is_some());
         assert!(peer_json.get("presharedKey").is_some());
-        assert_eq!(peer_json["note"], "Beispielgerät");
+        assert_eq!(peer_json["note"], "Example device");
         let peers_text = fs::read_to_string(&peers_path).unwrap();
         assert!(!peers_text.contains(&enrollment.profile.peer.private_key));
         let config_text = fs::read_to_string(dir.path().join("config.json")).unwrap();

@@ -191,15 +191,15 @@ pub struct GenerationDefaults {
 
 impl GenerationDefaults {
     pub fn validate(&self) -> Result<()> {
-        if let Some(value) = self.temperature {
-            if !value.is_finite() || !(0.0..=2.0).contains(&value) {
-                bail!("generationDefaults.temperature must be finite and between 0 and 2");
-            }
+        if let Some(value) = self.temperature
+            && (!value.is_finite() || !(0.0..=2.0).contains(&value))
+        {
+            bail!("generationDefaults.temperature must be finite and between 0 and 2");
         }
-        if let Some(value) = self.top_p {
-            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                bail!("generationDefaults.topP must be finite and between 0 and 1");
-            }
+        if let Some(value) = self.top_p
+            && (!value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
+            bail!("generationDefaults.topP must be finite and between 0 and 1");
         }
         // `top_k` is an unsigned integer, which makes negative and fractional
         // values unrepresentable in the typed API.  JSON deserialization also
@@ -222,15 +222,6 @@ pub struct Lora {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
 }
-
-/// Compatibility aliases for callers that use the capitalization from the
-/// LoRA acronym rather than the Rust-style `Lora` name.
-#[allow(dead_code)]
-pub type LoRa = Lora;
-#[allow(dead_code)]
-pub type LoRA = Lora;
-#[allow(dead_code)]
-pub type LoraConfig = Lora;
 
 impl Lora {
     pub fn validate(&self) -> Result<()> {
@@ -978,18 +969,6 @@ impl Config {
         self.catalog.resolve_checked(value)
     }
 
-    #[allow(dead_code)]
-    pub fn resolve_ref_checked(&self, value: &str) -> Result<Option<usize>> {
-        self.resolve_checked(value)
-    }
-
-    /// Checked variant for callers that require an existing model.
-    #[allow(dead_code)]
-    pub fn require_resolved(&self, value: &str) -> Result<usize> {
-        self.resolve_checked(value)?
-            .ok_or_else(|| anyhow!("model '{value}' not found"))
-    }
-
     pub fn model(&self, slot: usize) -> Option<std::sync::Arc<Model>> {
         self.catalog.model(slot)
     }
@@ -1552,7 +1531,7 @@ mod tests {
             "presharedKey": false,
             "peers": [
                 {"name": "iphone", "publicKey": key, "allowedIps": ["10.77.0.5/32"],
-                 "presharedKey": psk, "createdAt": "2026-12-27T10:00:00Z", "note": "Beispielgerät"}
+                 "presharedKey": psk, "createdAt": "2026-12-27T10:00:00Z", "note": "Example device"}
             ]
         });
         std::fs::write(
@@ -1579,7 +1558,7 @@ mod tests {
         assert_eq!(cfg.wireguard.peers[0].preshared_key.as_deref(), Some(psk));
         assert_eq!(
             cfg.wireguard.peers[0].note.as_deref(),
-            Some("Beispielgerät")
+            Some("Example device")
         );
         assert!(cfg.wireguard_admin.enabled);
 

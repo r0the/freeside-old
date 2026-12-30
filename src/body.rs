@@ -22,10 +22,10 @@ const SPOOL_PREFIX: &str = "freeside-body-p";
 pub struct RequestScan {
     pub model: Option<String>,
     pub stream: bool,
-    /// Geschätzte Prompt-Tokens (Zeichen / 4) aus den Prompt-Textfeldern des
-    /// Bodys. Nur eine Heuristik für die Prefill-Anzeige aktiver
-    /// Streaming-Requests; der exakte Wert kommt erst mit der `usage` des
-    /// Upstreams. Kein Prompt-Inhalt wird gespeichert.
+    /// Estimated prompt tokens (characters / 4) from the prompt text fields in the
+    /// body. This is only a heuristic for the prefill display of active
+    /// streaming requests; the exact value comes with the upstream's `usage`.
+    /// No prompt content is stored.
     pub estimated_prompt_tokens: Option<u64>,
     model_string_count: usize,
     model_string_raw_len: u64,
@@ -56,15 +56,15 @@ enum TopKey {
 
 struct RequestScanSink {
     top_key: TopKey,
-    /// Letzter gesehener Schlüssel (beliebige Tiefe) für die Prompt-Zählung.
+    /// Last key seen at any depth, used for prompt counting.
     last_key: Option<String>,
     model: Option<String>,
     stream: bool,
     model_string_count: usize,
     model_string_raw_len: u64,
     prompt_chars: u64,
-    /// Container-Tiefen von Arrays unter Prompt-Schlüsseln (`"prompt": [...]`);
-    /// deren String-Elemente zählen ohne eigenen Schlüssel.
+    /// Container depths of arrays under prompt keys (`"prompt": [...]`);
+    /// their string elements count without their own keys.
     prompt_arrays: Vec<usize>,
     container_depth: usize,
     root_object: bool,
@@ -87,10 +87,10 @@ impl Default for RequestScanSink {
     }
 }
 
-/// Schlüssel, deren String-Werte Prompt-Kontext enthalten (Chat-`content`,
-/// Legacy-`prompt`, Responses-`input`/`instructions`, Content-Parts).
-/// Bewusst Allowlist: Parameter, Tool-Definitionen und Metadaten zählen nicht
-/// (die Schätzung ist eine Untergrenze, kein Tokenizer).
+/// Keys whose string values contain prompt context (chat `content`,
+/// legacy `prompt`, Responses `input`/`instructions`, content parts).
+/// Deliberate allowlist: parameters, tool definitions, and metadata do not count
+/// (the estimate is a lower bound, not a tokenizer).
 const PROMPT_KEYS: &[&str] = &[
     "content",
     "text",
@@ -123,8 +123,8 @@ impl RequestScanSink {
         let model = self.model.filter(|m| !m.trim().is_empty());
         let model_present = model.is_some();
         let stream = if model_present { self.stream } else { false };
-        // ~4 Zeichen pro Token (gängige Heuristik für englische/Deutsche
-        // Prosa); aufrunden, damit kurze Prompts nicht auf 0 fallen.
+        // ~4 characters per token (common heuristic for English/German
+        // prose); round up so short prompts do not fall to 0.
         let estimated_prompt_tokens = if self.prompt_chars > 0 {
             Some(self.prompt_chars.div_ceil(4))
         } else {
@@ -200,9 +200,9 @@ impl JsonTokenSink for RequestScanSink {
     }
 
     fn on_string(&mut self, depth: usize, value: &str, overflow: bool, raw_len: u64) {
-        // Prompt-Schätzung: dekodierte Zeichen zählen; bei überlanger
-        // (gekappter) Erfassung fällt man auf die Rohlänge zurück
-        // (Anführungszeichen abziehen; Escapes überschätzen nur leicht).
+        // Prompt estimate: count decoded characters; for overlong
+        // (truncated) captures, fall back to the raw length
+        // (subtract quotation marks; escapes slightly overestimate).
         let under_prompt_key = self
             .take_last_key()
             .is_some_and(|key| PROMPT_KEYS.contains(&key.as_str()));
@@ -525,11 +525,15 @@ pub async fn read_request_body(
         let Some(item) = next else { break };
         let chunk = match item {
             Ok(chunk) => chunk,
-            Err(_) => {
+            Err(err) => {
                 if shutdown.borrow().is_forced() {
                     return Err(shutting_down_error());
                 }
-                return Err(ApiError::body_too_large(limit));
+                return Err(ApiError::new(
+                    400,
+                    "invalid_request_error",
+                    format!("could not read request body: {err}"),
+                ));
             }
         };
         if chunk.is_empty() {
@@ -797,17 +801,17 @@ mod tests {
 
     #[test]
     fn prompt_token_estimate_counts_chat_and_legacy_shapes() {
-        // Chat: 8 + 16 = 24 Zeichen -> 6 Tokens; role/model zählen nicht.
+        // Chat: 8 + 16 = 24 characters -> 6 tokens; role/model do not count.
         let scan = scan_request_json(
             br#"{"model":"m","messages":[{"role":"system","content":"12345678"},{"role":"user","content":"1234567890123456"}]}"#,
         );
         assert_eq!(scan.estimated_prompt_tokens, Some(6));
-        // Content-Parts: text zählt, image_url (nicht in der Allowlist) nicht.
+        // Content parts: text counts; image_url (not in the allowlist) does not.
         let scan = scan_request_json(
             br#"{"messages":[{"role":"user","content":[{"type":"text","text":"12345678"},{"type":"image_url","image_url":{"url":"12345678901234567890"}}]}]}"#,
         );
         assert_eq!(scan.estimated_prompt_tokens, Some(2));
-        // Legacy completions: prompt als String und als Array.
+        // Legacy completions: prompt as a string and as an array.
         assert_eq!(
             scan_request_json(br#"{"prompt":"12345678"}"#).estimated_prompt_tokens,
             Some(2)
@@ -816,13 +820,13 @@ mod tests {
             scan_request_json(br#"{"prompt":["12345678","12345678"]}"#).estimated_prompt_tokens,
             Some(4)
         );
-        // Responses: instructions + input-String.
+        // Responses: instructions + input string.
         assert_eq!(
             scan_request_json(br#"{"instructions":"12345678","input":"12345678"}"#)
                 .estimated_prompt_tokens,
             Some(4)
         );
-        // Kein Prompt-Feld / leeres Prompt -> None.
+        // No prompt field / empty prompt -> None.
         assert_eq!(
             scan_request_json(br#"{"model":"m","stream":true}"#).estimated_prompt_tokens,
             None
@@ -831,7 +835,7 @@ mod tests {
             scan_request_json(br#"{"prompt":""}"#).estimated_prompt_tokens,
             None
         );
-        // Ungültiges JSON fällt zurück wie der Rest des Scans.
+        // Invalid JSON is handled like the rest of the scan.
         assert_eq!(
             scan_request_json(br#"{"prompt":"12345678""#).estimated_prompt_tokens,
             None
@@ -917,6 +921,20 @@ mod tests {
         };
         assert_eq!(err.status, 413);
         assert_eq!(err.code.as_deref(), Some("request_too_large"));
+    }
+
+    #[tokio::test]
+    async fn read_request_body_reports_stream_errors_as_read_failures() {
+        let (_tx, rx) = watch::channel(ShutdownPhase::Running);
+        let chunks: Vec<Result<Bytes, std::io::Error>> =
+            vec![Err(std::io::Error::other("client disconnected"))];
+        let body = Body::from_stream(stream::iter(chunks));
+        let err = match read_request_body(body, 1024 * 1024, true, rx).await {
+            Ok(_) => panic!("expected a body read error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code.as_deref(), Some("invalid_request_error"));
     }
 
     #[tokio::test]

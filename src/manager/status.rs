@@ -240,9 +240,9 @@ impl Manager {
             let catalog_key = rec.model_key.clone();
             (rec, stats_record, duration_ms, model_key, catalog_key)
         };
-        // Übergabe an die dedizierte Statistik-Komponente: kurze separate
-        // Lock, keine Dateisystem-I/O auf dem Request-Pfad; die Persistenz
-        // übernimmt der Hintergrund-Writer (volle Queue verwirft mit Warnung).
+        // Pass to the dedicated statistics component: a short separate
+        // lock, no filesystem I/O on the request path; persistence
+        // is handled by the background writer (a full queue drops records with a warning).
         self.stats.record(&stats_record);
         let mut fields = Map::new();
         fields.insert("requestId".into(), json!(id));
@@ -310,10 +310,7 @@ impl Manager {
             f.insert("durationMs".into(), json!(duration));
             self.logger.warn(
                 "request.aborted",
-                &format!(
-                    "{} {} -> {} abgebrochen",
-                    record.method, record.path, model_key
-                ),
+                &format!("{} {} -> {} aborted", record.method, record.path, model_key),
                 f,
             );
         }
@@ -402,9 +399,9 @@ impl Manager {
                 history,
             )
         };
-        // Session/Overall werden aus den Inkrement-Rollups der StatsEngine
-        // abgeleitet: O(Tage × Modelle), unabhängig von der Gesamtnutzeranzahl
-        // und ohne Scan aller Records unter der RouterState-Lock.
+        // Session/Overall are derived from StatsEngine's incremental rollups:
+        // O(days × models), independent of the total user count
+        // and without scanning all records under the RouterState lock.
         let (session, overall) = self.stats.snapshot(range);
         json!({
             "requests": requests,
@@ -651,8 +648,8 @@ impl Manager {
         let active_records: Vec<ActiveRequest>;
         {
             let inner = self.inner.lock().await;
-            // Klonen, statt die Prefill-Schätzung unter dem State-Lock zu
-            // rechnen: die Rate kommt aus der dedizierten StatsEngine.
+            // Clone instead of calculating the prefill estimate under the state lock:
+            // the rate comes from the dedicated StatsEngine.
             active_records = inner.active.values().cloned().collect();
             active_count = inner.active.len();
             let queue = self.queue.lock().await;
@@ -830,12 +827,12 @@ impl Manager {
     }
 }
 
-/// Prefill-Fortschritt eines aktiven Streaming-Requests, geschätzt aus
-/// Kontextgröße und historischer Prefill-Rate des Modells (StatsEngine).
-/// Splash meldet keinen Prefill-Verlauf, daher ist der Balken eine
-/// Erwartungswert-Schätzung: `elapsed / expected` gedeckelt auf 95 %, bis
-/// das erste Token ankommt (`ttft_ms` gesetzt -> `decoding`, 100 %).
-/// Ohne Kontextgröße oder ohne Rate ist `percent` `None` (unbestimmt).
+/// Prefill progress of an active streaming request, estimated from
+/// the context size and the model's historical prefill rate (StatsEngine).
+/// Splash does not report prefill progress, so the bar is an estimate:
+/// `elapsed / expected`, capped at 95%, until the first token arrives
+/// (`ttft_ms` set -> `decoding`, 100%).
+/// Without a context size or rate, `percent` is `None` (undetermined).
 #[derive(Debug, Clone, PartialEq)]
 struct PrefillEstimate {
     percent: Option<f64>,
@@ -898,8 +895,8 @@ fn estimate_prefill(
     let Some(context) = context_tokens else {
         return base;
     };
-    // Cached Tokens brauchen kein Prefill (KV-Cache); wie in `finish_request`
-    // zählt nur der uncached Anteil.
+    // Cached tokens do not need prefill (KV cache); as in `finish_request`,
+    // only the uncached portion counts.
     let uncached = (context - r.cached_tokens.unwrap_or(0.0)).max(0.0);
     if uncached <= 0.0 {
         return PrefillEstimate {
@@ -1062,7 +1059,7 @@ mod tests {
 
     #[test]
     fn prefill_estimate_scales_with_elapsed_and_rate() {
-        // 4000 Tokens @ 2000 tok/s = 2000 ms erwartet; nach 500 ms -> 25 %.
+        // 4000 tokens @ 2000 tok/s = 2000 ms expected; after 500 ms -> 25%.
         let est = estimate_prefill(&active(true), 500.0, Some(2000.0));
         assert_eq!(est.stage, "prefilling");
         assert_eq!(est.percent, Some(25.0));
@@ -1085,7 +1082,7 @@ mod tests {
         let mut r = active(true);
         r.tokens_in = Some(5000.0);
         r.cached_tokens = Some(1000.0);
-        // Uncached 4000 @ 2000 tok/s -> 2000 ms; nach 1000 ms -> 50 %.
+        // Uncached 4000 @ 2000 tok/s -> 2000 ms; after 1000 ms -> 50%.
         let est = estimate_prefill(&r, 1000.0, Some(2000.0));
         assert!(!est.estimated);
         assert_eq!(est.percent, Some(50.0));

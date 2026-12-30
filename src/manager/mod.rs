@@ -21,10 +21,8 @@ mod supervisor;
 use self::scheduler::QueueEntry;
 use self::state::{Lifecycle, RouterState};
 
-#[allow(unused_imports)]
-pub use self::scheduler::{Grant, Lease, QueueKind};
-#[allow(unused_imports)]
-pub use self::state::{InstanceRef, MetricsPatch, ModelRef, Phase, SplashLogLine};
+pub use self::scheduler::{Lease, QueueKind};
+pub use self::state::{MetricsPatch, ModelRef};
 
 pub struct Manager {
     pub cfg: Arc<Config>,
@@ -33,9 +31,9 @@ pub struct Manager {
     proxy_started_at: String,
     proxy_started_instant: Instant,
     inner: Mutex<RouterState>,
-    /// Dedizierte Statistik-Komponente: inkrementelle
-    /// Aggregation, begrenzte Persistenz-Queue, kontinuierliche Retention.
-    /// Entkoppelt vom `RouterState`-Lock.
+    /// Dedicated statistics component: incremental
+    /// aggregation, a bounded persistence queue, and continuous retention.
+    /// Decoupled from the `RouterState` lock.
     stats: Arc<StatsEngine>,
     queue: Mutex<VecDeque<QueueEntry>>,
     wake: Notify,
@@ -67,8 +65,8 @@ impl Manager {
                 .await
                 .expect("stats load task"),
         );
-        // Hintergrund-Writer für stats.jsonl + periodische Retention-Wartung;
-        // der Request-Pfad macht keine Dateisystem-I/O mehr unter dem Lock.
+        // Background writer for stats.jsonl + periodic retention maintenance;
+        // the request path no longer performs filesystem I/O under the lock.
         start_persistence(&stats);
         let state = RouterState::new(cfg.model_slots());
         let (shutdown, shutdown_keepalive) = watch::channel(ShutdownPhase::Running);
@@ -211,8 +209,8 @@ impl Manager {
         self.force_shutdown().await;
         // Give request finish/metrics tasks a chance to run before exit.
         tokio::task::yield_now().await;
-        // Statistik-Puffer final (bounded) persistieren, bevor der Splash-
-        // Stopp startet; der Writer-Task läuft danach nicht mehr.
+        // Flush the final (bounded) statistics buffer before Splash stops;
+        // the writer task no longer runs afterward.
         self.stats.flush().await;
         let shutdown_timeout = Duration::from_millis(self.cfg.splash.shutdown_timeout_ms);
 
@@ -249,7 +247,7 @@ impl Manager {
         self.stop_current().await;
         drop(lock_guard);
         let _ = tokio::fs::remove_file(&self.cfg.splash.state_file).await;
-        self.logger.info("proxy.stop", "Freeside gestoppt");
+        self.logger.info("proxy.stop", "Freeside stopped");
     }
 
     /// Best-effort synchronous cleanup for the hard outer deadline: kills the
@@ -262,12 +260,6 @@ impl Manager {
             kill_process_group(pid);
         }
         let _ = fs::remove_file(&self.cfg.splash.state_file);
-    }
-
-    #[allow(dead_code)]
-    pub async fn shutdown(&self) {
-        self.begin_shutdown().await;
-        self.finish_shutdown().await;
     }
 }
 

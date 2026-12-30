@@ -367,8 +367,8 @@ impl Manager {
         }))
     }
 
-    /// Beendet den globalen Preparation-Job für `model_key` (falls vorhanden),
-    /// setzt optional das lokale Ergebnis und räumt den Task-Handle auf.
+    /// Ends the global preparation job for `model_key` (if present),
+    /// optionally sets the local result, and clears the task handle.
     pub(super) async fn finish_prep_job(&self, model_key: usize, local: Option<Local>) {
         let mut handle_slot = self.prep_handle.lock().await;
         let mut guard = self.inner.lock().await;

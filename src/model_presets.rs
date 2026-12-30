@@ -22,13 +22,13 @@ pub fn curated_models() -> Vec<ModelPreset> {
             id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL".into(),
             name: "Qwen4 35B A3B · UD Q4_K_XL".into(),
             aliases: vec!["qwen4-35b".into(), "qwen4-q4-xl".into()],
-            description: "Großes Qwen4-Modell mit UD-Q4_K_XL-Quantisierung".into(),
+            description: "Large Qwen4 model with UD-Q4_K_XL quantization".into(),
         },
         ModelPreset {
             id: "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M".into(),
             name: "Qwen3.8 27B · UD Q4_K_M".into(),
             aliases: vec!["qwen3.8-27b".into(), "qwen3.8-q4".into()],
-            description: "Qwen3.8-Modell mit UD-Q4_K_M-Quantisierung".into(),
+            description: "Qwen3.8 model with UD-Q4_K_M quantization".into(),
         },
     ]
 }

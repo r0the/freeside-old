@@ -610,7 +610,6 @@ impl Manager {
                             }
                             self.stop_current().await;
                             self.mark_start_failed(
-                                model_key,
                                 &model_ref,
                                 &msg,
                                 started,
@@ -627,7 +626,6 @@ impl Manager {
                             let msg = format!("Could not read Splash process status: {e}");
                             self.stop_current().await;
                             self.mark_start_failed(
-                                model_key,
                                 &model_ref,
                                 &msg,
                                 started,
@@ -643,7 +641,6 @@ impl Manager {
                     drop(guard);
                     let msg = "Splash process is not running".to_string();
                     self.mark_start_failed(
-                        model_key,
                         &model_ref,
                         &msg,
                         started,
@@ -688,7 +685,6 @@ impl Manager {
                 }
                 self.stop_current().await;
                 self.mark_start_failed(
-                    model_key,
                     &model_ref,
                     &msg,
                     started,
@@ -716,7 +712,6 @@ impl Manager {
             let msg = "Splash process has no PID".to_string();
             self.stop_current().await;
             self.mark_start_failed(
-                model_key,
                 &model_ref,
                 &msg,
                 started,
@@ -734,7 +729,6 @@ impl Manager {
                 let msg = "Splash process could not transition to ready".to_string();
                 self.stop_current().await;
                 self.mark_start_failed(
-                    model_key,
                     &model_ref,
                     &msg,
                     started,
@@ -901,7 +895,6 @@ impl Manager {
 
     async fn mark_start_failed(
         &self,
-        model_key: usize,
         model: &ModelRef,
         message: &str,
         started: Instant,
@@ -914,7 +907,7 @@ impl Manager {
         let missing = {
             let mut inner = self.inner.lock().await;
             inner.mark_start_failed(
-                model_key,
+                model.slot,
                 &model.key,
                 &model.name,
                 &model.upstream_id,

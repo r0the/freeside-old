@@ -141,9 +141,6 @@ impl std::fmt::Display for CatalogResolveError {
 
 impl std::error::Error for CatalogResolveError {}
 
-#[allow(dead_code)]
-pub type ResolveError = CatalogResolveError;
-
 /// Stable key: readable ASCII slug plus a short random suffix.
 fn generate_key(source: &str, taken: &HashSet<String>) -> Result<String> {
     let mut slug = String::new();
@@ -683,17 +680,6 @@ impl Catalog {
     pub fn resolve_checked(&self, value: &str) -> Result<Option<usize>> {
         let inner = self.inner.read().unwrap();
         Self::resolve_inner(&inner, value)
-    }
-
-    #[allow(dead_code)]
-    pub fn resolve_ref_checked(&self, value: &str) -> Result<Option<usize>> {
-        self.resolve_checked(value)
-    }
-
-    #[allow(dead_code)]
-    pub fn require_resolved(&self, value: &str) -> Result<usize> {
-        self.resolve_checked(value)?
-            .ok_or_else(|| anyhow!("model '{value}' not found"))
     }
 
     pub fn default_slot(&self) -> usize {

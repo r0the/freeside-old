@@ -41,7 +41,7 @@ use tokio::sync::watch;
 )]
 struct Cli {
     /// Path to the configuration file
-    #[arg(long, global = true, value_name = "PFAD")]
+    #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -49,7 +49,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Proxy starten
+    /// Start the proxy
     Serve,
     /// Validate or reload the configuration file
     Config {
@@ -149,7 +149,7 @@ enum WireguardCommand {
     /// Print the server's wg setconf configuration (contains the server key)
     ServerConfig {
         /// Write the configuration to a 0600 file instead of stdout
-        #[arg(long, value_name = "PFAD")]
+        #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
 }
@@ -184,7 +184,7 @@ enum WireguardPeerCommand {
     Qr {
         name: String,
         /// Write a PNG QR code (mode 0600)
-        #[arg(long, value_name = "PFAD")]
+        #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
 }
@@ -375,18 +375,18 @@ fn main() {
     let config_path = resolve_config_path(cli.config.as_deref());
     let result = match cli.command {
         Command::Serve => tokio::runtime::Runtime::new()
-            .context("Tokio-Runtime starten")
+            .context("Starting Tokio runtime")
             .and_then(|rt| rt.block_on(serve(config_path))),
         Command::Config { action } => config_command(config_path, action),
         Command::Ddns { action } => tokio::runtime::Runtime::new()
-            .context("Tokio-Runtime starten")
+            .context("Starting Tokio runtime")
             .and_then(|rt| rt.block_on(ddns_command(config_path, action))),
         Command::Models { action } => tokio::runtime::Runtime::new()
-            .context("Tokio-Runtime starten")
+            .context("Starting Tokio runtime")
             .and_then(|rt| rt.block_on(models_command(config_path, action))),
         Command::Deps { action } => deps(config_path, action),
         Command::Wireguard { action } => tokio::runtime::Runtime::new()
-            .context("Tokio-Runtime starten")
+            .context("Starting Tokio runtime")
             .and_then(|rt| rt.block_on(wireguard_command(config_path, action))),
         Command::Doctor { format } => doctor(config_path, format),
         Command::Service { action } => service(config_path, action),
@@ -463,7 +463,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     logger.event(
         "info",
         "proxy.start",
-        &format!("Freeside {} startet", env!("CARGO_PKG_VERSION")),
+        &format!("Freeside {} starting", env!("CARGO_PKG_VERSION")),
         Logger::with_fields(vec![
             ("configPath", json!(cfg.config_path)),
             ("instanceLock", json!(instance_lock.path())),
@@ -602,7 +602,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     };
 
     wait_for_shutdown().await;
-    logger.info("proxy.stop", "Shutdown-Signal empfangen");
+    logger.info("proxy.stop", "Shutdown signal received");
     let shutdown_started = Instant::now();
     let total_budget = Duration::from_millis(
         cfg.shutdown
@@ -687,7 +687,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     }
 
     if let Some((local_result, wg_result, management_result)) = joined {
-        let local = local_result.context("Lokaler Listener-Task fehlgeschlagen")?;
+        let local = local_result.context("Local listener task failed")?;
         let _ = wg_result;
         let _ = management_result;
         local?;
@@ -1089,28 +1089,6 @@ fn print_wireguard_status(status: &serde_json::Value) {
     }
 }
 
-/// Directories searched for a system-wide Splash installation.
-fn splash_search_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            paths.push(dir);
-        }
-    }
-    // LaunchAgents and GUI apps start with a minimal PATH that omits
-    // Homebrew and per-user bin directories.
-    for dir in [
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        config::expand_home("~/.local/bin"),
-    ] {
-        if !paths.contains(&dir) {
-            paths.push(dir);
-        }
-    }
-    paths
-}
-
 /// The dependency report for the given configuration.
 ///
 /// The configuration is optional: `deps` must work before a config
@@ -1122,7 +1100,7 @@ fn dependency_report(config_path: &Path) -> runtime::DependencyReport {
         .map(|c| c.dependencies.splash_dir.clone())
         .unwrap_or_else(runtime::default_base);
     let configured = cfg.as_ref().map(|c| c.splash.command.as_str());
-    runtime::report(&base, configured, &splash_search_paths())
+    runtime::report(&base, configured, &runtime::search_paths())
 }
 
 fn catalog_path_for_config(config_path: &Path) -> PathBuf {
@@ -1883,13 +1861,13 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
     match runtime::resolve_splash_command(
         &cfg.dependencies.splash_dir,
         &cfg.splash.command,
-        &splash_search_paths(),
+        &runtime::search_paths(),
     ) {
         Some(command) => record(
             "splash-binary",
             true,
             format!(
-                "Splash-Binary: {}{}",
+                "Splash binary: {}{}",
                 command.program.display(),
                 if command.prefix_args.is_empty() {
                     String::new()
@@ -1915,7 +1893,7 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
     let deps = runtime::report(
         &cfg.dependencies.splash_dir,
         Some(cfg.splash.command.as_str()),
-        &splash_search_paths(),
+        &runtime::search_paths(),
     );
     match (&deps.splash.version, deps.splash.supported) {
         (Some(version), true) => record(
@@ -2247,7 +2225,7 @@ fn doctor_json(report: &DoctorReport) -> serde_json::Value {
         "dependencies": runtime::report_json(&runtime::report(
             &cfg.dependencies.splash_dir,
             Some(cfg.splash.command.as_str()),
-            &splash_search_paths(),
+            &runtime::search_paths(),
         )),
         "ddns": {
             "enabled": cfg.ddns.enabled,

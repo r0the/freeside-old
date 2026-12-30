@@ -384,30 +384,13 @@ impl ModelStore {
         found
     }
 
-    /// The size of the weights backing a resolved model.
-    ///
-    /// The resolved assembly's `model.json` identifies the exact HuggingFace
-    /// repositories, revisions and files used by this selection. In
-    /// particular, the resolved digest is not a HuggingFace commit and the
-    /// selection id does not describe all of the sources in an assembly.
-    #[allow(dead_code)]
-    pub fn weight_size(&self, selection: &Selection) -> Option<u64> {
-        self.weight_size_in(&Self::cache_dir(), selection)
-    }
-
-    /// Testable variant of [`ModelStore::weight_size`] with an explicit cache.
+    /// Testable variant with an explicit cache.
     #[allow(dead_code)]
     pub fn weight_size_in(&self, cache_dir: &Path, selection: &Selection) -> Option<u64> {
         self.inventory_size_in(cache_dir, selection)
     }
 
-    /// Whether all files needed by the selection's resolved assembly are present.
-    #[allow(dead_code)]
-    pub fn is_available(&self, selection: &Selection) -> bool {
-        self.is_available_in(&Self::cache_dir(), selection)
-    }
-
-    /// Testable variant of [`ModelStore::is_available`] with an explicit cache.
+    /// Testable variant with an explicit cache.
     #[allow(dead_code)]
     pub fn is_available_in(&self, cache_dir: &Path, selection: &Selection) -> bool {
         self.inventory_size_in(cache_dir, selection).is_some()
@@ -858,8 +841,6 @@ pub fn install_payload(base: &Path, archive: &Path) -> Result<SplashPayload> {
             target.display()
         );
     }
-    fs::create_dir_all(base).with_context(|| format!("cannot create {}", base.display()))?;
-    fs::create_dir_all(base).with_context(|| format!("cannot create {}", base.display()))?;
     fs::rename(&root, &target)
         .with_context(|| format!("cannot move the unpacked payload to {}", target.display()))?;
     staging.close().ok();
