@@ -332,6 +332,16 @@ final class LocalServerViewModel: ObservableObject {
         }
     }
 
+    func loadModelPresets() async -> [ModelPreset] {
+        guard canManage, isRunning else { return [] }
+        do {
+            let response = try await client.modelPresets(for: localServerProfile)
+            return response.models
+        } catch {
+            return []
+        }
+    }
+
     private func performModelChange(
         _ operation: () async throws -> String
     ) async -> Bool {

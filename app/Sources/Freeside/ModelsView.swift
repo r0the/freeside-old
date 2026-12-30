@@ -31,6 +31,7 @@ struct ModelsView: View {
                 runningHint: "Der lokale Server muss laufen, um Modelle zu verwalten.",
                 managementHint: "Der lokale Server läuft unter einem anderen Benutzer und kann hier nicht verwaltet werden.",
                 loadCatalog: { clearError in await localServer.loadModelCatalog(clearError: clearError) },
+                loadPresets: { await localServer.loadModelPresets() },
                 clearFeedback: { localServer.clearModelCatalogFeedback() },
                 addModel: { request in await localServer.addModel(request) },
                 renameModel: { key, name, aliases in
@@ -57,6 +58,7 @@ struct ModelsView: View {
             runningHint: "Der Remote-Server muss laufen, um Modelle zu verwalten.",
             managementHint: "Für die Remote-Modellverwaltung wird ein Management-Token benötigt.",
             loadCatalog: { clearError in await appViewModel.loadRemoteModelCatalog(clearError: clearError) },
+            loadPresets: { await appViewModel.loadRemoteModelPresets() },
             clearFeedback: { appViewModel.clearRemoteModelCatalogFeedback() },
             addModel: { request in await appViewModel.addRemoteModel(request) },
             renameModel: { key, name, aliases in
@@ -475,14 +477,20 @@ private struct AddModelSheet: View {
     @State private var id = ""
     @State private var name = ""
     @State private var aliasesText = ""
-    @State private var argsText = ""
-    @State private var envText = ""
+    @State private var temperatureText = ""
+    @State private var topPText = ""
+    @State private var topKText = ""
+    @State private var loraIDText = ""
+    @State private var loraRevisionText = ""
+    @State private var loraPathText = ""
     @State private var makeDefault = false
+    @State private var presets: [ModelPreset] = []
+    @State private var selectedPreset = ""
     @State private var localError: String?
     @State private var submitting = false
 
     private var canSubmit: Bool {
-        !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        (!id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !selectedPreset.isEmpty)
             && !submitting
             && !modelCatalog.busy
     }
@@ -496,19 +504,24 @@ private struct AddModelSheet: View {
             )
             .font(.caption)
             .foregroundStyle(.secondary)
+            if !presets.isEmpty {
+                Picker("Kuratiertes Modell", selection: $selectedPreset) {
+                    Text("Eigene Modell-ID").tag("")
+                    ForEach(presets) { preset in
+                        Text(preset.name).tag(preset.id)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
             sheetField("Modell-ID (Hugging Face)", text: $id, prompt: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL")
             sheetField("Anzeigename (optional)", text: $name, prompt: "Qwen4-35B-A3B")
             sheetField("Aliase (kommagetrennt)", text: $aliasesText, prompt: "qwen, q4")
-            sheetEditor(
-                "Zusätzliche Argumente (eine Zeile pro Argument)",
-                text: $argsText,
-                placeholder: "--lora ~/.local/share/freeside/loras/german"
-            )
-            sheetEditor(
-                "Umgebungsvariablen (eine Zeile KEY=VALUE)",
-                text: $envText,
-                placeholder: "HF_HOME=~/.cache/huggingface"
-            )
+            sheetField("Temperature (optional)", text: $temperatureText, prompt: "0.7")
+            sheetField("Top P (optional)", text: $topPText, prompt: "0.9")
+            sheetField("Top K (optional)", text: $topKText, prompt: "40")
+            sheetField("LoRA-ID (optional)", text: $loraIDText, prompt: "owner/adapter")
+            sheetField("LoRA-Revision (optional)", text: $loraRevisionText, prompt: "main")
+            sheetField("LoRA-lokaler Pfad (optional)", text: $loraPathText, prompt: "~/loras/german")
             Toggle("Als Standardmodell verwenden", isOn: $makeDefault)
                 .toggleStyle(.switch)
             if let localError {
@@ -533,37 +546,69 @@ private struct AddModelSheet: View {
         }
         .padding()
         .frame(width: 520)
+        .task {
+            presets = await modelCatalog.loadPresets()
+        }
     }
 
     private func submit() async {
         localError = nil
-        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = presets.first { $0.id == selectedPreset }
+        let trimmedID = preset?.id ?? id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else {
             localError = "Modell-ID darf nicht leer sein."
             return
         }
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let aliases = aliasesText
+        let trimmedName = preset?.name ?? name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aliases = preset?.aliases ?? aliasesText
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let args = argsText
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let (env, envError) = parseEnv(envText)
-        if let envError {
-            localError = envError
+        func optionalDouble(_ text: String, named name: String, range: ClosedRange<Double>) -> Double?? {
+            let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.isEmpty { return .some(nil) }
+            guard let number = Double(value), range.contains(number) else {
+                return nil
+            }
+            return .some(number)
+        }
+        guard let temperature = optionalDouble(temperatureText, named: "Temperature", range: 0...2),
+              let topP = optionalDouble(topPText, named: "Top P", range: 0...1)
+        else {
+            localError = "Temperature oder Top P ist ungültig."
             return
         }
+        let topKTextTrimmed = topKText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topK: Int?
+        if topKTextTrimmed.isEmpty {
+            topK = nil
+        } else if let value = Int(topKTextTrimmed), value >= 0 {
+            topK = value
+        } else {
+            localError = "Top K muss eine nichtnegative Ganzzahl sein."
+            return
+        }
+        let generationDefaults = GenerationDefaults(
+            temperature: temperature,
+            topP: topP,
+            topK: topK
+        )
+        let loraID = loraIDText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lora = loraID.isEmpty ? nil : LoraReference(
+            id: loraID,
+            revision: loraRevisionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil : loraRevisionText.trimmingCharacters(in: .whitespacesAndNewlines),
+            path: loraPathText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil : loraPathText.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         submitting = true
         defer { submitting = false }
         let request = ModelAddRequest(
             id: trimmedID,
             name: trimmedName.isEmpty ? nil : trimmedName,
             aliases: aliases,
-            args: args,
-            env: env,
+            generationDefaults: generationDefaults,
+            lora: lora,
             makeDefault: makeDefault
         )
         if await modelCatalog.addModel(request) {

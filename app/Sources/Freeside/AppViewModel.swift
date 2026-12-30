@@ -279,6 +279,20 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    func loadRemoteModelPresets() async -> [ModelPreset] {
+        guard let profile = remoteProfile,
+              remoteModelCatalogIsRunning,
+              remoteModelCatalogCanManage
+        else { return [] }
+        let authenticated = profileWithManagementToken(profile)
+        do {
+            let response = try await client.modelPresets(for: authenticated)
+            return response.models
+        } catch {
+            return []
+        }
+    }
+
     private func performRemoteModelChange(
         _ operation: (ServerProfile) async throws -> String
     ) async -> Bool {

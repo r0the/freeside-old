@@ -82,32 +82,56 @@ public struct RemovedCatalogModel: Decodable, Identifiable, Hashable, Sendable {
     }
 }
 
+public struct GenerationDefaults: Codable, Sendable {
+    public var temperature: Double?
+    public var topP: Double?
+    public var topK: Int?
+
+    public init(temperature: Double? = nil, topP: Double? = nil, topK: Int? = nil) {
+        self.temperature = temperature
+        self.topP = topP
+        self.topK = topK
+    }
+}
+
+public struct LoraReference: Codable, Sendable {
+    public var id: String
+    public var revision: String?
+    public var path: String?
+
+    public init(id: String, revision: String? = nil, path: String? = nil) {
+        self.id = id
+        self.revision = revision
+        self.path = path
+    }
+}
+
 public struct ModelAddRequest: Encodable, Sendable {
     public var id: String
     public var name: String?
     public var aliases: [String]
-    public var args: [String]
-    public var env: [String: String]
+    public var generationDefaults: GenerationDefaults?
+    public var lora: LoraReference?
     public var makeDefault: Bool
 
     public init(
         id: String,
         name: String? = nil,
         aliases: [String] = [],
-        args: [String] = [],
-        env: [String: String] = [:],
+        generationDefaults: GenerationDefaults? = nil,
+        lora: LoraReference? = nil,
         makeDefault: Bool = false
     ) {
         self.id = id
         self.name = name
         self.aliases = aliases
-        self.args = args
-        self.env = env
+        self.generationDefaults = generationDefaults
+        self.lora = lora
         self.makeDefault = makeDefault
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, aliases, args, env
+        case id, name, aliases, generationDefaults, lora
         case makeDefault = "default"
     }
 }
@@ -173,4 +197,32 @@ public struct ModelSwitchResponse: Decodable, Sendable {
     public var upstreamModel: String?
     public var previousModel: String?
     public var phase: String?
+}
+
+public struct ModelPreset: Decodable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var aliases: [String]
+    public var description: String
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, aliases, description }
+}
+
+public struct ModelPresetsResponse: Decodable, Sendable {
+    public var models: [ModelPreset]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        models = try c.decodeIfPresent([ModelPreset].self, forKey: .models) ?? []
+    }
+
+    enum CodingKeys: String, CodingKey { case models }
 }

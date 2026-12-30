@@ -74,6 +74,10 @@ public actor FreesideClient {
         try await request(profile, path: "/v1/admin/models", type: ModelCatalog.self)
     }
 
+    public func modelPresets(for profile: ServerProfile) async throws -> ModelPresetsResponse {
+        try await request(profile, path: "/v1/admin/models/presets", type: ModelPresetsResponse.self)
+    }
+
     public func addModel(
         for profile: ServerProfile, request model: ModelAddRequest
     ) async throws -> CatalogModel {
