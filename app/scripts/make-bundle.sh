@@ -51,14 +51,6 @@ cp ".build/release/Freeside" "$APP_DIR/Contents/MacOS/Freeside"
 cp ../target/release/freeside "$APP_DIR/Contents/Resources/freeside"
 cp ../config.example.json "$APP_DIR/Contents/Resources/config.example.json"
 cp "$PAYLOAD" "$APP_DIR/Contents/Resources/splash-payload.tar.gz"
-# Bundled WireGuard tools (no PATH/Homebrew fallback at runtime).
-mkdir -p "$APP_DIR/Contents/Resources/tools"
-cp Resources/Tools/wireguard-go "$APP_DIR/Contents/Resources/tools/wireguard-go"
-cp Resources/Tools/wg "$APP_DIR/Contents/Resources/tools/wg"
-cp Resources/Tools/LICENSE.wireguard-go "$APP_DIR/Contents/Resources/tools/LICENSE.wireguard-go"
-cp Resources/Tools/LICENSE.wireguard-tools "$APP_DIR/Contents/Resources/tools/LICENSE.wireguard-tools"
-cp Resources/Tools/VERSIONS "$APP_DIR/Contents/Resources/tools/VERSIONS"
-chmod 755 "$APP_DIR/Contents/Resources/tools/wireguard-go" "$APP_DIR/Contents/Resources/tools/wg"
 # App icon (regenerate with scripts/make-icon.sh from ../app-icon.svg).
 cp Resources/Freeside.icns "$APP_DIR/Contents/Resources/Freeside.icns"
 sed -e "s/\$(MARKETING_VERSION)/$VERSION/" \

@@ -27,9 +27,7 @@ type safety and ecosystem for HTTP streaming and TLS are preferred.
 
 - A single binary with no language/link-time runtime dependencies (no Node.js
   and no Python runtime of its own). External process dependencies remain:
-  Splash is required at runtime, and WireGuard tools (`wg`, `wireguard-go`)
-  are optional for status and peer management. See
-  [dependencies.md](../dependencies.md) and
+  Splash is required at runtime. See [dependencies.md](../dependencies.md) and
   [ADR 0003](0003-installation-and-service-account.md).
 - `Cargo.lock` is committed; CI checks `fmt`, `clippy -D warnings`, and
   tests.

@@ -2,17 +2,16 @@
 
 - Status: accepted
 - Date: 2026-12-29
-- Related: [0002-remote-access-architecture](0002-remote-access-architecture.md),
-  [0006-configuration-ownership-and-reload](0006-configuration-ownership-and-reload.md)
+- Related: [0006-configuration-ownership-and-reload](0006-configuration-ownership-and-reload.md)
 
 ## Context
 
 The previous model API mixed an OpenAI-compatible `/v1/models` catalog with
 `/v1/proxy/models…` management routes. `X-Freeside-Action` only selected an
 operation; it did not authenticate a caller. Catalog mutations were restricted
-to the loopback listener, while download/cancel/switch relied only on the
-WireGuard source allowlist. This made remote administration inconsistent and
-did not provide a credential boundary.
+to the loopback listener, while download/cancel/switch relied only on a header
+check. This made remote administration inconsistent and did not provide a
+credential boundary.
 
 ## Decision
 
@@ -46,11 +45,11 @@ separate Keychain service for remote profiles.
 
 ### D3 — Explicit listener boundaries
 
-The API works on the loopback listener and on allowlisted WireGuard sources.
-An optional `management.bind`/`management.port` starts a separate listener that
-serves only `/v1/admin/*`; it cannot expose inference, status, or other proxy
-control routes. Listener and token changes require a restart, not a silent
-`SIGHUP` reload. WireGuard CIDR allowlisting remains an additional boundary.
+The API works on the loopback listener and on the optional
+management-only listener. `management.bind`/`management.port` starts a separate
+listener that serves only `/v1/admin/*`; it cannot expose inference, status, or
+other proxy control routes. Listener and token changes require a restart, not
+a silent `SIGHUP` reload.
 
 ### D4 — Security trade-offs
 
@@ -71,6 +70,6 @@ backups must be restored together if a rollback includes data changes.
 ## Verification
 
 Unit tests cover token generation, file permissions, and Bearer parsing.
-Integration tests cover missing/wrong credentials, local and WireGuard access,
-removal of legacy routes, remote mutations, and the management-only LAN
-listener's inability to expose inference endpoints.
+Integration tests cover missing/wrong credentials, local and management
+listener access, removal of legacy routes, remote mutations, and the
+management-only LAN listener's inability to expose inference endpoints.

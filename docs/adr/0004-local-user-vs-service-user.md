@@ -2,8 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-27
-- Related: [0003-installation-and-service-account](0003-installation-and-service-account.md),
-  [0002-remote-access-architecture](0002-remote-access-architecture.md)
+- Related: [0003-installation-and-service-account](0003-installation-and-service-account.md)
 
 ## Context
 
@@ -58,10 +57,9 @@ Rationale, in order of weight:
   auto-login for the operator account. This is a documented prerequisite,
   not a hidden failure.
 - **The server runs with the user's privileges.** It therefore also runs
-  as that user on the LAN. The existing trust zones compensate: the
-  WireGuard listener admits only allowlisted source addresses, the local
-  listener always binds to `127.0.0.1` (loopback), and control writes require
-  the `X-Freeside-Action` header.
+  as that user on the LAN. The existing trust zones compensate: the local
+  listener always binds to `127.0.0.1` (loopback), management routes require
+  the Bearer token, and control writes require the `X-Freeside-Action` header.
 - **The user account remains the isolation boundary.** The purpose of a
   dedicated account is to keep a compromised or buggy server out of the
   operator's home directory. If Freeside ever runs models from

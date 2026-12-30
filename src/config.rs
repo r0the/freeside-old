@@ -2,7 +2,6 @@ use crate::catalog::{Catalog, NewModel};
 use crate::ddns::{DdnsConfig, DdnsFile};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
@@ -48,72 +47,28 @@ pub struct ManagementFile {
     pub port: Option<u16>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+/// Optional listener reachable through an external tunnel/VPN interface.
+/// Freeside does not manage the tunnel; it only exposes the HTTP API on a
+/// configurable address and restricts sources to the configured CIDRs.
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WireguardPeerFile {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub public_key: Option<String>,
-    #[serde(default)]
-    pub allowed_ips: Vec<String>,
-    #[serde(default)]
-    pub preshared_key: Option<String>,
-    #[serde(default)]
-    pub created_at: Option<String>,
-    #[serde(default)]
-    pub note: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WireguardConfigFile {
+pub struct TunnelFile {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_wg_bind")]
+    #[serde(default = "default_tunnel_bind")]
     pub bind: String,
-    #[serde(default = "default_wg_port")]
+    #[serde(default = "default_tunnel_port")]
     pub port: u16,
+    #[serde(default)]
     pub allowed_cidrs: Option<Vec<String>>,
-    #[serde(default)]
-    pub interface: Option<String>,
-    #[serde(default)]
-    pub listen_port: Option<u16>,
-    #[serde(default)]
-    pub server_address: Option<String>,
-    #[serde(default)]
-    pub endpoint: Option<String>,
-    #[serde(default)]
-    pub preshared_key: Option<bool>,
-    #[serde(default)]
-    pub peers: Vec<WireguardPeerFile>,
 }
 
-fn default_wg_bind() -> String {
+fn default_tunnel_bind() -> String {
     "0.0.0.0".into()
 }
 
-fn default_wg_port() -> u16 {
+fn default_tunnel_port() -> u16 {
     8080
-}
-
-fn default_wg_interface() -> String {
-    "utun7".into()
-}
-
-fn default_wg_listen_port() -> u16 {
-    51820
-}
-
-fn default_wg_server_address() -> String {
-    "10.77.0.1/24".into()
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WireguardAdminFile {
-    #[serde(default)]
-    pub enabled: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -295,9 +250,7 @@ pub struct ConfigFile {
     #[serde(default)]
     pub management: Option<ManagementFile>,
     #[serde(default)]
-    pub wireguard: Option<WireguardConfigFile>,
-    #[serde(default)]
-    pub wireguard_admin: Option<WireguardAdminFile>,
+    pub tunnel: Option<TunnelFile>,
     pub splash: SplashFile,
     #[serde(default)]
     pub max_body_bytes: Option<SizeSpec>,
@@ -366,8 +319,7 @@ pub struct Config {
     pub config_path: PathBuf,
     pub listen: ListenConfig,
     pub management: ManagementConfig,
-    pub wireguard: WireguardConfig,
-    pub wireguard_admin: WireguardAdminConfig,
+    pub tunnel: TunnelConfig,
     pub splash: SplashConfig,
     pub max_body_bytes: usize,
     pub shutdown: ShutdownConfig,
@@ -393,41 +345,12 @@ pub struct ManagementConfig {
     pub port: u16,
 }
 
-#[derive(Clone)]
-pub struct WireguardConfig {
+#[derive(Debug, Clone)]
+pub struct TunnelConfig {
     pub enabled: bool,
     pub bind: String,
     pub port: u16,
     pub allowed: Vec<Cidr4>,
-    /// Name of the server's userspace tunnel interface (`wireguard-go`).
-    pub interface: String,
-    /// UDP listen port of the WireGuard tunnel.
-    pub listen_port: u16,
-    /// Server address inside the tunnel network, e.g. `10.77.0.1/24`.
-    pub server_address: String,
-    /// Endpoint advertised in client profiles (`host:port`).
-    pub endpoint: Option<String>,
-    /// Whether generated peers get a preshared key by default.
-    pub preshared_key: bool,
-    /// Configured peers with their per-peer `/32` allowed IP.
-    pub peers: Vec<WireguardPeer>,
-    /// Directory holding the tunnel state file (`wireguard.json`, mode 0600).
-    pub state_dir: PathBuf,
-}
-
-#[derive(Clone)]
-pub struct WireguardPeer {
-    pub name: String,
-    pub public_key: String,
-    pub allowed_ips: Vec<String>,
-    pub preshared_key: Option<String>,
-    pub created_at: String,
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct WireguardAdminConfig {
-    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -440,7 +363,7 @@ impl Cidr4 {
     pub fn parse(s: &str) -> Result<Self> {
         let (ip_s, prefix_s) = s
             .split_once('/')
-            .ok_or_else(|| anyhow!("CIDR requires '/' (example: 10.77.0.0/24)"))?;
+            .ok_or_else(|| anyhow!("CIDR requires '/' (example: 192.0.2.0/24)"))?;
         let ip: Ipv4Addr = ip_s
             .trim()
             .parse()
@@ -770,36 +693,36 @@ impl Config {
             None => DdnsConfig::disabled(state_dir.join("ddns.json")),
         };
 
-        let wg_file = cfg.wireguard.clone().unwrap_or(WireguardConfigFile {
+        let tunnel_file = cfg.tunnel.clone().unwrap_or(TunnelFile {
             enabled: false,
-            bind: default_wg_bind(),
-            port: default_wg_port(),
+            bind: default_tunnel_bind(),
+            port: default_tunnel_port(),
             allowed_cidrs: None,
-            interface: None,
-            listen_port: None,
-            server_address: None,
-            endpoint: None,
-            preshared_key: None,
-            peers: Vec::new(),
         });
-        if wg_file.port == 0 {
-            bail!("wireguard.port must be between 1 and 65535");
+        if tunnel_file.port == 0 {
+            bail!("tunnel.port must be between 1 and 65535");
         }
-        if wg_file.enabled && wg_file.port == cfg.listen.port {
-            bail!("wireguard.port and listen.port must be different");
+        if tunnel_file.enabled && tunnel_file.port == cfg.listen.port {
+            bail!("tunnel.port and listen.port must be different");
         }
-        validate_bind_host(&wg_file.bind)?;
-        let cidrs = wg_file
+        validate_bind_host(&tunnel_file.bind)?;
+        let cidrs = tunnel_file
             .allowed_cidrs
             .clone()
-            .unwrap_or_else(|| vec!["10.77.0.0/24".into()]);
-        if wg_file.enabled && cidrs.is_empty() {
-            bail!("wireguard.allowedCidrs must not be empty when WireGuard is enabled");
+            .unwrap_or_else(|| vec!["192.0.2.0/24".into()]);
+        if tunnel_file.enabled && cidrs.is_empty() {
+            bail!("tunnel.allowedCidrs must not be empty when the tunnel listener is enabled");
         }
         let allowed = cidrs
             .iter()
-            .map(|s| Cidr4::parse(s))
+            .map(|s| Cidr4::parse(s).map_err(|err| anyhow!("tunnel.allowedCidrs: {err}")))
             .collect::<Result<Vec<_>>>()?;
+        let tunnel = TunnelConfig {
+            enabled: tunnel_file.enabled,
+            bind: tunnel_file.bind,
+            port: tunnel_file.port,
+            allowed,
+        };
 
         let management_file = cfg.management.clone().unwrap_or_default();
         let management = match management_file.bind.as_deref().map(str::trim) {
@@ -810,7 +733,7 @@ impl Config {
                 if port == 0 {
                     bail!("management.port must be between 1 and 65535");
                 }
-                if port == cfg.listen.port || port == cfg.splash.port || port == wg_file.port {
+                if port == cfg.listen.port || port == cfg.splash.port || port == tunnel.port {
                     bail!("management.port must differ from the other HTTP listeners");
                 }
                 ManagementConfig {
@@ -827,64 +750,6 @@ impl Config {
                     port: default_management_port(),
                 }
             }
-        };
-
-        let interface = match wg_file.interface.as_deref().map(str::trim) {
-            Some(value) if !value.is_empty() => {
-                if value.len() > 32 || value.chars().any(|c| c.is_whitespace()) {
-                    bail!(
-                        "wireguard.interface must be a non-empty interface name without whitespace"
-                    );
-                }
-                value.to_string()
-            }
-            Some(_) => bail!("wireguard.interface must not be empty"),
-            None => default_wg_interface(),
-        };
-        let listen_port = wg_file.listen_port.unwrap_or_else(default_wg_listen_port);
-        if listen_port == 0 {
-            bail!("wireguard.listenPort must be between 1 and 65535");
-        }
-        let server_address = match wg_file.server_address.as_deref().map(str::trim) {
-            Some(value) if !value.is_empty() => value.to_string(),
-            Some(_) => bail!("wireguard.serverAddress must not be empty"),
-            None => default_wg_server_address(),
-        };
-        let (_, server_prefix) = crate::tunnel::parse_ipv4_cidr(&server_address)
-            .map_err(|err| anyhow!("wireguard.serverAddress: {err}"))?;
-        if !(1..=30).contains(&server_prefix) {
-            bail!("wireguard.serverAddress prefix must be between /1 and /30");
-        }
-        let endpoint = match wg_file.endpoint.as_deref().map(str::trim) {
-            Some(value) if !value.is_empty() => Some(
-                crate::tunnel::normalize_endpoint(value, listen_port)
-                    .map_err(|err| anyhow!("wireguard.endpoint: {err}"))?,
-            ),
-            Some(_) => bail!("wireguard.endpoint must not be empty"),
-            None => {
-                if ddns.domain.trim().is_empty() {
-                    None
-                } else {
-                    Some(
-                        crate::tunnel::normalize_endpoint(ddns.domain.trim(), listen_port)
-                            .map_err(|err| anyhow!("wireguard.endpoint: {err}"))?,
-                    )
-                }
-            }
-        };
-        // Peer metadata is server-managed and lives in wireguard-peers.json
-        // next to the state files. Legacy `wireguard.peers[]` in config.json
-        // is only read for migration while that managed file does not exist.
-        let managed_peers = state_dir.join(crate::tunnel::PEERS_FILE);
-        let peers = if managed_peers.is_file() {
-            Vec::new()
-        } else {
-            crate::tunnel::parse_configured_peers(&wg_file.peers, &server_address)
-                .map_err(|err| anyhow!("wireguard.peers: {err}"))?
-        };
-        let wireguard_admin_file = cfg.wireguard_admin.clone().unwrap_or_default();
-        let wireguard_admin = WireguardAdminConfig {
-            enabled: wireguard_admin_file.enabled.unwrap_or(wg_file.enabled),
         };
 
         let catalog_path = Catalog::path_for_state_dir(&state_dir);
@@ -923,20 +788,7 @@ impl Config {
             config_path,
             listen: cfg.listen,
             management,
-            wireguard: WireguardConfig {
-                enabled: wg_file.enabled,
-                bind: wg_file.bind,
-                port: wg_file.port,
-                allowed,
-                interface,
-                listen_port,
-                server_address,
-                endpoint,
-                preshared_key: wg_file.preshared_key.unwrap_or(true),
-                peers,
-                state_dir: state_dir.clone(),
-            },
-            wireguard_admin,
+            tunnel,
             splash: SplashConfig {
                 command: cfg.splash.command,
                 port: cfg.splash.port,
@@ -1120,20 +972,10 @@ pub(crate) fn lock_config_file_timeout(
     Ok(ConfigFileLock { _file: file })
 }
 
-pub(crate) fn read_config_json(config_path: &Path) -> Result<Value> {
-    let raw = std::fs::read_to_string(config_path)
-        .with_context(|| format!("read {}", config_path.display()))?;
-    let value: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("parse {} as JSON", config_path.display()))?;
-    if !value.is_object() {
-        bail!("configuration root must be a JSON object");
-    }
-    Ok(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     /// Legacy migration now persists immediately. Give every test load its
     /// own state directory and reset managed files between fixture rewrites,
@@ -1145,11 +987,9 @@ mod tests {
             value["splash"]["stateFile"] = serde_json::json!(dir.join("state.json"));
         }
         std::fs::write(path, serde_json::to_vec(&value)?)?;
-        for name in ["models.json", "wireguard-peers.json"] {
-            let managed = dir.join(name);
-            if managed.is_file() {
-                std::fs::remove_file(managed)?;
-            }
+        let managed = dir.join("models.json");
+        if managed.is_file() {
+            std::fs::remove_file(managed)?;
         }
         Config::load(path)
     }
@@ -1167,17 +1007,6 @@ mod tests {
             2 * 1024 * 1024 * 1024
         );
         assert!(parse_size(&SizeSpec::Text("nope".into())).is_err());
-    }
-
-    #[test]
-    fn cidr_contains() {
-        let cidr = Cidr4::parse("10.77.0.0/24").unwrap();
-        assert!(cidr.contains("10.77.0.1".parse().unwrap()));
-        assert!(cidr.contains("10.77.0.255".parse().unwrap()));
-        assert!(!cidr.contains("10.77.1.1".parse().unwrap()));
-        assert!(!cidr.contains("::1".parse().unwrap()));
-        assert!(Cidr4::parse("bad").is_err());
-        assert!(Cidr4::parse("10.0.0.0/33").is_err());
     }
 
     #[test]
@@ -1419,11 +1248,6 @@ mod tests {
                 v["dependencies"] = serde_json::json!({"useBundled": true});
                 v
             }),
-            ("wireguardAdmin.wgCommand", {
-                let mut v = base.clone();
-                v["wireguardAdmin"] = serde_json::json!({"wgCommand": "/opt/bin/wg"});
-                v
-            }),
         ] {
             std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
             let err = load_isolated(&path, dir.path())
@@ -1443,8 +1267,6 @@ mod tests {
         let value = serde_json::json!({
             "splash": {"port": 9001, "command": "splash"},
             "listen": {"port": 9000},
-            "wireguard": {"enabled": true, "bind": "0.0.0.0", "port": 8080,
-                          "allowedCidrs": ["10.77.0.0/24"]},
             "ddns": {"enabled": false},
             "dependencies": {"splashDir": "~/tmp/splash"},
             "shutdown": {"graceSeconds": 5},
@@ -1507,154 +1329,6 @@ mod tests {
                 err.contains("unknown field") && err.contains("host"),
                 "unexpected error for host {host}: {err}"
             );
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let value = serde_json::json!({
-            "splash": {"port": 9001},
-            "listen": {"port": 9000},
-            "wireguard": {"enabled": false, "bind": "0.0.0.0", "port": 8080},
-            "models": [{"name": "A", "id": "owner/A"}]
-        });
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let cfg = load_isolated(&path, dir.path()).unwrap();
-        assert_eq!(cfg.listen.port, 9000);
-        assert_eq!(cfg.wireguard.bind, "0.0.0.0");
-    }
-
-    #[test]
-    fn loads_wireguard_tunnel_settings_and_validates_peers() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-        let psk = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
-        let base = |wireguard: serde_json::Value, admin: Option<serde_json::Value>| {
-            let mut value = serde_json::json!({
-                "splash": {"port": 9001},
-                "listen": {"port": 9000},
-                "models": [{"name": "A", "id": "owner/A"}],
-                "wireguard": wireguard
-            });
-            if let Some(admin) = admin {
-                value["wireguardAdmin"] = admin;
-            }
-            value
-        };
-        let valid_wg = serde_json::json!({
-            "enabled": false,
-            "interface": "utun7",
-            "listenPort": 51820,
-            "serverAddress": "10.77.0.1/24",
-            "endpoint": "freeside.example.com",
-            "presharedKey": false,
-            "peers": [
-                {"name": "iphone", "publicKey": key, "allowedIps": ["10.77.0.5/32"],
-                 "presharedKey": psk, "createdAt": "2026-12-27T10:00:00Z", "note": "Example device"}
-            ]
-        });
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&base(
-                valid_wg.clone(),
-                Some(serde_json::json!({"enabled": true})),
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        let cfg = load_isolated(&path, dir.path()).unwrap();
-        assert_eq!(cfg.wireguard.interface, "utun7");
-        assert_eq!(cfg.wireguard.listen_port, 51820);
-        assert_eq!(cfg.wireguard.server_address, "10.77.0.1/24");
-        assert_eq!(
-            cfg.wireguard.endpoint.as_deref(),
-            Some("freeside.example.com:51820")
-        );
-        assert!(!cfg.wireguard.preshared_key);
-        assert_eq!(cfg.wireguard.peers.len(), 1);
-        assert_eq!(cfg.wireguard.peers[0].name, "iphone");
-        assert_eq!(cfg.wireguard.peers[0].allowed_ips, ["10.77.0.5/32"]);
-        assert_eq!(cfg.wireguard.peers[0].preshared_key.as_deref(), Some(psk));
-        assert_eq!(
-            cfg.wireguard.peers[0].note.as_deref(),
-            Some("Example device")
-        );
-        assert!(cfg.wireguard_admin.enabled);
-
-        // Defaults: endpoint falls back to ddns.domain, admin follows wireguard.enabled.
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&base(serde_json::json!({"enabled": false}), None)).unwrap(),
-        )
-        .unwrap();
-        let cfg = load_isolated(&path, dir.path()).unwrap();
-        assert_eq!(cfg.wireguard.interface, "utun7");
-        assert_eq!(cfg.wireguard.listen_port, 51820);
-        assert_eq!(cfg.wireguard.server_address, "10.77.0.1/24");
-        assert!(cfg.wireguard.preshared_key);
-        assert!(cfg.wireguard.endpoint.is_none());
-        assert!(!cfg.wireguard_admin.enabled);
-
-        let mut with_ddns = base(serde_json::json!({"enabled": false}), None);
-        with_ddns["ddns"] = serde_json::json!({
-            "enabled": false,
-            "updateUrl": "https://dns.example/update?ip={ip}",
-            "domain": "host.example",
-            "ipCheckUrl": "https://ip.example"
-        });
-        std::fs::write(&path, serde_json::to_vec(&with_ddns).unwrap()).unwrap();
-        let cfg = load_isolated(&path, dir.path()).unwrap();
-        assert_eq!(
-            cfg.wireguard.endpoint.as_deref(),
-            Some("host.example:51820")
-        );
-
-        let bad_peers = [
-            serde_json::json!([
-                {"name": "a", "publicKey": key, "allowedIps": ["10.77.0.0/24"]}
-            ]),
-            serde_json::json!([
-                {"name": "a", "publicKey": key, "allowedIps": ["10.78.0.5/32"]}
-            ]),
-            serde_json::json!([
-                {"name": "a", "publicKey": key, "allowedIps": ["10.77.0.1/32"]}
-            ]),
-            serde_json::json!([
-                {"name": "a", "allowedIps": ["10.77.0.5/32"]}
-            ]),
-            serde_json::json!([
-                {"name": "a", "publicKey": "not-a-key", "allowedIps": ["10.77.0.5/32"]}
-            ]),
-            serde_json::json!([
-                {"name": "a", "publicKey": key, "allowedIps": ["10.77.0.5/32"]},
-                {"name": "a", "publicKey": psk, "allowedIps": ["10.77.0.6/32"]}
-            ]),
-            serde_json::json!([
-                {"name": "a", "publicKey": key, "allowedIps": ["10.77.0.5/32"]},
-                {"name": "b", "publicKey": psk, "allowedIps": ["10.77.0.5/32"]}
-            ]),
-            serde_json::json!([
-                {"name": "bad name", "publicKey": key, "allowedIps": ["10.77.0.5/32"]}
-            ]),
-        ];
-        for peers in bad_peers {
-            let mut wg = valid_wg.clone();
-            wg["peers"] = peers;
-            std::fs::write(&path, serde_json::to_vec(&base(wg, None)).unwrap()).unwrap();
-            assert!(load_isolated(&path, dir.path()).is_err());
-        }
-
-        for bad_wg in [
-            serde_json::json!({"enabled": false, "listenPort": 0}),
-            serde_json::json!({"enabled": false, "serverAddress": "10.77.0.1/31"}),
-            serde_json::json!({"enabled": false, "serverAddress": "10.77.0.0/24"}),
-            serde_json::json!({"enabled": false, "serverAddress": "10.77.0.1"}),
-            serde_json::json!({"enabled": false, "interface": ""}),
-            serde_json::json!({"enabled": false, "endpoint": "bad host:51820"}),
-            serde_json::json!({"enabled": false, "endpoint": "host:0"}),
-        ] {
-            std::fs::write(&path, serde_json::to_vec(&base(bad_wg, None)).unwrap()).unwrap();
-            assert!(load_isolated(&path, dir.path()).is_err());
         }
     }
 
@@ -1816,5 +1490,45 @@ mod tests {
         assert!(json.get("logFile").is_some_and(serde_json::Value::is_null));
         let reparsed: SplashFile = serde_json::from_value(json).unwrap();
         assert_eq!(reparsed.log_file, Some(None));
+    }
+
+    #[test]
+    fn tunnel_listener_defaults_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut value = serde_json::json!({
+            "splash": {"port": 9001, "stateFile": dir.path().join("state.json")},
+            "listen": {"port": 9000},
+            "models": [{"name": "A", "id": "owner/A"}]
+        });
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
+        assert!(!cfg.tunnel.enabled);
+        assert_eq!(cfg.tunnel.port, 8080);
+        assert_eq!(cfg.tunnel.allowed.len(), 1);
+
+        value["tunnel"] = serde_json::json!({
+            "enabled": true,
+            "bind": "192.0.2.1",
+            "port": 8080,
+            "allowedCidrs": ["192.0.2.0/24"]
+        });
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
+        assert!(cfg.tunnel.enabled);
+        assert_eq!(cfg.tunnel.bind, "192.0.2.1");
+        assert!(cfg.tunnel.allowed[0].contains("192.0.2.5".parse().unwrap()));
+
+        for invalid in [
+            serde_json::json!({"enabled": true, "port": 0}),
+            serde_json::json!({"enabled": true, "port": 9000}),
+            serde_json::json!({"enabled": true, "allowedCidrs": []}),
+            serde_json::json!({"enabled": true, "allowedCidrs": ["bad"]}),
+            serde_json::json!({"enabled": true, "bind": ""}),
+        ] {
+            value["tunnel"] = invalid;
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(load_isolated(&path, dir.path()).is_err());
+        }
     }
 }

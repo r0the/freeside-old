@@ -74,8 +74,7 @@ impl ManagementAuth {
         &self.token
     }
 
-    /// Validates exactly one RFC 7235 Bearer Authorization header. Network
-    /// allowlists remain a separate authorization layer for WireGuard sources.
+    /// Validates exactly one RFC 7235 Bearer Authorization header.
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<(), ApiError> {
         let mut values = headers.get_all(AUTHORIZATION).iter();
         let Some(value) = values.next() else {

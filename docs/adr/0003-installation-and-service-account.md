@@ -2,15 +2,13 @@
 
 - Status: accepted
 - Date: 2026-12-27
-- Related: [0002-remote-access-architecture](0002-remote-access-architecture.md),
-  [0004-local-user-vs-service-user](0004-local-user-vs-service-user.md)
+- Related: [0004-local-user-vs-service-user](0004-local-user-vs-service-user.md)
 
 ## Context
 
 Freeside must be installable by a non-technical user on a Mac (Apple
 Silicon) and run unattended. The question addressed here is how external
-runtime dependencies (Splash, the WireGuard helper) are installed and
-managed. The account model for the server (logged-in user vs. dedicated
+runtime dependencies (Splash) are installed and managed. The account model for the server (logged-in user vs. dedicated
 system account) is recorded separately in
 [ADR 0004](0004-local-user-vs-service-user.md).
 

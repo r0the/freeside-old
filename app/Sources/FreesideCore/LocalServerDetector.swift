@@ -20,7 +20,7 @@ public struct LocalServerProcess: Equatable, Sendable {
 
 public enum LocalServerDetector {
     private static let subcommands: Set<String> = [
-        "serve", "doctor", "ddns", "deps", "wireguard", "service",
+        "serve", "doctor", "ddns", "deps", "service",
     ]
 
     public static func currentUserName() -> String {

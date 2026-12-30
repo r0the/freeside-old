@@ -91,7 +91,6 @@ pub(crate) fn build_upstream_headers(
 pub struct AppState {
     pub manager: Arc<Manager>,
     pub ddns: Arc<crate::ddns::DdnsService>,
-    pub wireguard: Arc<crate::tunnel::WireguardService>,
     pub management_auth: Arc<crate::management::ManagementAuth>,
     pub require_allowlist: bool,
     pub allow_control: bool,
@@ -121,10 +120,10 @@ async fn allowlist_middleware(
         && !state
             .manager
             .cfg
-            .wireguard
+            .tunnel
             .allowed
             .iter()
-            .any(|c| c.contains(addr.ip()))
+            .any(|cidr| cidr.contains(addr.ip()))
     {
         return ApiError::new(403, "forbidden", "source address is not allowed").into_response();
     }
@@ -165,10 +164,6 @@ fn json_response(status: StatusCode, value: Value) -> Response<Body> {
         HeaderValue::from_static("nosniff"),
     );
     res
-}
-
-fn peer_api_error(err: crate::tunnel::PeerError) -> ApiError {
-    ApiError::new(err.status(), err.code(), err.to_string())
 }
 
 fn has_action_header(headers: &HeaderMap, expected: &str) -> bool {
@@ -222,7 +217,6 @@ async fn handle(
     }
     let manager = state.manager.clone();
     let ddns = state.ddns.clone();
-    let wireguard = state.wireguard.clone();
     let management_auth = state.management_auth.clone();
     let allow_control = state.allow_control;
     let local_listener = !state.require_allowlist;
@@ -230,7 +224,6 @@ async fn handle(
     match handle_inner(
         manager.clone(),
         ddns,
-        wireguard,
         allow_control,
         local_listener,
         management_auth,
@@ -298,7 +291,6 @@ async fn handle(
 async fn handle_inner(
     manager: Arc<Manager>,
     ddns: Arc<crate::ddns::DdnsService>,
-    wireguard: Arc<crate::tunnel::WireguardService>,
     allow_control: bool,
     local_listener: bool,
     management_auth: Arc<crate::management::ManagementAuth>,
@@ -542,8 +534,7 @@ async fn handle_inner(
         return Ok(json_response(StatusCode::OK, ddns.config_json()));
     }
 
-    // New, authenticated model-management REST API. It is available on every
-    // listener; WireGuard sources still pass the independent CIDR allowlist.
+    // New, authenticated model-management REST API.
     if path == "/v1/admin/models" || path.starts_with("/v1/admin/models/") {
         if !allow_control {
             return Err(ApiError::new(
@@ -759,285 +750,6 @@ async fn handle_inner(
                 _ => {}
             }
         }
-    }
-
-    if path == "/wireguard/status" && is_get {
-        let status = crate::wireguard_admin::status_json(
-            &cfg.wireguard_admin,
-            &cfg.wireguard,
-            wireguard.peers_json(),
-        )
-        .await;
-        return Ok(json_response(StatusCode::OK, status));
-    }
-
-    if path == "/v1/proxy/wireguard/config" && method == Method::GET {
-        if !local_listener {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard configuration is only available on the local listener",
-            ));
-        }
-        let helper_error = wireguard.helper_error();
-        let cfg_read = cfg.clone();
-        let value =
-            tokio::task::spawn_blocking(move || wireguard_config_response(&cfg_read, helper_error))
-                .await
-                .map_err(|err| {
-                    ApiError::new(
-                        500,
-                        "wireguard_config_error",
-                        format!("wireguard config task failed: {err}"),
-                    )
-                })?
-                .map_err(|err| ApiError::new(500, "wireguard_config_error", format!("{err:#}")))?;
-        return Ok(json_response(StatusCode::OK, value));
-    }
-
-    if path == "/v1/proxy/wireguard/peers" && method == Method::GET {
-        return Ok(json_response(StatusCode::OK, wireguard.peers_json()));
-    }
-
-    if path == "/v1/proxy/wireguard/peers" && method == Method::POST {
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer management is disabled on this listener",
-            ));
-        }
-        if !local_listener {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer enrolment is only available on the local listener",
-            ));
-        }
-        if !has_action_header(&headers, "wireguard-peer-create") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let limit = cfg.max_body_bytes.min(1024 * 1024);
-        let payload = read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-        let obj = payload.as_object().ok_or_else(|| {
-            ApiError::new(
-                400,
-                "invalid_request_error",
-                "request body must be a JSON object",
-            )
-        })?;
-        let name = match obj.get("name") {
-            Some(Value::String(value)) if !value.trim().is_empty() => value.trim().to_string(),
-            Some(Value::String(_)) => {
-                return Err(ApiError::new(
-                    400,
-                    "invalid_request_error",
-                    "name must not be empty",
-                ));
-            }
-            Some(_) => {
-                return Err(ApiError::new(
-                    400,
-                    "invalid_request_error",
-                    "name must be a string",
-                ));
-            }
-            None => {
-                return Err(ApiError::new(
-                    400,
-                    "invalid_request_error",
-                    "name is required",
-                ));
-            }
-        };
-        let note = match obj.get("note") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(value)) => Some(value.as_str()),
-            Some(_) => {
-                return Err(ApiError::new(
-                    400,
-                    "invalid_request_error",
-                    "note must be a string",
-                ));
-            }
-        };
-        let preshared_key = match obj.get("presharedKey") {
-            None | Some(Value::Null) => None,
-            Some(Value::Bool(value)) => Some(*value),
-            Some(_) => {
-                return Err(ApiError::new(
-                    400,
-                    "invalid_request_error",
-                    "presharedKey must be a boolean",
-                ));
-            }
-        };
-        let enrollment = wireguard
-            .create_peer(&name, note, preshared_key)
-            .await
-            .map_err(peer_api_error)?;
-        wireguard
-            .sync_helper()
-            .await
-            .map_err(|err| ApiError::new(502, "wireguard_helper_sync_failed", err))?;
-        return Ok(json_response(
-            StatusCode::CREATED,
-            serde_json::to_value(&enrollment).unwrap_or(Value::Null),
-        ));
-    }
-
-    if let Some(raw) = path.strip_prefix("/v1/proxy/wireguard/peers/")
-        && method == Method::POST
-        && let Some(raw_name) = raw.strip_suffix("/qr")
-        && !raw_name.is_empty()
-        && !raw_name.contains('/')
-    {
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer management is disabled on this listener",
-            ));
-        }
-        if !local_listener {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer enrolment is only available on the local listener",
-            ));
-        }
-        if !has_action_header(&headers, "wireguard-peer-qr") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let name = percent_decode(raw_name);
-        let png = wireguard.peer_qr_png(&name).await.map_err(peer_api_error)?;
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "image/png")
-            .header(CONTENT_LENGTH, png.len().to_string())
-            .header(CACHE_CONTROL, "no-store")
-            .body(Body::from(png))
-            .unwrap());
-    }
-
-    if let Some(raw) = path.strip_prefix("/v1/proxy/wireguard/peers/")
-        && method == Method::POST
-        && let Some(raw_name) = raw.strip_suffix("/profile")
-        && !raw_name.is_empty()
-        && !raw_name.contains('/')
-    {
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer management is disabled on this listener",
-            ));
-        }
-        if !local_listener {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer enrolment is only available on the local listener",
-            ));
-        }
-        if !has_action_header(&headers, "wireguard-peer-profile") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let name = percent_decode(raw_name);
-        let profile = wireguard
-            .peer_profile(&name)
-            .await
-            .map_err(peer_api_error)?;
-        return Ok(json_response(
-            StatusCode::OK,
-            serde_json::to_value(&profile).unwrap_or(Value::Null),
-        ));
-    }
-
-    if let Some(raw) = path.strip_prefix("/v1/proxy/wireguard/peers/")
-        && method == Method::POST
-        && let Some(raw_name) = raw.strip_suffix("/rotate")
-        && !raw_name.is_empty()
-        && !raw_name.contains('/')
-    {
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer management is disabled on this listener",
-            ));
-        }
-        if !local_listener {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer enrolment is only available on the local listener",
-            ));
-        }
-        if !has_action_header(&headers, "wireguard-peer-rotate") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let name = percent_decode(raw_name);
-        let enrollment = wireguard.rotate_peer(&name).await.map_err(peer_api_error)?;
-        wireguard
-            .sync_helper()
-            .await
-            .map_err(|err| ApiError::new(502, "wireguard_helper_sync_failed", err))?;
-        return Ok(json_response(
-            StatusCode::OK,
-            serde_json::to_value(&enrollment).unwrap_or(Value::Null),
-        ));
-    }
-
-    if let Some(raw) = path.strip_prefix("/v1/proxy/wireguard/peers/")
-        && method == Method::DELETE
-        && !raw.is_empty()
-        && !raw.contains('/')
-    {
-        if !allow_control {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer management is disabled on this listener",
-            ));
-        }
-        if !local_listener {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "WireGuard peer management is only available on the local listener",
-            ));
-        }
-        if !has_action_header(&headers, "wireguard-peer-delete") {
-            return Err(ApiError::new(
-                403,
-                "forbidden",
-                "missing X-Freeside-Action header",
-            ));
-        }
-        let name = percent_decode(raw);
-        wireguard.remove_peer(&name).await.map_err(peer_api_error)?;
-        wireguard
-            .sync_helper()
-            .await
-            .map_err(|err| ApiError::new(502, "wireguard_helper_sync_failed", err))?;
-        return Ok(json_response(StatusCode::OK, json!({"removed": name})));
     }
 
     if path == "/v1/models" && method == Method::GET {
@@ -1829,57 +1541,6 @@ fn string_list(payload: &Value, field: &str) -> Result<Vec<String>, ApiError> {
             format!("{field} must be a list of strings"),
         )),
     }
-}
-
-fn read_raw_config(path: &std::path::Path) -> anyhow::Result<Value> {
-    crate::config::read_config_json(path)
-}
-
-fn wireguard_config_response(
-    cfg: &crate::config::Config,
-    helper_error: Option<String>,
-) -> anyhow::Result<Value> {
-    let loaded = crate::config::Config::load(&cfg.config_path)?;
-    let raw = read_raw_config(&cfg.config_path)?;
-    let raw_endpoint = raw
-        .get("wireguard")
-        .and_then(|v| v.get("endpoint"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string);
-    let allowed: Vec<String> = loaded
-        .wireguard
-        .allowed
-        .iter()
-        .map(|cidr| format!("{}/{}", std::net::Ipv4Addr::from(cidr.network), cidr.prefix))
-        .collect();
-    let helper_installed = crate::wireguard_helper::helper_installed();
-    let tunnel = crate::wireguard_helper::helper_status(&loaded.wireguard.interface).ok();
-    let tunnel_running = tunnel
-        .as_ref()
-        .and_then(|v| v.get("running"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Ok(json!({
-        "enabled": loaded.wireguard.enabled,
-        "bind": loaded.wireguard.bind,
-        "port": loaded.wireguard.port,
-        "allowedCidrs": allowed,
-        "interface": loaded.wireguard.interface,
-        "listenPort": loaded.wireguard.listen_port,
-        "serverAddress": loaded.wireguard.server_address,
-        "endpoint": raw_endpoint,
-        "effectiveEndpoint": loaded.wireguard.endpoint,
-        "ddnsDomain": loaded.ddns.domain,
-        "presharedKey": loaded.wireguard.preshared_key,
-        "wireguardAdminEnabled": loaded.wireguard_admin.enabled,
-        "helperInstalled": helper_installed,
-        "helperError": helper_error,
-        "tunnelRunning": tunnel_running,
-        "tunnelStatus": tunnel.as_ref().and_then(|v| v.get("status")).and_then(Value::as_str).unwrap_or(if helper_installed { "unavailable" } else { "helper_missing" }),
-        "configPath": loaded.config_path,
-    }))
 }
 
 #[cfg(test)]

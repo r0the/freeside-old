@@ -1,97 +1,17 @@
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener as StdTcpListener;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-
-/// A minimal helper used only by integration tests. It never touches the
-/// production socket or a real tunnel. Status requests deliberately fail so
-/// the existing fake-`wg` status tests remain in control of their fixtures.
-struct FakeHelper {
-    socket: PathBuf,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl FakeHelper {
-    fn start(directory: &Path) -> Self {
-        let socket = directory.join("wg.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        let thread = thread::spawn(move || {
-            while !thread_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let mut reader = match stream.try_clone() {
-                            Ok(clone) => BufReader::new(clone),
-                            Err(_) => continue,
-                        };
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).is_err() {
-                            continue;
-                        }
-                        let request: Value = match serde_json::from_str(&line) {
-                            Ok(request) => request,
-                            Err(_) => continue,
-                        };
-                        let response = match request.get("command").and_then(Value::as_str) {
-                            Some("apply") => json!({
-                                "ok": true,
-                                "running": true,
-                                "mode": "server",
-                                "interface": request.get("interface").cloned().unwrap_or(Value::Null),
-                            }),
-                            Some("stop") => json!({"ok": true, "stopped": false}),
-                            Some("status") | Some("client-status") => json!({
-                                "ok": false,
-                                "error": "status unavailable in isolated test helper",
-                            }),
-                            _ => json!({"ok": false, "error": "unknown test helper command"}),
-                        };
-                        let _ = writeln!(stream, "{response}");
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            socket,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for FakeHelper {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        let _ = std::fs::remove_file(&self.socket);
-    }
-}
 
 struct TestServer {
     child: Child,
     base: String,
-    wg_base: Option<String>,
+    tunnel_base: Option<String>,
     management_base: Option<String>,
     event_log: Option<std::path::PathBuf>,
-    _helper: FakeHelper,
     _dir: TempDir,
     client: reqwest::Client,
     management_token: String,
@@ -103,22 +23,16 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
-fn isolated_freeside_command(dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_freeside"));
-    command.env(
-        "FREESIDE_WIREGUARD_HELPER_SOCKET",
-        dir.join("wireguard-helper.sock"),
-    );
-    command
+fn isolated_freeside_command(_dir: &Path) -> Command {
+    Command::new(env!("CARGO_BIN_EXE_freeside"))
 }
 
 struct Options {
     models: Value,
     max_body_bytes: Option<String>,
     default_model: Option<String>,
-    wireguard: Option<Value>,
-    wireguard_admin: Option<Value>,
     management: Option<Value>,
+    tunnel: Option<Value>,
     drain_wait_seconds: Option<f64>,
     shutdown_grace_seconds: Option<f64>,
     default_args: Vec<String>,
@@ -129,7 +43,6 @@ struct Options {
     foreign_splash: bool,
     /// Overrides the automatically chosen Splash port.
     splash_port: Option<u16>,
-    tools_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -141,9 +54,8 @@ impl Default for Options {
             ]),
             max_body_bytes: Some("1M".into()),
             default_model: Some("Model-A".into()),
-            wireguard: None,
-            wireguard_admin: None,
             management: None,
+            tunnel: None,
             drain_wait_seconds: Some(5.0),
             shutdown_grace_seconds: None,
             default_args: Vec::new(),
@@ -151,7 +63,6 @@ impl Default for Options {
             bundled_splash: false,
             foreign_splash: false,
             splash_port: None,
-            tools_dir: None,
         }
     }
 }
@@ -167,11 +78,9 @@ impl TestServer {
             .lock()
             .await;
         let dir = tempfile::tempdir().unwrap();
-        let helper = FakeHelper::start(dir.path());
-        let helper_socket = helper.socket.clone();
         let listen_port = free_port();
         let splash_port = opts.splash_port.unwrap_or_else(free_port);
-        let wg_port = free_port();
+        let tunnel_port = free_port();
         let management_port = free_port();
         let splash_command = if opts.bundled_splash {
             "freeside-missing-splash"
@@ -199,25 +108,23 @@ impl TestServer {
         if !default_args.is_empty() {
             splash["defaultArgs"] = json!(default_args);
         }
-        let mut wireguard = opts.wireguard.unwrap_or_else(|| json!({"enabled": false}));
-        if wireguard.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
-            wireguard["bind"] = json!("127.0.0.1");
-            wireguard["port"] = json!(wg_port);
-        }
         let mut cfg = json!({
             "listen": {"port": listen_port},
-            "wireguard": wireguard,
             "splash": splash,
             "models": opts.models,
         });
+        if let Some(mut tunnel) = opts.tunnel {
+            if tunnel.get("enabled").and_then(Value::as_bool) == Some(true) {
+                tunnel["bind"] = json!("127.0.0.1");
+                tunnel["port"] = json!(tunnel_port);
+            }
+            cfg["tunnel"] = tunnel;
+        }
         if let Some(mut management) = opts.management {
             if management.get("bind").is_some() && management.get("port").is_none() {
                 management["port"] = json!(management_port);
             }
             cfg["management"] = management;
-        }
-        if let Some(admin) = opts.wireguard_admin {
-            cfg["wireguardAdmin"] = admin;
         }
         if let Some(m) = &opts.max_body_bytes {
             cfg["maxBodyBytes"] = json!(m);
@@ -290,11 +197,7 @@ impl TestServer {
             .arg("--config")
             .arg(&cfg_path)
             .arg("serve")
-            .env("FREESIDE_SPLASH_RUNTIME_DIR", &runtime_dir)
-            .env("FREESIDE_WIREGUARD_HELPER_SOCKET", &helper_socket);
-        if let Some(tools) = &opts.tools_dir {
-            child_cmd.env("FREESIDE_TOOLS_DIR", tools);
-        }
+            .env("FREESIDE_SPLASH_RUNTIME_DIR", &runtime_dir);
         let child = child_cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -305,8 +208,12 @@ impl TestServer {
             .build()
             .unwrap();
         let base = format!("http://127.0.0.1:{listen_port}");
-        let wg_enabled = cfg["wireguard"]["enabled"].as_bool().unwrap_or(false);
-        let wg_base = wg_enabled.then_some(format!("http://127.0.0.1:{wg_port}"));
+        let tunnel_enabled = cfg
+            .get("tunnel")
+            .and_then(|value| value.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tunnel_base = tunnel_enabled.then_some(format!("http://127.0.0.1:{tunnel_port}"));
         let management_enabled = cfg
             .get("management")
             .and_then(|value| value.get("bind"))
@@ -317,10 +224,9 @@ impl TestServer {
         let mut srv = Self {
             child,
             base,
-            wg_base,
+            tunnel_base,
             management_base,
             event_log: event_log_path,
-            _helper: helper,
             _dir: dir,
             client,
             management_token: String::new(),
@@ -826,94 +732,80 @@ async fn body_too_large() {
 }
 
 #[tokio::test]
-async fn wireguard_allowlist_denies_unlisted_sources() {
-    let opts = Options {
-        wireguard: Some(json!({
+async fn tunnel_listener_denies_unlisted_sources() {
+    let srv = TestServer::start(Options {
+        tunnel: Some(json!({
             "enabled": true,
-            "allowedCidrs": ["10.77.0.0/24"]
+            "allowedCidrs": ["192.0.2.0/24"]
         })),
         ..Default::default()
-    };
-    let srv = TestServer::start(opts).await;
-    let wg = srv.wg_base.clone().unwrap();
+    })
+    .await;
+    let tunnel = srv.tunnel_base.clone().unwrap();
     let res = srv
         .client()
-        .get(format!("{wg}/health"))
+        .get(format!("{tunnel}/health"))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 403);
-    let res = srv
+    let local = srv
         .client()
         .get(format!("{}/health", srv.base))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200);
+    assert_eq!(local.status(), 200);
 }
 
 #[tokio::test]
-async fn wireguard_allowlist_allows_listed_source() {
-    let opts = Options {
-        wireguard: Some(json!({
+async fn tunnel_listener_allows_listed_sources_and_requires_admin_token() {
+    let srv = TestServer::start(Options {
+        tunnel: Some(json!({
             "enabled": true,
             "allowedCidrs": ["127.0.0.0/8"]
         })),
         ..Default::default()
-    };
-    let srv = TestServer::start(opts).await;
-    let wg = srv.wg_base.clone().unwrap();
-    let res = srv
+    })
+    .await;
+    let tunnel = srv.tunnel_base.clone().unwrap();
+    let health = srv
         .client()
-        .get(format!("{wg}/health"))
+        .get(format!("{tunnel}/health"))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200);
-    let res = srv
+    assert_eq!(health.status(), 200);
+    let models = srv
         .client()
-        .get(format!("{wg}/v1/models"))
+        .get(format!("{tunnel}/v1/models"))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200);
-    let res = srv
+    assert_eq!(models.status(), 200);
+
+    let missing_auth = srv
         .client()
-        .post(format!("{wg}/v1/admin/models/Model-A/download"))
+        .get(format!("{tunnel}/v1/admin/models"))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 401);
-    let res = srv
-        .admin_on(
-            &wg,
-            reqwest::Method::POST,
-            "/v1/admin/models/Model-A/download",
-        )
+    assert_eq!(missing_auth.status(), 401);
+    let authorized = srv
+        .admin_on(&tunnel, reqwest::Method::GET, "/v1/admin/models")
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 202);
-    let res = srv
-        .admin_on(
-            &wg,
-            reqwest::Method::DELETE,
-            "/v1/admin/models/Model-A/download",
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 202);
-    let status: Value = srv
+    assert_eq!(authorized.status(), 200);
+
+    let ddns_control = srv
         .client()
-        .get(format!("{wg}/status?format=json"))
+        .post(format!("{tunnel}/v1/proxy/ddns/check"))
+        .header("x-freeside-action", "ddns-check")
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(status["proxy"]["controlEnabled"], true);
+    assert_eq!(ddns_control.status(), 403);
 }
 
 #[tokio::test]
@@ -1068,18 +960,10 @@ async fn dependencies_api_reports_splash_and_models() {
     assert!(status["dependencies"]["splash"]["supported"].is_boolean());
 }
 
-fn isolated_helper_socket() -> (TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("missing-helper.sock");
-    (dir, socket)
-}
-
 fn run_freeside(args: &[&str], stdin: Option<&str>) -> std::process::Output {
-    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let mut command = Command::new(env!("CARGO_BIN_EXE_freeside"));
     command
         .args(args)
-        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -1315,41 +1199,6 @@ async fn ddns_config_direct_edit_validates_and_reloads_via_sighup() {
         .unwrap();
     assert_eq!(still["domain"], "other.example");
     std::fs::write(&config_path, previous).unwrap();
-}
-
-#[tokio::test]
-async fn ddns_control_endpoints_are_local_listener_only() {
-    let srv = TestServer::start(Options {
-        wireguard: Some(json!({
-            "enabled": true,
-            "allowedCidrs": ["127.0.0.0/8"],
-            "peers": []
-        })),
-        ..Default::default()
-    })
-    .await;
-    let wg = srv.wg_base.clone().unwrap();
-    for (path, action) in [
-        ("/v1/proxy/ddns/check", "ddns-check"),
-        ("/v1/proxy/ddns/update", "ddns-update"),
-    ] {
-        let remote = srv
-            .client()
-            .post(format!("{wg}{path}"))
-            .header("x-freeside-action", action)
-            .json(&json!({"force": true}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(remote.status(), 403);
-        let body: Value = remote.json().await.unwrap();
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("local listener")
-        );
-    }
 }
 
 fn assert_generated_bearer(value: &str) {
@@ -2497,12 +2346,10 @@ async fn idle_shutdown_is_bounded_and_removes_state() {
 #[tokio::test]
 async fn second_instance_on_the_same_config_exits_without_touching_the_running_core() {
     let srv = TestServer::start(Options::default()).await;
-    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(srv.config_path())
         .arg("serve")
-        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .expect("second freeside instance should run and exit");
     assert!(!output.status.success());
@@ -2525,671 +2372,6 @@ async fn second_instance_on_the_same_config_exits_without_touching_the_running_c
 }
 
 #[tokio::test]
-async fn wireguard_peer_api_creates_rotates_shows_qr_and_removes_peers() {
-    let srv = TestServer::start(Options {
-        wireguard: Some(json!({
-            "enabled": false,
-            "endpoint": "freeside.example.com:51820",
-            "listenPort": 51820,
-            "serverAddress": "10.77.0.1/24",
-            "presharedKey": true,
-            "peers": []
-        })),
-        ..Default::default()
-    })
-    .await;
-
-    let empty: Value = srv
-        .client()
-        .get(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(empty["peers"].as_array().unwrap().len(), 0);
-    assert_eq!(empty["endpoint"], "freeside.example.com:51820");
-
-    let create_body = json!({"name": "iphone", "note": "Example device"});
-    let missing_action = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .json(&create_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing_action.status(), 403);
-    let wrong_action = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .header("x-freeside-action", "switch")
-        .json(&create_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong_action.status(), 403);
-
-    let created = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .header("x-freeside-action", "wireguard-peer-create")
-        .json(&create_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), 201);
-    let created: Value = created.json().await.unwrap();
-    assert_eq!(created["peer"]["name"], "iphone");
-    assert_eq!(created["peer"]["allowedIps"][0], "10.77.0.2/32");
-    assert_eq!(created["peer"]["presharedKeySet"], true);
-    assert_eq!(created["peer"]["hasStoredPrivateKey"], true);
-    assert_eq!(created["peer"]["note"], "Example device");
-    assert_eq!(created["profile"]["format"], "freeside-tunnel");
-    assert_eq!(created["profile"]["version"], 1);
-    assert_eq!(
-        created["profile"]["server"]["endpoint"],
-        "freeside.example.com:51820"
-    );
-    assert_eq!(
-        created["profile"]["server"]["allowedIps"][0],
-        "10.77.0.0/24"
-    );
-    assert_eq!(created["profile"]["peer"]["address"], "10.77.0.2/32");
-    assert_eq!(created["profile"]["peer"]["mtu"], 1420);
-    assert_eq!(created["profile"]["peer"]["keepalive"], 25);
-    assert_eq!(
-        created["profile"]["api"]["baseUrl"],
-        "http://10.77.0.1:8080/v1"
-    );
-    let private_key = created["profile"]["peer"]["privateKey"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let public_key = created["peer"]["publicKey"].as_str().unwrap().to_string();
-    let conf = created["conf"].as_str().unwrap().to_string();
-    assert!(conf.contains("[Interface]"));
-    assert!(conf.contains(&format!("PrivateKey = {private_key}")));
-    assert!(conf.contains("[Peer]"));
-    assert!(conf.contains(&format!(
-        "PublicKey = {}",
-        created["profile"]["server"]["publicKey"].as_str().unwrap()
-    )));
-
-    // The server-managed peer file keeps public/PSK data, never the private
-    // key; config.json stays untouched by the server.
-    let config_text = std::fs::read_to_string(srv.config_path()).unwrap();
-    assert!(!config_text.contains(&public_key));
-    assert!(!config_text.contains(&private_key));
-    let peers_path = srv._dir.path().join("wireguard-peers.json");
-    let peers_text = std::fs::read_to_string(&peers_path).unwrap();
-    assert!(peers_text.contains(&public_key));
-    assert!(!peers_text.contains(&private_key));
-    let peers: Value = serde_json::from_str(&peers_text).unwrap();
-    assert_eq!(peers["peers"][0]["name"], "iphone");
-    assert!(peers["peers"][0].get("privateKey").is_none());
-    assert!(peers["peers"][0].get("presharedKey").is_some());
-    assert_eq!(
-        std::fs::metadata(&peers_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let state_path = srv._dir.path().join("wireguard.json");
-    assert!(std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777 == 0o600);
-    assert!(
-        std::fs::read_to_string(&state_path)
-            .unwrap()
-            .contains(&private_key)
-    );
-
-    let duplicate = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .header("x-freeside-action", "wireguard-peer-create")
-        .json(&create_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(duplicate.status(), 409);
-    assert_eq!(
-        duplicate.json::<Value>().await.unwrap()["error"]["code"],
-        "peer_conflict"
-    );
-
-    let list = srv
-        .client()
-        .get(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(list.status(), 200);
-    let list_text = list.text().await.unwrap();
-    assert!(!list_text.contains(&private_key));
-    assert!(!list_text.contains("\"presharedKey\""));
-    let list: Value = serde_json::from_str(&list_text).unwrap();
-    assert_eq!(list["peers"][0]["name"], "iphone");
-
-    let qr_without_action = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers/iphone/qr", srv.base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(qr_without_action.status(), 403);
-    let qr = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers/iphone/qr", srv.base))
-        .header("x-freeside-action", "wireguard-peer-qr")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(qr.status(), 200);
-    assert_eq!(qr.headers().get("content-type").unwrap(), "image/png");
-    assert_eq!(qr.headers().get("cache-control").unwrap(), "no-store");
-    let png = qr.bytes().await.unwrap();
-    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert!(png.len() > 500);
-
-    let profile_without_action = srv
-        .client()
-        .post(format!(
-            "{}/v1/proxy/wireguard/peers/iphone/profile",
-            srv.base
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(profile_without_action.status(), 403);
-    let profile = srv
-        .client()
-        .post(format!(
-            "{}/v1/proxy/wireguard/peers/iphone/profile",
-            srv.base
-        ))
-        .header("x-freeside-action", "wireguard-peer-profile")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(profile.status(), 200);
-    let profile: Value = profile.json().await.unwrap();
-    assert_eq!(profile["format"], "freeside-tunnel");
-    assert_eq!(profile["peer"]["privateKey"], private_key);
-    assert_eq!(profile["peer"]["address"], "10.77.0.2/32");
-
-    let rotated = srv
-        .client()
-        .post(format!(
-            "{}/v1/proxy/wireguard/peers/iphone/rotate",
-            srv.base
-        ))
-        .header("x-freeside-action", "wireguard-peer-rotate")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rotated.status(), 200);
-    let rotated: Value = rotated.json().await.unwrap();
-    assert_ne!(rotated["peer"]["publicKey"], public_key);
-    assert_ne!(rotated["profile"]["peer"]["privateKey"], private_key);
-    assert!(rotated["conf"].as_str().unwrap().contains("PrivateKey = "));
-    let peers: Value =
-        serde_json::from_str(&std::fs::read_to_string(&peers_path).unwrap()).unwrap();
-    assert_eq!(peers["peers"][0]["publicKey"], rotated["peer"]["publicKey"]);
-
-    let delete_without_action = srv
-        .client()
-        .delete(format!("{}/v1/proxy/wireguard/peers/iphone", srv.base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(delete_without_action.status(), 403);
-    let deleted = srv
-        .client()
-        .delete(format!("{}/v1/proxy/wireguard/peers/iphone", srv.base))
-        .header("x-freeside-action", "wireguard-peer-delete")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deleted.status(), 200);
-    assert_eq!(deleted.json::<Value>().await.unwrap()["removed"], "iphone");
-    let peers: Value =
-        serde_json::from_str(&std::fs::read_to_string(&peers_path).unwrap()).unwrap();
-    assert!(peers["peers"].as_array().unwrap().is_empty());
-    let missing = srv
-        .client()
-        .delete(format!("{}/v1/proxy/wireguard/peers/iphone", srv.base))
-        .header("x-freeside-action", "wireguard-peer-delete")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), 404);
-    assert_eq!(
-        missing.json::<Value>().await.unwrap()["error"]["code"],
-        "peer_not_found"
-    );
-}
-
-#[tokio::test]
-async fn wireguard_enrolment_is_never_exposed_on_the_wireguard_listener() {
-    let srv = TestServer::start(Options {
-        wireguard: Some(json!({
-            "enabled": true,
-            "allowedCidrs": ["127.0.0.0/8"],
-            "endpoint": "freeside.example.com:51820",
-            "peers": []
-        })),
-        ..Default::default()
-    })
-    .await;
-    let wg = srv.wg_base.clone().unwrap();
-    let list = srv
-        .client()
-        .get(format!("{wg}/v1/proxy/wireguard/peers"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(list.status(), 200);
-    let create = srv
-        .client()
-        .post(format!("{wg}/v1/proxy/wireguard/peers"))
-        .header("x-freeside-action", "wireguard-peer-create")
-        .json(&json!({"name": "iphone"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create.status(), 403);
-    assert!(
-        create.json::<Value>().await.unwrap()["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("local listener")
-    );
-
-    // Local listener can still create; QR/rotate are local-only too.
-    let local = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .header("x-freeside-action", "wireguard-peer-create")
-        .json(&json!({"name": "iphone"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(local.status(), 201);
-    let remote_qr = srv
-        .client()
-        .post(format!("{wg}/v1/proxy/wireguard/peers/iphone/qr"))
-        .header("x-freeside-action", "wireguard-peer-qr")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(remote_qr.status(), 403);
-    let remote_rotate = srv
-        .client()
-        .post(format!("{wg}/v1/proxy/wireguard/peers/iphone/rotate"))
-        .header("x-freeside-action", "wireguard-peer-rotate")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(remote_rotate.status(), 403);
-    let remote_delete = srv
-        .client()
-        .delete(format!("{wg}/v1/proxy/wireguard/peers/iphone"))
-        .header("x-freeside-action", "wireguard-peer-delete")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(remote_delete.status(), 403);
-}
-
-#[tokio::test]
-async fn wireguard_config_direct_edit_validates_with_managed_peers() {
-    let srv = TestServer::start(Options {
-        wireguard: Some(json!({
-            "enabled": false,
-            "endpoint": "old.example.com:51820",
-            "peers": []
-        })),
-        ..Default::default()
-    })
-    .await;
-    let created = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .header("x-freeside-action", "wireguard-peer-create")
-        .json(&json!({"name": "iphone"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), 201);
-    let peers_path = srv._dir.path().join("wireguard-peers.json");
-    assert!(peers_path.is_file());
-
-    let config: Value = srv
-        .client()
-        .get(format!("{}/v1/proxy/wireguard/config", srv.base))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(config["serverAddress"], "10.77.0.1/24");
-
-    // Host-level WireGuard settings are not writable through HTTP anymore.
-    let update = json!({
-        "enabled": false,
-        "bind": "0.0.0.0",
-        "port": 8099,
-        "allowedCidrs": ["10.77.0.0/24"],
-        "interface": "utun8",
-        "listenPort": 51999,
-        "serverAddress": "10.77.0.1/24",
-        "endpoint": "new.example.com",
-        "presharedKey": false,
-        "wireguardAdminEnabled": true
-    });
-    for headers in [None, Some(("x-freeside-action", "wireguard-config"))] {
-        let mut req = srv
-            .client()
-            .post(format!("{}/v1/proxy/wireguard/config", srv.base))
-            .json(&update);
-        if let Some((name, value)) = headers {
-            req = req.header(name, value);
-        }
-        let response = req.send().await.unwrap();
-        assert_eq!(response.status(), 404);
-    }
-
-    let config_path = srv.config_path();
-    let config_arg = config_path.to_string_lossy().to_string();
-    edit_config_file(&config_path, |root| {
-        let wg = root.get_mut("wireguard").unwrap().as_object_mut().unwrap();
-        wg.insert("enabled".into(), json!(false));
-        wg.insert("bind".into(), json!("0.0.0.0"));
-        wg.insert("port".into(), json!(8099));
-        wg.insert("allowedCidrs".into(), json!(["10.77.0.0/24"]));
-        wg.insert("interface".into(), json!("utun8"));
-        wg.insert("listenPort".into(), json!(51999));
-        wg.insert("serverAddress".into(), json!("10.77.0.1/24"));
-        wg.insert("endpoint".into(), json!("new.example.com"));
-        wg.insert("presharedKey".into(), json!(false));
-        root.insert("wireguardAdmin".into(), json!({"enabled": true}));
-    });
-
-    let validated = run_freeside(&["--config", &config_arg, "config", "validate"], None);
-    assert!(
-        validated.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&validated.stderr)
-    );
-
-    let saved: Value = srv
-        .client()
-        .get(format!("{}/v1/proxy/wireguard/config", srv.base))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(saved["interface"], "utun8");
-    assert_eq!(saved["listenPort"], 51999);
-    assert_eq!(saved["allowedCidrs"][0], "10.77.0.0/24");
-    assert_eq!(saved["effectiveEndpoint"], "new.example.com:51999");
-    assert_eq!(saved["presharedKey"], false);
-    assert_eq!(saved["wireguardAdminEnabled"], true);
-
-    // config.json keeps the model config and was not rewritten with peers.
-    let config: Value =
-        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    assert_eq!(config["wireguard"]["peers"], json!([]));
-    assert!(config["models"].as_array().is_some_and(|m| !m.is_empty()));
-
-    // Changing the tunnel subnet would invalidate the managed peer; config
-    // validation checks config.json together with wireguard-peers.json.
-    edit_config_file(&config_path, |root| {
-        root.get_mut("wireguard")
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .insert("serverAddress".into(), json!("10.88.0.1/24"));
-    });
-    let invalid = run_freeside(&["--config", &config_arg, "config", "validate"], None);
-    assert!(!invalid.status.success());
-    let stderr = String::from_utf8_lossy(&invalid.stderr);
-    assert!(
-        stderr.contains("wireguard-peers.json"),
-        "unexpected stderr: {stderr}"
-    );
-    let config: Value =
-        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    assert_eq!(config["wireguard"]["serverAddress"], "10.88.0.1/24");
-    // Peers remain intact in their managed file.
-    assert_eq!(
-        serde_json::from_str::<Value>(&std::fs::read_to_string(&peers_path).unwrap()).unwrap()["peers"]
-            [0]["name"],
-        "iphone"
-    );
-}
-
-#[tokio::test]
-async fn legacy_config_peers_are_migrated_to_the_managed_peer_file() {
-    // Generate a valid public key via a first temporary server.
-    let seed = TestServer::start(Options {
-        wireguard: Some(json!({
-            "enabled": false,
-            "endpoint": "freeside.example.com:51820",
-            "peers": []
-        })),
-        ..Default::default()
-    })
-    .await;
-    let created: Value = seed
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers", seed.base))
-        .header("x-freeside-action", "wireguard-peer-create")
-        .json(&json!({"name": "legacy"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let public_key = created["peer"]["publicKey"].as_str().unwrap().to_string();
-
-    let srv = TestServer::start(Options {
-        wireguard: Some(json!({
-            "enabled": false,
-            "endpoint": "freeside.example.com:51820",
-            "peers": [{
-                "name": "legacy",
-                "publicKey": public_key,
-                "allowedIps": ["10.77.0.5/32"],
-                "note": "from config.json"
-            }]
-        })),
-        ..Default::default()
-    })
-    .await;
-    let peers_path = srv._dir.path().join("wireguard-peers.json");
-    assert!(peers_path.is_file());
-    let stored: Value =
-        serde_json::from_str(&std::fs::read_to_string(&peers_path).unwrap()).unwrap();
-    assert_eq!(stored["peers"][0]["name"], "legacy");
-    assert_eq!(
-        std::fs::metadata(&peers_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let list: Value = srv
-        .client()
-        .get(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(list["peers"][0]["name"], "legacy");
-    // config.json still contains the legacy entry (server never writes it),
-    // but the managed file is authoritative and reload/validate use it.
-    let config: Value =
-        serde_json::from_str(&std::fs::read_to_string(srv.config_path()).unwrap()).unwrap();
-    assert_eq!(config["wireguard"]["peers"][0]["name"], "legacy");
-}
-
-#[tokio::test]
-async fn wireguard_status_and_doctor_read_only_probe() {
-    let tools = tempfile::tempdir().unwrap();
-    let dump_path = tools.path().join("dump.txt");
-    std::fs::write(&dump_path, "").unwrap();
-    let wg_script = tools.path().join("wg");
-    std::fs::write(
-        &wg_script,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'wireguard-tools v1.0.20210914'; exit 0; fi\ncat '{}'\n",
-            dump_path.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wg_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let wireguard_go = tools.path().join("wireguard-go");
-    std::fs::write(&wireguard_go, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&wireguard_go, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let srv = TestServer::start(Options {
-        wireguard: Some(json!({
-            "enabled": false,
-            "endpoint": "freeside.example.com:51820",
-            "peers": []
-        })),
-        wireguard_admin: Some(json!({
-            "enabled": true
-        })),
-        tools_dir: Some(tools.path().to_path_buf()),
-        ..Default::default()
-    })
-    .await;
-
-    let initial: Value = srv
-        .client()
-        .get(format!("{}/wireguard/status", srv.base))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(initial["status"], "ok");
-    assert_eq!(initial["available"], true);
-    assert_eq!(initial["running"], false);
-    assert_eq!(initial["interface"], "utun7");
-    assert_eq!(initial["listenPort"], 51820);
-
-    let created = srv
-        .client()
-        .post(format!("{}/v1/proxy/wireguard/peers", srv.base))
-        .header("x-freeside-action", "wireguard-peer-create")
-        .json(&json!({"name": "iphone"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    let public_key = created["peer"]["publicKey"].as_str().unwrap();
-    let secret_private = "wg-server-private-must-not-leak";
-    let secret_psk = "wg-preshared-must-not-leak";
-    std::fs::write(
-        &dump_path,
-        format!(
-            "utun7\t{secret_private}\tserver-public-key\t51820\toff\n\
-             utun7\t{public_key}\t{secret_psk}\t203.0.113.9:51820\t10.77.0.2/32\t1700000100\t4096\t8192\t25\n"
-        ),
-    )
-    .unwrap();
-    let status = srv
-        .client()
-        .get(format!("{}/wireguard/status", srv.base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(status.status(), 200);
-    let status_text = status.text().await.unwrap();
-    assert!(!status_text.contains(secret_private));
-    assert!(!status_text.contains(secret_psk));
-    assert!(!status_text.contains("privateKey"));
-    let status: Value = serde_json::from_str(&status_text).unwrap();
-    assert_eq!(status["running"], true);
-    assert_eq!(status["interfaces"][0]["name"], "utun7");
-    assert_eq!(status["peers"][0]["name"], "iphone");
-    assert_eq!(
-        status["peers"][0]["runtime"]["endpoint"],
-        "203.0.113.9:51820"
-    );
-    assert_eq!(status["peers"][0]["runtime"]["latestHandshake"], 1700000100);
-    assert_eq!(status["peers"][0]["runtime"]["transferRx"], 4096);
-    assert_eq!(status["peers"][0]["runtime"]["transferTx"], 8192);
-    assert_eq!(status["peers"][0]["runtime"]["presharedKeySet"], true);
-
-    // doctor probes wg and wireguard-go; Splash is intentionally missing here,
-    // so only inspect the WireGuard checks (the command may exit non-zero).
-    let config_path = tools.path().join("doctor-config.json");
-    let free = free_port();
-    std::fs::write(
-        &config_path,
-        serde_json::to_vec_pretty(&json!({
-            "listen": {"port": free},
-            "splash": {
-                "command": "missing-splash",
-                "port": 1,
-                "logFile": null,
-                "stateFile": tools.path().join("state.json")
-            },
-            "models": [{"name": "A", "id": "owner/A"}],
-            "wireguard": {"enabled": false, "endpoint": "freeside.example.com:51820"},
-            "wireguardAdmin": {"enabled": true}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let (_helper_dir, helper_socket) = isolated_helper_socket();
-    let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
-        .arg("--config")
-        .arg(&config_path)
-        .args(["doctor", "--format", "json"])
-        .env("FREESIDE_TOOLS_DIR", tools.path())
-        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
-        .output()
-        .unwrap();
-    let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
-    let checks = doctor["checks"].as_array().unwrap();
-    let check = |name: &str| {
-        checks
-            .iter()
-            .find(|c| c["name"] == name)
-            .unwrap_or_else(|| panic!("missing check {name}: {checks:?}"))
-    };
-    assert_eq!(check("wireguard-wg")["ok"], true);
-    assert!(
-        check("wireguard-wg")["detail"]
-            .as_str()
-            .unwrap()
-            .contains("wireguard-tools")
-    );
-    assert_eq!(check("wireguard-go")["ok"], true);
-    assert!(
-        check("wireguard-helper")["detail"]
-            .as_str()
-            .unwrap()
-            .contains("WireGuard helper")
-    );
-    assert_eq!(doctor["wireguardAdmin"]["enabled"], true);
-    assert!(
-        checks.iter().all(|c| c["name"] != "splash-api-key"),
-        "removed splash-api-key check must not appear: {checks:?}"
-    );
-    assert!(doctor["splash"].get("apiKeySet").is_none());
-}
-
-#[tokio::test]
 async fn doctor_does_not_create_log_directory_when_log_file_is_null() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -3204,19 +2386,16 @@ async fn doctor_does_not_create_log_directory_when_log_file_is_null() {
                 "logFile": null,
                 "stateFile": dir.path().join("state.json")
             },
-            "models": [{"name": "A", "id": "owner/A"}],
-            "wireguard": {"enabled": false}
+            "models": [{"name": "A", "id": "owner/A"}]
         }))
         .unwrap(),
     )
     .unwrap();
-    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
         .env("HOME", home.path())
-        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .unwrap();
     let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
@@ -3251,19 +2430,16 @@ async fn doctor_recommends_valid_deps_install_command_when_splash_missing() {
             "dependencies": {
                 "splashDir": dir.path().join("missing-splash-payloads")
             },
-            "models": [{"name": "A", "id": "owner/A"}],
-            "wireguard": {"enabled": false}
+            "models": [{"name": "A", "id": "owner/A"}]
         }))
         .unwrap(),
     )
     .unwrap();
-    let (_helper_dir, helper_socket) = isolated_helper_socket();
     let output = Command::new(env!("CARGO_BIN_EXE_freeside"))
         .arg("--config")
         .arg(&config_path)
         .args(["doctor", "--format", "json"])
         .env("HOME", home.path())
-        .env("FREESIDE_WIREGUARD_HELPER_SOCKET", helper_socket)
         .output()
         .unwrap();
     let doctor: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON output");
@@ -3541,41 +2717,6 @@ async fn management_api_requires_bearer_and_removes_legacy_routes() {
         !log.contains(&srv.management_token),
         "token must not be logged"
     );
-}
-
-#[tokio::test]
-async fn wireguard_management_mutation_uses_bearer_auth() {
-    let srv = TestServer::start(Options {
-        wireguard: Some(json!({
-            "enabled": true,
-            "allowedCidrs": ["127.0.0.0/8"]
-        })),
-        ..Default::default()
-    })
-    .await;
-    let wg = srv.wg_base.clone().unwrap();
-
-    let missing = srv
-        .client()
-        .get(format!("{wg}/v1/admin/models"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), 401);
-    let catalog = srv
-        .admin_on(&wg, reqwest::Method::GET, "/v1/admin/models")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(catalog.status(), 200);
-
-    let added = srv
-        .admin_on(&wg, reqwest::Method::POST, "/v1/admin/models")
-        .json(&json!({"id": "owner/Remote-C", "name": "Remote-C"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(added.status(), 201);
 }
 
 #[tokio::test]

@@ -12,11 +12,8 @@ are managed, and what to observe when running the server.
 ├── state.json                     # PID/model of the running instance (0600)
 ├── stats.jsonl                    # request statistics (0600)
 ├── ddns.json                      # last reported DDNS IP (0600)
-├── wireguard.json                 # WireGuard server/peer keys (0600)
-├── wireguard-peers.json           # server-managed WireGuard peer metadata (0600)
 ├── freeside.lock                  # single-instance lock
 ├── .config.json.lock              # advisory lock for app config edits
-├── tools/                         # bundled wg + wireguard-go, licenses, VERSIONS
 └── runtime/
 │   └── splash/
 │       └── <version>/             # versioned payload
@@ -63,8 +60,7 @@ Installing and starting the local server are separate steps:
 **Installieren** (or **Aktualisieren** when a newer server version is
 available) prepares the local server for the logged-in user:
 
-1. Copy the core to `~/Library/Application Support/Freeside/freeside` and
-   the bundled WireGuard tools to `~/Library/Application Support/Freeside/tools/`.
+1. Copy the core to `~/Library/Application Support/Freeside/freeside`.
 2. Install or update the bundled Splash payload to
    `~/Library/Application Support/Freeside/runtime/splash/<version>/`.
 3. Write `~/Library/Application Support/Freeside/config.json` from the
@@ -183,8 +179,9 @@ The server runs as the **logged-in user**, as a LaunchAgent in the
 enable auto-login for the operator account.
 
 The local listener always binds to `127.0.0.1` (loopback); `listen.host` is
-not configurable. Remote clients connect through the optional WireGuard
-listener instead.
+not configurable. Remote clients can use the optional tunnel listener
+(`tunnel` section, reachable through a separate tunnel/VPN app such as
+WireGuard) or the optional management-only listener.
 
 ### Manual LaunchAgent setup
 
@@ -210,8 +207,9 @@ app or by `freeside service`, and it is not covered by the standard setup.
 - [ ] Operator account logged in (or auto-login enabled) for the server to run.
 - [ ] The server host has a stable network address if clients connect
       from outside the local network.
-- [ ] Firewall: allow the core binary; the WireGuard listener expects
-      allowlisted sources only.
+- [ ] Tunnel listener (if used): `tunnel.enabled`, bind address/port and
+      `allowedCidrs` configured; the tunnel app provides the interface.
+- [ ] Firewall: allow the core binary only on the intended interfaces.
 - [ ] Models present locally, or a download started from the status page.
 - [ ] `freeside deps doctor` clean.
 - [ ] Config file mode `0600`, secrets not in the config where avoidable

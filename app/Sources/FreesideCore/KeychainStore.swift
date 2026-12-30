@@ -21,12 +21,11 @@ public protocol SecretStore: Sendable {
     func delete(account: String) throws
 }
 
-/// Stores WireGuard profiles (including private/preshared keys) as generic
-/// passwords in the user's login Keychain.
+/// Stores secrets as generic passwords in the user's login Keychain.
 public struct KeychainSecretStore: SecretStore, Sendable {
     public let service: String
 
-    public init(service: String = "dev.freeside.wireguard-profile") {
+    public init(service: String = "dev.freeside.secrets") {
         self.service = service
     }
 
@@ -74,33 +73,7 @@ public struct KeychainSecretStore: SecretStore, Sendable {
     }
 }
 
-/// Stores canonical `freeside-tunnel` JSON profiles keyed by the remote
-/// profile UUID.
-public struct WireguardProfileStore: Sendable {
-    private let store: any SecretStore
-
-    public init(store: any SecretStore = KeychainSecretStore()) {
-        self.store = store
-    }
-
-    public func save(_ profile: TunnelProfile, for id: UUID) throws {
-        try profile.validate()
-        try store.save(try profile.encodedJSON(), account: id.uuidString)
-    }
-
-    public func load(for id: UUID) throws -> TunnelProfile? {
-        guard let data = try store.load(account: id.uuidString) else { return nil }
-        return try TunnelProfile.decode(fromJSON: String(decoding: data, as: UTF8.self))
-    }
-
-    public func delete(for id: UUID) throws {
-        try store.delete(account: id.uuidString)
-    }
-}
-
-/// Stores management API bearer tokens separately from WireGuard profiles.
-/// The account is the profile UUID, but a different Keychain service prevents
-/// overwriting the tunnel profile stored under the same account.
+/// Stores management API bearer tokens keyed by the profile UUID.
 public struct ManagementTokenStore: Sendable {
     private let store: any SecretStore
 

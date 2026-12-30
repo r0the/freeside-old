@@ -25,14 +25,6 @@
 | `GET /health` | `200` while Freeside is running (`status: "ok"`, includes the Freeside version and `ready`); `503` with `status: "shutting_down"` during shutdown. |
 | `GET /ready` | `200` only with a ready Splash instance (`status: "ready"`, `model`), otherwise `503` with the phase in `status`. |
 | `GET /`, `GET /status`, `GET /status/` | HTML status page in browsers or with `?format=html`; JSON otherwise (`?format=json`, invalid/missing `range` falls back to `all`; `?range=day\|week\|month\|all`). Includes the Freeside version and the `ddns` status section. |
-| `GET /wireguard/status` | Read-only `wg show all dump` status merged with configured peers (interface, handshakes, traffic; never private/preshared keys; `"status":"disabled"` when `wireguardAdmin.enabled` is false, degrades to `"status":"unavailable"` if `wg` fails). |
-| `GET /v1/proxy/wireguard/config` | Local listener only: saved WireGuard/remote-access configuration plus helper and tunnel status (read-only). |
-| `GET /v1/proxy/wireguard/peers` | Configured peers and tunnel endpoint without private or preshared keys. |
-| `POST /v1/proxy/wireguard/peers` | Requires `X-Freeside-Action: wireguard-peer-create` (local listener only); body `{"name":"…","note":"…","presharedKey":true}` (`name` required, `note`/`presharedKey` optional, `presharedKey` defaults to `wireguard.presharedKey`); creates keys/address and returns `201 Created` with `{peer, profile, conf}` (contains the private key). |
-| `POST /v1/proxy/wireguard/peers/{name}/profile` | Requires `X-Freeside-Action: wireguard-peer-profile` (local listener only); returns the peer's canonical `freeside-tunnel` v1 JSON profile (contains the private key). |
-| `POST /v1/proxy/wireguard/peers/{name}/qr` | Requires `X-Freeside-Action: wireguard-peer-qr` (local listener only); returns the peer profile as QR PNG (contains the private key). |
-| `POST /v1/proxy/wireguard/peers/{name}/rotate` | Requires `X-Freeside-Action: wireguard-peer-rotate` (local listener only); new keys and PSK (when enabled), returns updated `{peer, profile, conf}` (contains the private key). |
-| `DELETE /v1/proxy/wireguard/peers/{name}` | Requires `X-Freeside-Action: wireguard-peer-delete` (local listener only); removes the peer and returns `{"removed":"…"}`. |
 | `GET /v1/proxy/ddns` | DynDNS configuration and status as JSON (the token is never exposed: only `tokenSet`/`tokenSource` are returned). |
 | `POST /v1/proxy/ddns/check` | Local listener only; requires header `X-Freeside-Action: ddns-check`; fetches the current public IP and updates the status without updating DNS. |
 | `POST /v1/proxy/ddns/update` | Local listener only; requires header `X-Freeside-Action: ddns-update`; checks the IP and updates DNS when changed (`{"force":true}` sends regardless); returns `409 ddns_disabled` when DDNS is disabled. |
@@ -56,11 +48,15 @@ through `FREESIDE_MANAGEMENT_TOKEN`. It is never written to `config.json`, logs,
 or API responses. The CLI reads it internally; the macOS app uses the local
 state file or a separate Keychain entry for remote profiles.
 
-The API is available on the loopback listener, on allowlisted WireGuard sources,
-and on the optional management-only local-network listener. WireGuard CIDR
-allowlisting is an additional network boundary, not a substitute for the Bearer
-token. The former `/v1/proxy/models…`, `/v1/proxy/download…` and
-`/v1/proxy/switch` routes have been removed and return `404`. The OpenAI-compatible
+The API is available on the loopback listener, on the optional management-only
+local-network listener, and on the optional tunnel listener (`tunnel.enabled`)
+for clients reachable through an external tunnel/VPN. On the tunnel listener,
+requests from sources outside `tunnel.allowedCidrs` are rejected with `403`
+before routing; routes marked local-listener-only return `403` there as well.
+The tunnel itself (for example WireGuard) is managed by a separate app and is
+not created or configured by Freeside. The former `/v1/proxy/models…`,
+`/v1/proxy/download…` and `/v1/proxy/switch` routes have been removed and
+return `404`. The OpenAI-compatible
 `/v1/models` and inference routes are unchanged and do not use the management
 token.
 
@@ -72,25 +68,17 @@ and start again with `after=0`; `droppedLines` reports lines no longer retained
 by the server. The HTML status page and the macOS app use this paginated
 endpoint rather than reading log lines from the status response.
 
-On the WireGuard listener, requests from sources outside
-`wireguard.allowedCidrs` are rejected with `403` before routing; routes marked
-local-listener-only return `403` there as well.
-
 Host-level configuration is intentionally **not writable via HTTP**. The
-WireGuard listener/tunnel settings and the DynDNS configuration live in
-`config.json`, which the app (for the local profile) or an operator edits
-directly. The CLI only validates and signals a reload:
-`freeside --config PATH config validate` checks `config.json` together with
-the managed peer file, and `freeside --config PATH config reload` validates
-first, then sends `SIGHUP` to the running server (or reports that no server is
-running). The former `POST /v1/proxy/wireguard/config`
-and `POST /v1/proxy/ddns` endpoints do not exist (`404`). The server never
-writes `config.json`; WireGuard peers are stored in the server-managed
-`wireguard-peers.json`. A running server reads `config.json` only at startup
-and on `SIGHUP` (no polling): DDNS and tunnel state are applied on reload,
-while listener changes take effect after a server restart. See
-[configuration.md](configuration.md), [wireguard-server.md](wireguard-server.md)
-and [ddns.md](ddns.md).
+DynDNS configuration lives in `config.json`, which the app (for the local
+profile) or an operator edits directly. The CLI only validates and signals a
+reload: `freeside --config PATH config validate` checks `config.json`, and
+`freeside --config PATH config reload` validates first, then sends `SIGHUP` to
+the running server (or reports that no server is running). The former
+`POST /v1/proxy/ddns` endpoint does not exist (`404`). The server never
+writes `config.json`. A running server reads `config.json` only at startup
+and on `SIGHUP` (no polling): DDNS is applied on reload, while listener
+changes take effect after a server restart. See
+[configuration.md](configuration.md) and [ddns.md](ddns.md).
 
 Next to the management API, the inference API is deliberately limited to
 OpenAI routes; Anthropic routes (`/v1/messages*`) do not exist. Client request headers are filtered through an
@@ -106,9 +94,9 @@ key. Client `Authorization`,
 ## HTTPS
 
 HTTPS is not implemented in the current version. The server listens on HTTP
-on loopback, on the WireGuard listener and, when explicitly configured, on the
-management-only local-network listener. WireGuard provides encrypted transport
-for tunnel clients. A local-network HTTP listener does **not** provide TLS:
-use a trusted LAN and a Bearer token, or terminate TLS with a reverse proxy such
-as Caddy before exposing it to untrusted networks. For public access, terminate
-TLS with a reverse proxy or add native TLS support (for example with `rustls`).
+on loopback and, when explicitly configured, on the management-only
+local-network listener. A local-network HTTP listener does **not** provide
+TLS: use a trusted LAN and a Bearer token, or terminate TLS with a reverse
+proxy such as Caddy before exposing it to untrusted networks. For public
+access, terminate TLS with a reverse proxy or add native TLS support (for
+example with `rustls`).

@@ -16,9 +16,6 @@ mod shutdown;
 mod splash_output;
 mod stats;
 mod transform;
-mod tunnel;
-mod wireguard_admin;
-mod wireguard_helper;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -48,6 +45,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Start the proxy
     Serve,
@@ -77,115 +75,10 @@ enum Command {
         #[command(subcommand)]
         action: DepsCommand,
     },
-    /// Manage WireGuard-compatible tunnel peers and status
-    Wireguard {
-        #[command(subcommand)]
-        action: WireguardCommand,
-    },
     /// Manage the LaunchAgent (macOS)
     Service {
         #[command(subcommand)]
         action: ServiceCommand,
-    },
-    /// Privileged WireGuard tunnel helper (internal)
-    #[command(hide = true)]
-    WireguardHelper {
-        #[command(subcommand)]
-        action: WireguardHelperCommand,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum WireguardHelperCommand {
-    Install {
-        #[arg(long)]
-        client_uid: Option<u32>,
-        #[arg(long)]
-        elevated: bool,
-    },
-    Uninstall {
-        #[arg(long)]
-        elevated: bool,
-    },
-    Run {
-        #[arg(long)]
-        socket: PathBuf,
-        #[arg(long)]
-        allowed_uid: u32,
-        #[arg(long)]
-        tools_dir: PathBuf,
-    },
-    /// Read the helper's current tunnel status as JSON (internal)
-    Status,
-    /// Stop only the server tunnel (internal)
-    StopServer,
-    /// Apply a client tunnel request from JSON on stdin (internal)
-    ClientApply,
-    /// Stop a client tunnel (internal)
-    ClientStop {
-        #[arg(long)]
-        id: String,
-    },
-    /// Show a client tunnel's status as JSON (internal)
-    ClientStatus {
-        #[arg(long)]
-        id: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum WireguardCommand {
-    /// Show interface, peers, handshakes and traffic (read-only)
-    Status {
-        /// Print the status as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Manage tunnel peers
-    Peer {
-        #[command(subcommand)]
-        action: WireguardPeerCommand,
-    },
-    /// Print the server's wg setconf configuration (contains the server key)
-    ServerConfig {
-        /// Write the configuration to a 0600 file instead of stdout
-        #[arg(long, value_name = "PATH")]
-        output: Option<PathBuf>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum WireguardPeerCommand {
-    /// List configured peers (never shows private or preshared keys)
-    List,
-    /// Create a peer and print its WireGuard client configuration
-    Add {
-        /// Peer name (letters, digits, '-', '_', '.')
-        name: String,
-        /// Optional note (e.g. whose device this is)
-        #[arg(long)]
-        note: Option<String>,
-        /// Force a preshared key for this peer
-        #[arg(long, conflicts_with = "no_psk")]
-        psk: bool,
-        /// Do not use a preshared key for this peer
-        #[arg(long)]
-        no_psk: bool,
-    },
-    /// Rotate a peer's keys and print its new configuration
-    Rotate { name: String },
-    /// Remove a peer
-    Remove { name: String },
-    /// Show a peer's `.conf` (contains the private key)
-    Conf { name: String },
-    /// Show a peer's canonical `freeside-tunnel` JSON profile (contains the private key)
-    Profile { name: String },
-    /// Show a peer's profile as a QR code (PNG with --output, terminal otherwise)
-    Qr {
-        name: String,
-        /// Write a PNG QR code (mode 0600)
-        #[arg(long, value_name = "PATH")]
-        output: Option<PathBuf>,
     },
 }
 
@@ -203,7 +96,7 @@ enum DdnsCommand {
 
 #[derive(Subcommand, Debug)]
 enum ConfigCommand {
-    /// Validate config.json together with the managed peer data
+    /// Validate the configuration file
     Validate,
     /// Validate, then send SIGHUP to the running server to reload hot settings
     Reload,
@@ -385,54 +278,8 @@ fn main() {
             .context("Starting Tokio runtime")
             .and_then(|rt| rt.block_on(models_command(config_path, action))),
         Command::Deps { action } => deps(config_path, action),
-        Command::Wireguard { action } => tokio::runtime::Runtime::new()
-            .context("Starting Tokio runtime")
-            .and_then(|rt| rt.block_on(wireguard_command(config_path, action))),
         Command::Doctor { format } => doctor(config_path, format),
         Command::Service { action } => service(config_path, action),
-        Command::WireguardHelper { action } => match action {
-            WireguardHelperCommand::Install {
-                client_uid,
-                elevated,
-            } => wireguard_helper::install_helper(client_uid, elevated),
-            WireguardHelperCommand::Uninstall { elevated } => {
-                wireguard_helper::uninstall_helper(elevated)
-            }
-            WireguardHelperCommand::Run {
-                socket,
-                allowed_uid,
-                tools_dir,
-            } => wireguard_helper::run_helper(socket, allowed_uid, tools_dir),
-            WireguardHelperCommand::Status => (|| -> Result<()> {
-                let value = wireguard_helper::helper_overall_status()?;
-                println!("{}", serde_json::to_string(&value)?);
-                Ok(())
-            })(),
-            WireguardHelperCommand::StopServer => (|| -> Result<()> {
-                let value = wireguard_helper::stop_tunnel()?;
-                println!("{}", serde_json::to_string(&value)?);
-                Ok(())
-            })(),
-            WireguardHelperCommand::ClientApply => (|| -> Result<()> {
-                let mut input = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
-                let request: wireguard_helper::ClientTunnelRequest =
-                    serde_json::from_str(&input).context("invalid client tunnel JSON")?;
-                let value = wireguard_helper::client_apply(&request)?;
-                println!("{}", serde_json::to_string(&value)?);
-                Ok(())
-            })(),
-            WireguardHelperCommand::ClientStop { id } => (|| -> Result<()> {
-                let value = wireguard_helper::client_stop(&id)?;
-                println!("{}", serde_json::to_string(&value)?);
-                Ok(())
-            })(),
-            WireguardHelperCommand::ClientStatus { id } => (|| -> Result<()> {
-                let value = wireguard_helper::client_status(&id)?;
-                println!("{}", serde_json::to_string(&value)?);
-                Ok(())
-            })(),
-        },
     };
     if let Err(err) = result {
         eprintln!("Error: {err:#}");
@@ -482,27 +329,12 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         .await
         .map_err(|err| anyhow::anyhow!("DDNS initialization task failed: {err}"))?;
     ddns.spawn(manager.subscribe_shutdown());
-    let wg_cfg = cfg.clone();
-    let wg_logger = logger.clone();
-    let wireguard_service = tokio::task::spawn_blocking(move || {
-        tunnel::WireguardService::from_config(&wg_cfg, wg_logger)
-    })
-    .await
-    .map_err(|err| anyhow::anyhow!("WireGuard initialization task failed: {err}"))??;
     spawn_config_reloader(
         config_path.clone(),
         ddns.clone(),
-        wireguard_service.clone(),
         logger.clone(),
         manager.subscribe_shutdown(),
     );
-    if let Err(err) = wireguard_service.sync_helper().await {
-        logger.warn(
-            "wireguard.helper_sync",
-            &format!("Tunnel helper not applied: {err}"),
-            serde_json::Map::new(),
-        );
-    }
 
     let local_addr = format!("{LOCAL_LISTEN_HOST}:{}", cfg.listen.port);
     let local_listener = TcpListener::bind(&local_addr)
@@ -513,20 +345,20 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         &format!("Listening locally on {local_addr}"),
     );
 
-    let mut wg_listener = None;
-    if cfg.wireguard.enabled {
-        let wg_addr = format!("{}:{}", cfg.wireguard.bind, cfg.wireguard.port);
-        let listener = TcpListener::bind(&wg_addr)
+    let mut tunnel_listener = None;
+    if cfg.tunnel.enabled {
+        let tunnel_addr = format!("{}:{}", cfg.tunnel.bind, cfg.tunnel.port);
+        let listener = TcpListener::bind(&tunnel_addr)
             .await
-            .with_context(|| format!("Could not bind WireGuard listener {wg_addr}"))?;
+            .with_context(|| format!("Could not bind tunnel listener {tunnel_addr}"))?;
         logger.info(
             "proxy.listen",
             &format!(
-                "Listening for WireGuard on {wg_addr} (allowlist: {} CIDRs)",
-                cfg.wireguard.allowed.len()
+                "Listening for tunnel clients on {tunnel_addr} (allowlist: {} CIDRs)",
+                cfg.tunnel.allowed.len()
             ),
         );
-        wg_listener = Some(listener);
+        tunnel_listener = Some(listener);
     }
 
     // A separate listener is used for explicit local-network access. It is
@@ -548,24 +380,22 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     let local_state = Arc::new(http::AppState {
         manager: manager.clone(),
         ddns: ddns.clone(),
-        wireguard: wireguard_service.clone(),
         management_auth: management_auth.clone(),
         require_allowlist: false,
         allow_control: true,
         management_only: false,
     });
     let local_router = http::build_router(local_state);
-    let wg_router = if wg_listener.is_some() {
-        let wg_state = Arc::new(http::AppState {
+    let tunnel_router = if tunnel_listener.is_some() {
+        let tunnel_state = Arc::new(http::AppState {
             manager: manager.clone(),
             ddns: ddns.clone(),
-            wireguard: wireguard_service.clone(),
             management_auth: management_auth.clone(),
             require_allowlist: true,
             allow_control: true,
             management_only: false,
         });
-        Some(http::build_router(wg_state))
+        Some(http::build_router(tunnel_state))
     } else {
         None
     };
@@ -573,7 +403,6 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         let management_state = Arc::new(http::AppState {
             manager: manager.clone(),
             ddns: ddns.clone(),
-            wireguard: wireguard_service.clone(),
             management_auth: management_auth.clone(),
             require_allowlist: false,
             allow_control: true,
@@ -586,7 +415,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
 
     let (tx, rx) = watch::channel(false);
     let local_task = tokio::spawn(serve_listener(local_listener, local_router, rx.clone()));
-    let wg_task = match (wg_listener, wg_router) {
+    let tunnel_task = match (tunnel_listener, tunnel_router) {
         (Some(listener), Some(router)) => {
             let rx2 = rx.clone();
             Some(tokio::spawn(serve_listener(listener, router, rx2)))
@@ -617,11 +446,11 @@ async fn serve(config_path: PathBuf) -> Result<()> {
 
     let grace = Duration::from_millis(cfg.shutdown.grace_ms);
     let local_abort = local_task.abort_handle();
-    let wg_abort = wg_task.as_ref().map(|task| task.abort_handle());
+    let tunnel_abort = tunnel_task.as_ref().map(|task| task.abort_handle());
     let management_abort = management_task.as_ref().map(|task| task.abort_handle());
     let mut join_fut = Box::pin(async move {
         let local_result = local_task.await;
-        let wg_result = match wg_task {
+        let tunnel_result = match tunnel_task {
             Some(task) => Some(task.await),
             None => None,
         };
@@ -629,7 +458,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
             Some(task) => Some(task.await),
             None => None,
         };
-        (local_result, wg_result, management_result)
+        (local_result, tunnel_result, management_result)
     });
 
     let mut listener_timeout = false;
@@ -649,7 +478,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
                 Ok(result) => Some(result),
                 Err(_) => {
                     local_abort.abort();
-                    if let Some(abort) = wg_abort {
+                    if let Some(abort) = tunnel_abort {
                         abort.abort();
                     }
                     if let Some(abort) = management_abort {
@@ -686,9 +515,9 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         );
     }
 
-    if let Some((local_result, wg_result, management_result)) = joined {
+    if let Some((local_result, tunnel_result, management_result)) = joined {
         let local = local_result.context("Local listener task failed")?;
-        let _ = wg_result;
+        let _ = tunnel_result;
         let _ = management_result;
         local?;
     }
@@ -764,7 +593,6 @@ fn notify_running_server(cfg: &Config) -> Result<Option<u32>> {
 
 fn config_command(config_path: PathBuf, action: ConfigCommand) -> Result<()> {
     let cfg = Config::load(&config_path)?;
-    tunnel::validate_managed_peers(&cfg.wireguard)?;
     match action {
         ConfigCommand::Validate => {
             println!("Configuration is valid: {}", config_path.display());
@@ -786,7 +614,6 @@ fn config_command(config_path: PathBuf, action: ConfigCommand) -> Result<()> {
 fn spawn_config_reloader(
     config_path: PathBuf,
     ddns: Arc<ddns::DdnsService>,
-    wireguard: Arc<tunnel::WireguardService>,
     logger: Logger,
     mut shutdown: watch::Receiver<shutdown::ShutdownPhase>,
 ) {
@@ -809,29 +636,15 @@ fn spawn_config_reloader(
                     let path = config_path.clone();
                     let loaded = tokio::task::spawn_blocking(move || -> Result<Config> {
                         let cfg = Config::load(&path)?;
-                        tunnel::validate_managed_peers(&cfg.wireguard)?;
                         Ok(cfg)
                     })
                     .await;
                     match loaded {
                         Ok(Ok(cfg)) => {
-                            if let Err(err) = wireguard.reload_from_config(&cfg.wireguard).await {
-                                logger.warn(
-                                    "wireguard.reload_failed",
-                                    &format!("WireGuard configuration reload failed: {err}"),
-                                    serde_json::Map::new(),
-                                );
-                            } else if let Err(err) = wireguard.sync_helper().await {
-                                logger.warn(
-                                    "wireguard.helper_sync",
-                                    &format!("Tunnel helper not applied after reload: {err}"),
-                                    serde_json::Map::new(),
-                                );
-                            }
                             ddns.reload_config(cfg.ddns).await;
                             logger.info(
                                 "config.reloaded",
-                                "Configuration reloaded from config.json (DDNS and tunnel state applied; listener and startup settings require a restart)",
+                                "Configuration reloaded from config.json (DDNS applied; listener and startup settings require a restart)",
                             );
                         }
                         Ok(Err(err)) => {
@@ -888,203 +701,6 @@ async fn ddns_command(config_path: PathBuf, action: DdnsCommand) -> Result<()> {
                 println!("DDNS unchanged ({})", outcome.current_ip);
             }
             Ok(())
-        }
-    }
-}
-
-async fn wireguard_command(config_path: PathBuf, action: WireguardCommand) -> Result<()> {
-    let cfg = Config::load(&config_path)?;
-    let logger = Logger::new(None);
-    let service = tunnel::WireguardService::from_config(&cfg, logger)?;
-    let peer_err = |err: tunnel::PeerError| anyhow::anyhow!("{err}");
-    match action {
-        WireguardCommand::Status { json } => {
-            let status = wireguard_admin::status_json(
-                &cfg.wireguard_admin,
-                &cfg.wireguard,
-                service.peers_json(),
-            )
-            .await;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            } else {
-                print_wireguard_status(&status);
-            }
-            Ok(())
-        }
-        WireguardCommand::ServerConfig { output } => {
-            let conf = service.server_config().await.map_err(peer_err)?;
-            if let Some(path) = output {
-                let path = config::expand_home(&path.to_string_lossy());
-                tunnel::write_private_file(&path, conf.as_bytes())?;
-                println!(
-                    "Server configuration written (mode 0600): {}",
-                    path.display()
-                );
-            } else {
-                print!("{conf}");
-            }
-            Ok(())
-        }
-        WireguardCommand::Peer { action } => match action {
-            WireguardPeerCommand::List => {
-                let value = service.peers_json();
-                let peers = value["peers"].as_array().cloned().unwrap_or_default();
-                if peers.is_empty() {
-                    println!("No WireGuard peers configured.");
-                } else {
-                    for peer in peers {
-                        let allowed = peer["allowedIps"]
-                            .as_array()
-                            .map(|ips| {
-                                ips.iter()
-                                    .filter_map(|v| v.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            })
-                            .unwrap_or_default();
-                        let note = peer["note"].as_str().unwrap_or("");
-                        let created = peer["createdAt"].as_str().unwrap_or("");
-                        let psk = if peer["presharedKeySet"].as_bool().unwrap_or(false) {
-                            "yes"
-                        } else {
-                            "no"
-                        };
-                        println!(
-                            "{}\t{}\tpsk={}\t{}{}",
-                            peer["name"].as_str().unwrap_or(""),
-                            allowed,
-                            psk,
-                            created,
-                            if note.is_empty() {
-                                String::new()
-                            } else {
-                                format!("\t{note}")
-                            }
-                        );
-                    }
-                }
-                Ok(())
-            }
-            WireguardPeerCommand::Add {
-                name,
-                note,
-                psk,
-                no_psk,
-            } => {
-                let psk_override = if psk {
-                    Some(true)
-                } else if no_psk {
-                    Some(false)
-                } else {
-                    None
-                };
-                let enrollment = service
-                    .create_peer(&name, note.as_deref(), psk_override)
-                    .await
-                    .map_err(peer_err)?;
-                let sync_result = service.sync_helper().await;
-                let _ = notify_running_server(&cfg);
-                sync_result.map_err(|err| anyhow::anyhow!(err))?;
-                eprintln!(
-                    "Peer '{}' created ({}). Save this configuration now; the private key is shown once:",
-                    enrollment.peer.name,
-                    enrollment.peer.allowed_ips.join(", ")
-                );
-                print!("{}", enrollment.conf);
-                Ok(())
-            }
-            WireguardPeerCommand::Rotate { name } => {
-                let enrollment = service.rotate_peer(&name).await.map_err(peer_err)?;
-                let sync_result = service.sync_helper().await;
-                let _ = notify_running_server(&cfg);
-                sync_result.map_err(|err| anyhow::anyhow!(err))?;
-                eprintln!(
-                    "Peer '{}' rotated ({}). Import the new configuration; the old one is no longer valid:",
-                    enrollment.peer.name,
-                    enrollment.peer.allowed_ips.join(", ")
-                );
-                print!("{}", enrollment.conf);
-                Ok(())
-            }
-            WireguardPeerCommand::Remove { name } => {
-                service.remove_peer(&name).await.map_err(peer_err)?;
-                let sync_result = service.sync_helper().await;
-                let _ = notify_running_server(&cfg);
-                sync_result.map_err(|err| anyhow::anyhow!(err))?;
-                println!("Peer '{name}' removed.");
-                Ok(())
-            }
-            WireguardPeerCommand::Conf { name } => {
-                let conf = service.peer_conf(&name).await.map_err(peer_err)?;
-                print!("{conf}");
-                Ok(())
-            }
-            WireguardPeerCommand::Profile { name } => {
-                let profile = service.peer_profile(&name).await.map_err(peer_err)?;
-                println!("{}", serde_json::to_string_pretty(&profile)?);
-                Ok(())
-            }
-            WireguardPeerCommand::Qr { name, output } => {
-                if let Some(path) = output {
-                    let png = service.peer_qr_png(&name).await.map_err(peer_err)?;
-                    let path = config::expand_home(&path.to_string_lossy());
-                    tunnel::write_private_file(&path, &png)?;
-                    println!("QR code written (mode 0600): {}", path.display());
-                } else {
-                    let conf = service.peer_conf(&name).await.map_err(peer_err)?;
-                    print!("{}", tunnel::qr_terminal(&conf)?);
-                }
-                Ok(())
-            }
-        },
-    }
-}
-
-fn print_wireguard_status(status: &serde_json::Value) {
-    println!("Status:     {}", status["status"].as_str().unwrap_or("?"));
-    println!(
-        "Interface:  {} (running: {})",
-        status["interface"].as_str().unwrap_or("?"),
-        status["running"].as_bool().unwrap_or(false)
-    );
-    println!(
-        "Address:    {}  ListenPort: {}  Endpoint: {}",
-        status["serverAddress"].as_str().unwrap_or("–"),
-        status["listenPort"],
-        status["endpoint"].as_str().unwrap_or("–")
-    );
-    if let Some(error) = status["error"].as_str() {
-        println!("Error:      {error}");
-    }
-    if let Some(peers) = status["peers"].as_array() {
-        println!("Peers:      {}", peers.len());
-        for peer in peers {
-            let name = peer["name"].as_str().unwrap_or("?");
-            let allowed = peer["allowedIps"]
-                .as_array()
-                .map(|ips| {
-                    ips.iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            match peer.get("runtime").filter(|value| !value.is_null()) {
-                Some(runtime) => println!(
-                    "  - {} {}{} handshake={} rx={} tx={}",
-                    name,
-                    allowed,
-                    runtime["endpoint"]
-                        .as_str()
-                        .map(|endpoint| format!(" endpoint={endpoint}"))
-                        .unwrap_or_default(),
-                    runtime["latestHandshakeAt"].as_str().unwrap_or("never"),
-                    runtime["transferRx"],
-                    runtime["transferTx"]
-                ),
-                None => println!("  - {} {} (no live peer)", name, allowed),
-            }
         }
     }
 }
@@ -1988,46 +1604,6 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
             ),
         },
     }
-    if cfg.wireguard.enabled {
-        let wg_addr: SocketAddr = format!("{}:{}", cfg.wireguard.bind, cfg.wireguard.port)
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], cfg.wireguard.port)));
-        match std::net::TcpListener::bind(wg_addr) {
-            Ok(_) => record(
-                "wireguard-port",
-                true,
-                format!("WireGuard port {}: free", cfg.wireguard.port),
-            ),
-            Err(e) => {
-                // Only a loopback bind can be probed via /health: the
-                // allowlist rejects other sources on the WG listener.
-                let probe = if wg_addr.ip().is_loopback() {
-                    probe_freeside_health(wg_addr)
-                } else {
-                    None
-                };
-                match probe {
-                    Some(version) => record(
-                        "wireguard-port",
-                        true,
-                        format!(
-                            "WireGuard port {}: in use by running Freeside v{version}",
-                            cfg.wireguard.port
-                        ),
-                    ),
-                    None => record(
-                        "wireguard-port",
-                        false,
-                        format!(
-                            "WireGuard port {} is in use or cannot be bound: {e}",
-                            cfg.wireguard.port
-                        ),
-                    ),
-                }
-            }
-        }
-    }
-
     let ddns_detail = if cfg.ddns.enabled {
         format!(
             "DDNS: enabled for {} every {} s (token source: {})",
@@ -2039,77 +1615,6 @@ fn run_doctor_checks(config_path: PathBuf) -> Result<DoctorReport> {
         "DDNS: disabled".to_string()
     };
     record("ddns", true, ddns_detail);
-
-    if cfg.wireguard_admin.enabled {
-        match wireguard_admin::probe_wg() {
-            Ok(detail) => record("wireguard-wg", true, detail),
-            Err(err) => record("wireguard-wg", false, err),
-        }
-        match wireguard_admin::resolve_wireguard_go() {
-            Some(path) => record(
-                "wireguard-go",
-                true,
-                format!("wireguard-go: {}", path.display()),
-            ),
-            None => record(
-                "wireguard-go",
-                false,
-                "wireguard-go not found; install it (MIT) for the server tunnel and restart it from the documented setup".to_string(),
-            ),
-        }
-    } else {
-        record(
-            "wireguard-wg",
-            true,
-            "WireGuard admin: disabled (wireguardAdmin.enabled)".to_string(),
-        );
-    }
-
-    let helper = wireguard_helper::helper_health();
-    let helper_required = cfg.wireguard.enabled;
-    if !helper.installed() {
-        record(
-            "wireguard-helper",
-            !helper_required,
-            if helper_required {
-                "WireGuard helper is not installed; enable Remote-Zugang in the app or run `freeside wireguard-helper install`"
-                    .to_string()
-            } else {
-                "WireGuard helper: not installed (optional while wireguard.enabled is false)"
-                    .to_string()
-            },
-        );
-    } else if !helper.complete() {
-        record(
-            "wireguard-helper",
-            false,
-            format!(
-                "WireGuard helper is installed but root tools are missing: {} (reinstall the helper)",
-                helper.missing_tools.join(", ")
-            ),
-        );
-    } else if !helper.loaded {
-        record(
-            "wireguard-helper",
-            !helper_required,
-            if helper_required {
-                "WireGuard helper is installed but not loaded; reinstall or restart it with `freeside wireguard-helper install`"
-                    .to_string()
-            } else {
-                "WireGuard helper: installed but not loaded (optional while wireguard.enabled is false)"
-                    .to_string()
-            },
-        );
-    } else {
-        record(
-            "wireguard-helper",
-            true,
-            format!(
-                "WireGuard helper: installed and loaded ({})",
-                wireguard_helper::HELPER_BIN
-            ),
-        );
-    }
 
     Ok(DoctorReport {
         cfg,
@@ -2123,25 +1628,6 @@ fn print_doctor_human(report: &DoctorReport) {
     println!("Configuration: {}", cfg.config_path.display());
     println!("Version:       {}", env!("CARGO_PKG_VERSION"));
     println!("Local listen:  {LOCAL_LISTEN_HOST}:{}", cfg.listen.port);
-    if cfg.wireguard.enabled {
-        let cidrs: Vec<String> = cfg
-            .wireguard
-            .allowed
-            .iter()
-            .map(|c| {
-                let ip = std::net::Ipv4Addr::from(c.network);
-                format!("{ip}/{}", c.prefix)
-            })
-            .collect();
-        println!(
-            "WireGuard:     {}:{} (allowlist: {})",
-            cfg.wireguard.bind,
-            cfg.wireguard.port,
-            cidrs.join(", ")
-        );
-    } else {
-        println!("WireGuard:     disabled");
-    }
     println!("Splash port:   127.0.0.1:{}", cfg.splash.port);
     if cfg.ddns.enabled {
         println!(
@@ -2176,48 +1662,11 @@ fn print_doctor_human(report: &DoctorReport) {
 
 fn doctor_json(report: &DoctorReport) -> serde_json::Value {
     let cfg = &report.cfg;
-    let wireguard = if cfg.wireguard.enabled {
-        let cidrs: Vec<String> = cfg
-            .wireguard
-            .allowed
-            .iter()
-            .map(|c| {
-                let ip = std::net::Ipv4Addr::from(c.network);
-                format!("{ip}/{}", c.prefix)
-            })
-            .collect();
-        Some(json!({
-            "enabled": true,
-            "bind": cfg.wireguard.bind,
-            "port": cfg.wireguard.port,
-            "allowedCidrs": cidrs,
-            "interface": cfg.wireguard.interface,
-            "listenPort": cfg.wireguard.listen_port,
-            "serverAddress": cfg.wireguard.server_address,
-            "endpoint": cfg.wireguard.endpoint,
-            "peers": tunnel::peer_count(&cfg.wireguard),
-        }))
-    } else {
-        Some(json!({
-            "enabled": false,
-            "interface": cfg.wireguard.interface,
-            "listenPort": cfg.wireguard.listen_port,
-            "serverAddress": cfg.wireguard.server_address,
-            "endpoint": cfg.wireguard.endpoint,
-            "peers": tunnel::peer_count(&cfg.wireguard),
-        }))
-    };
     json!({
         "status": if report.problems.is_empty() { "ok" } else { "problems" },
         "version": env!("CARGO_PKG_VERSION"),
         "configPath": cfg.config_path,
         "listen": { "host": LOCAL_LISTEN_HOST, "port": cfg.listen.port },
-        "wireguard": wireguard,
-        "wireguardAdmin": {
-            "enabled": cfg.wireguard_admin.enabled,
-            "wgBinary": wireguard_admin::resolve_wg()
-                .map(|path| path.display().to_string()),
-        },
         "splash": {
             "command": cfg.splash.command,
             "port": cfg.splash.port,

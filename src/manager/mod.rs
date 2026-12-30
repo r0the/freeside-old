@@ -334,7 +334,7 @@ fn kill_process_group(pid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ListenConfig, ModelFile, ShutdownConfig, SplashConfig, WireguardConfig};
+    use crate::config::{ListenConfig, ModelFile, ShutdownConfig, SplashConfig};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Arc;
@@ -363,20 +363,12 @@ mod tests {
                 bind: None,
                 port: 8002,
             },
-            wireguard: WireguardConfig {
+            tunnel: crate::config::TunnelConfig {
                 enabled: false,
-                bind: "127.0.0.1".into(),
-                port: 0,
+                bind: "0.0.0.0".into(),
+                port: 8080,
                 allowed: vec![],
-                interface: "utun7".into(),
-                listen_port: 51820,
-                server_address: "10.77.0.1/24".into(),
-                endpoint: None,
-                preshared_key: true,
-                peers: vec![],
-                state_dir: dir.to_path_buf(),
             },
-            wireguard_admin: crate::config::WireguardAdminConfig { enabled: false },
             splash: SplashConfig {
                 command: "true".into(),
                 port: 0,

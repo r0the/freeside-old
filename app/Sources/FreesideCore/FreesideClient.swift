@@ -2,8 +2,8 @@ import Foundation
 
 /// Thin async HTTP client for the freeside server. The management API uses
 /// `Authorization: Bearer`; other control writes retain their action header.
-/// Host-level WireGuard and DynDNS configuration is changed via the local CLI
-/// instead (`LocalService`).
+/// Host-level DynDNS configuration is changed via the local CLI instead
+/// (`LocalService`).
 public actor FreesideClient {
     private let session: URLSession
 
@@ -205,97 +205,6 @@ public actor FreesideClient {
             headers: [:],
             type: ModelSwitchResponse.self
         )
-    }
-
-    // MARK: - WireGuard server configuration (local listener only)
-
-    public func wireguardConfig(for profile: ServerProfile) async throws -> WireguardServerConfig {
-        try await request(
-            profile, path: "/v1/proxy/wireguard/config", type: WireguardServerConfig.self
-        )
-    }
-
-    // MARK: - WireGuard peers
-
-    public func wireguardPeers(for profile: ServerProfile) async throws -> [WireguardPeer] {
-        let list = try await request(
-            profile, path: "/v1/proxy/wireguard/peers", type: WireguardPeerList.self
-        )
-        return list.peers
-    }
-
-    public func createWireguardPeer(
-        for profile: ServerProfile,
-        request create: WireguardPeerCreateRequest
-    ) async throws -> WireguardEnrollment {
-        let body = try JSONEncoder().encode(create)
-        return try await request(
-            profile,
-            path: "/v1/proxy/wireguard/peers",
-            method: "POST",
-            body: body,
-            headers: ["X-Freeside-Action": "wireguard-peer-create"],
-            type: WireguardEnrollment.self
-        )
-    }
-
-    public func rotateWireguardPeer(
-        for profile: ServerProfile, name: String
-    ) async throws -> WireguardEnrollment {
-        let encoded = Self.pathComponent(name)
-        return try await request(
-            profile,
-            path: "/v1/proxy/wireguard/peers/\(encoded)/rotate",
-            method: "POST",
-            body: nil,
-            headers: ["X-Freeside-Action": "wireguard-peer-rotate"],
-            type: WireguardEnrollment.self
-        )
-    }
-
-    public func deleteWireguardPeer(
-        for profile: ServerProfile, name: String
-    ) async throws -> WireguardDeleteResponse {
-        let encoded = Self.pathComponent(name)
-        return try await request(
-            profile,
-            path: "/v1/proxy/wireguard/peers/\(encoded)",
-            method: "DELETE",
-            body: nil,
-            headers: ["X-Freeside-Action": "wireguard-peer-delete"],
-            type: WireguardDeleteResponse.self
-        )
-    }
-
-    /// Returns the peer's profile as a QR-code PNG (contains the private key).
-    public func wireguardPeerQR(
-        for profile: ServerProfile, name: String
-    ) async throws -> Data {
-        let encoded = Self.pathComponent(name)
-        return try await send(
-            profile,
-            path: "/v1/proxy/wireguard/peers/\(encoded)/qr",
-            method: "POST",
-            body: nil,
-            headers: ["X-Freeside-Action": "wireguard-peer-qr"]
-        )
-    }
-
-    /// Returns the peer's canonical `freeside-tunnel` JSON profile (contains
-    /// the private key). Local-listener only.
-    public func wireguardPeerProfile(
-        for profile: ServerProfile, name: String
-    ) async throws -> TunnelProfile {
-        let encoded = Self.pathComponent(name)
-        let data = try await send(
-            profile,
-            path: "/v1/proxy/wireguard/peers/\(encoded)/profile",
-            method: "POST",
-            body: nil,
-            headers: ["X-Freeside-Action": "wireguard-peer-profile"]
-        )
-        let text = String(decoding: data, as: UTF8.self)
-        return try TunnelProfile.decode(fromJSON: text)
     }
 
     private static func pathComponent(_ value: String) -> String {

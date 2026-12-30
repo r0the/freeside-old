@@ -7,7 +7,6 @@ enum SidebarSelection: Hashable {
     case localActivity
     case remoteModels
     case remoteActivity
-    case remoteAccess
     case ddns
 }
 
@@ -44,8 +43,6 @@ struct ContentView: View {
                 } else {
                     ContentUnavailableView("Remote-Anbieter nicht gefunden", systemImage: "questionmark.circle")
                 }
-            case .remoteAccess:
-                RemoteAccessTabView()
             case .ddns:
                 DdnsView()
             case nil:
@@ -121,20 +118,6 @@ struct ContentView: View {
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .onTapGesture { selection = .localActivity }
-
-                    SidebarRemoteAccessRow(
-                        isRunning: localServer.isRunning,
-                        config: localServer.wireguardConfig
-                    )
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        selection == .remoteAccess ? Color.accentColor.opacity(0.16) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .onTapGesture { selection = .remoteAccess }
 
                     SidebarDdnsRow(
                         isRunning: localServer.isRunning,
@@ -330,44 +313,6 @@ private struct SidebarActivityRow: View {
     }
 }
 
-private struct SidebarRemoteAccessRow: View {
-    let isRunning: Bool
-    let config: WireguardServerConfig?
-
-    private var subtitle: String {
-        guard isRunning else { return "Server nicht gestartet" }
-        guard config?.enabled == true else { return "Deaktiviert" }
-        return config?.tunnelRunning == true ? "Aktiv" : "Tunnel gestoppt"
-    }
-
-    private var statusColor: Color {
-        guard isRunning, config?.enabled == true else { return .secondary }
-        return config?.tunnelRunning == true ? .green : .orange
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            SidebarIcon(systemImage: "lock.shield", tint: .teal)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Remote-Zugang")
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
-                .accessibilityLabel(subtitle)
-        }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-    }
-}
-
 private struct SidebarDdnsRow: View {
     let isRunning: Bool
     let info: DdnsInfo?
@@ -415,7 +360,6 @@ private struct SidebarDdnsRow: View {
 
 struct DashboardView: View {
     @EnvironmentObject private var viewModel: AppViewModel
-    @EnvironmentObject private var localServer: LocalServerViewModel
 
     var body: some View {
         TabView {
@@ -456,14 +400,6 @@ struct DashboardView: View {
             if let profile = viewModel.selectedProfile {
                 Text(profile.baseURL).font(.caption.monospaced()).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
-                if profile.usesWireguard {
-                    let active = localServer.clientModeActive
-                        && localServer.activeClientProfileID == profile.id
-                    StatusBadge(
-                        text: active ? "WireGuard aktiv" : "WireGuard getrennt",
-                        tone: active ? .ok : .warn
-                    )
-                }
             }
             Spacer()
             if let updated = viewModel.statusUpdatedAt {

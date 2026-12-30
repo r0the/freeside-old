@@ -1,8 +1,8 @@
 import Foundation
 
-/// A server the app can talk to: the local instance on this machine, or a
-/// remote one (WireGuard / DynDNS). Local profiles get full control in
-/// later phases; remote profiles start read-only.
+/// A server the app can talk to: the local instance on this machine or a
+/// remote one. Local profiles get full control in later phases; remote
+/// profiles start read-only.
 public enum ProfileKind: String, Codable, Sendable {
     case local
     case remote
@@ -13,9 +13,6 @@ public struct ServerProfile: Codable, Identifiable, Hashable, Sendable {
     public var name: String
     public var baseURL: String
     public var kind: ProfileKind
-    /// Present when this remote profile uses a WireGuard client tunnel. The
-    /// actual profile (including keys) lives in the Keychain under `id`.
-    public var wireguard: WireguardProfileInfo?
     /// In-memory only. It is never written to profiles.json; remote tokens are
     /// stored separately in the Keychain and local tokens come from the
     /// server's private state file.
@@ -26,25 +23,21 @@ public struct ServerProfile: Codable, Identifiable, Hashable, Sendable {
         name: String,
         baseURL: String,
         kind: ProfileKind,
-        wireguard: WireguardProfileInfo? = nil,
         managementToken: String? = nil
     ) {
         self.id = id
         self.name = name
         self.baseURL = baseURL
         self.kind = kind
-        self.wireguard = wireguard
         self.managementToken = managementToken
     }
-
-    public var usesWireguard: Bool { wireguard != nil }
 
     public static var localDefault: ServerProfile {
         ServerProfile(name: "Lokal", baseURL: "http://127.0.0.1:8000", kind: .local)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, baseURL, kind, wireguard
+        case id, name, baseURL, kind
     }
 
     public init(from decoder: Decoder) throws {
@@ -53,7 +46,6 @@ public struct ServerProfile: Codable, Identifiable, Hashable, Sendable {
         name = try c.decode(String.self, forKey: .name)
         baseURL = try c.decode(String.self, forKey: .baseURL)
         kind = try c.decode(ProfileKind.self, forKey: .kind)
-        wireguard = try c.decodeIfPresent(WireguardProfileInfo.self, forKey: .wireguard)
         managementToken = nil
     }
 
@@ -63,7 +55,6 @@ public struct ServerProfile: Codable, Identifiable, Hashable, Sendable {
         try c.encode(name, forKey: .name)
         try c.encode(baseURL, forKey: .baseURL)
         try c.encode(kind, forKey: .kind)
-        try c.encodeIfPresent(wireguard, forKey: .wireguard)
     }
 
     /// The base URL without trailing slashes, or `nil` when it is not a

@@ -15,6 +15,7 @@ struct ModelsView: View {
     }
 
     @State private var showingAdd = false
+    @State private var showingToken = false
     @State private var renameTarget: CatalogModel?
     @State private var removeTarget: CatalogModel?
     @State private var deleteWeightsTarget: RemovedCatalogModel?
@@ -123,6 +124,9 @@ struct ModelsView: View {
         .sheet(isPresented: $showingAdd) {
             AddModelSheet(modelCatalog: modelCatalog)
         }
+        .sheet(isPresented: $showingToken) {
+            ManagementTokenSheet()
+        }
         .sheet(item: $renameTarget) { model in
             RenameModelSheet(model: model, modelCatalog: modelCatalog)
         }
@@ -177,6 +181,15 @@ struct ModelsView: View {
                 }
                 .buttonStyle(.glass)
                 .disabled(modelCatalog.busy)
+
+                if kind == .remote {
+                    Button {
+                        showingToken = true
+                    } label: {
+                        Label("Management-Token", systemImage: "key")
+                    }
+                    .buttonStyle(.glass)
+                }
 
                 Button {
                     modelCatalog.clearFeedback()
@@ -484,6 +497,64 @@ struct ModelsView: View {
                 )
             }
         }
+    }
+}
+
+// MARK: - Management token sheet
+
+private struct ManagementTokenSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var appViewModel: AppViewModel
+
+    @State private var token = ""
+    @State private var localError: String?
+
+    private var canSave: Bool {
+        !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Management-Token")
+                .font(.headline)
+            Text(
+                "Der Token liegt auf dem Remote-Server neben der state.json in der Datei management-token (oder in FREESIDE_MANAGEMENT_TOKEN). Er wird nur in der Keychain gespeichert."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            SecureField("Management-Token", text: $token)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+            if let localError {
+                Label(localError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                Button("Abbrechen") { dismiss() }
+                    .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Speichern") { save() }
+                    .buttonStyle(.glassProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
+            }
+        }
+        .padding()
+        .frame(width: 460)
+    }
+
+    private func save() {
+        localError = nil
+        if let error = appViewModel.saveRemoteManagementToken(token) {
+            localError = error
+            return
+        }
+        dismiss()
+        Task { await appViewModel.loadRemoteModelCatalog() }
     }
 }
 
