@@ -16,6 +16,8 @@ import Testing
           "aliases": ["a", "A Alias"],
           "args": ["--lora", "~/loras/de"],
           "env": {"HF_HOME": "/tmp/hf"},
+          "generationDefaults": {"temperature": 0.7, "topP": 0.9, "topK": 40},
+          "lora": {"id": "owner/adapter", "path": "~/loras/de"},
           "created": 123,
           "default": true,
           "availability": {"state": "missing", "localAvailable": false}
@@ -43,6 +45,8 @@ import Testing
     #expect(model.aliases == ["a", "A Alias"])
     #expect(model.args == ["--lora", "~/loras/de"])
     #expect(model.env["HF_HOME"] == "/tmp/hf")
+    #expect(model.generationDefaults?.temperature == 0.7)
+    #expect(model.lora?.id == "owner/adapter")
     #expect(model.isDefault)
     #expect(model.availability?.state == "missing")
     #expect(catalog.removed.count == 1)

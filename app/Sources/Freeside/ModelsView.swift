@@ -254,8 +254,22 @@ struct ModelsView: View {
         }
     }
 
+    private func modelParameterDetails(_ model: CatalogModel) -> String {
+        var parts: [String] = []
+        if let defaults = model.generationDefaults {
+            var values: [String] = []
+            if let temperature = defaults.temperature { values.append("temperature \(temperature)") }
+            if let topP = defaults.topP { values.append("topP \(topP)") }
+            if let topK = defaults.topK { values.append("topK \(topK)") }
+            if !values.isEmpty { parts.append("Defaults: \(values.joined(separator: ", "))") }
+        }
+        if let lora = model.lora { parts.append("LoRA: \(lora.id)") }
+        return parts.joined(separator: " · ")
+    }
+
     private func modelRow(_ model: CatalogModel, total: Int, anyPreparing: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let parameterDetails = modelParameterDetails(model)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(model.name)
                     .font(.callout.weight(.semibold))
@@ -280,14 +294,8 @@ struct ModelsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if !model.args.isEmpty || !model.env.isEmpty {
-                let parts = [
-                    model.args.isEmpty ? nil : "Args: \(model.args.joined(separator: " "))",
-                    model.env.isEmpty
-                        ? nil
-                        : "Env: \(model.env.keys.sorted().joined(separator: ", "))",
-                ].compactMap { $0 }
-                Text(parts.joined(separator: " · "))
+            if !parameterDetails.isEmpty {
+                Text(parameterDetails)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -915,23 +923,4 @@ private func sheetEditor(_ label: String, text: Binding<String>, placeholder: St
                     .strokeBorder(.secondary.opacity(0.3))
             )
     }
-}
-
-private func parseEnv(_ text: String) -> ([String: String], String?) {
-    var env: [String: String] = [:]
-    for (index, rawLine) in text.split(whereSeparator: \.isNewline).enumerated() {
-        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        if line.isEmpty { continue }
-        guard let equals = line.firstIndex(of: "=") else {
-            return ([:], "Zeile \(index + 1): erwartet KEY=VALUE.")
-        }
-        let key = line[..<equals].trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = line[line.index(after: equals)...]
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            return ([:], "Zeile \(index + 1): KEY darf nicht leer sein.")
-        }
-        env[key] = value
-    }
-    return (env, nil)
 }

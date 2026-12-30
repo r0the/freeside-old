@@ -314,6 +314,9 @@ struct DownloadProgressView: View {
 
     private var detail: String {
         var parts: [String] = []
+        if let repo = download.repo, !repo.isEmpty {
+            parts.append(repo)
+        }
         if let percent = download.percent, percent.isFinite {
             parts.append("\(Int(percent.rounded())) %")
             if let done = download.doneBytes, let total = download.totalBytes, total > 0 {

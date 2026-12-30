@@ -29,6 +29,8 @@ public struct CatalogModel: Decodable, Identifiable, Sendable {
     public var aliases: [String]
     public var args: [String]
     public var env: [String: String]
+    public var generationDefaults: GenerationDefaults?
+    public var lora: LoraReference?
     public var created: Double?
     public var isDefault: Bool
     public var availability: Availability?
@@ -44,13 +46,15 @@ public struct CatalogModel: Decodable, Identifiable, Sendable {
         aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
         args = try c.decodeIfPresent([String].self, forKey: .args) ?? []
         env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
+        generationDefaults = try c.decodeIfPresent(GenerationDefaults.self, forKey: .generationDefaults)
+        lora = try c.decodeIfPresent(LoraReference.self, forKey: .lora)
         created = try c.decodeIfPresent(Double.self, forKey: .created)
         isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
         availability = try c.decodeIfPresent(Availability.self, forKey: .availability)
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, slot, name, aliases, args, env, created, availability
+        case key, slot, name, aliases, args, env, generationDefaults, lora, created, availability
         case modelID = "id"
         case isDefault = "default"
     }
