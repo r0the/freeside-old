@@ -22,8 +22,6 @@ impl Manager {
             "id": model.id,
             "name": model.name,
             "aliases": model.aliases,
-            "args": model.args,
-            "env": model.env,
             "created": model.created,
             "default": model.slot == self.cfg.default_model(),
         })
