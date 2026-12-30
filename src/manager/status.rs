@@ -1,5 +1,7 @@
 use super::Manager;
-use super::state::{ActiveRequest, Local, MetricsPatch, Phase, RouterState};
+use super::state::{
+    ActiveRequest, InstanceRef, Local, MetricsPatch, ModelRef, ModelSnapshot, Phase, RouterState,
+};
 use crate::splash_output::{self, SplashEvent, SplashLine};
 use crate::stats::{StatRecord, now_iso};
 use serde_json::{Map, Value, json};
@@ -11,16 +13,48 @@ impl Manager {
         self.inner.lock().await.serving.phase()
     }
 
+    /// Resolve a snapshot without ever requiring the catalog entry to still
+    /// exist. The serving-time snapshot is preferred; the catalog is only a
+    /// fallback for states created before a snapshot was recorded.
+    pub(super) fn model_ref_for_slot(&self, inner: &RouterState, slot: usize) -> Option<ModelRef> {
+        inner.model_ref(slot).or_else(|| {
+            self.cfg
+                .model(slot)
+                .map(|model| ModelRef::from_model(&model))
+        })
+    }
+
+    /// Capture the ready slot and instance while holding the state lock. The
+    /// model snapshot comes from the same state, avoiding a second serving
+    /// transition between the two reads.
+    pub(super) fn ready_identity_from_state(&self, inner: &RouterState) -> Option<InstanceRef> {
+        let (slot, instance_id) = inner.serving.ready_identity()?;
+        let model = self.model_ref_for_slot(inner, slot)?;
+        Some(InstanceRef { model, instance_id })
+    }
+
+    /// Additional identity API for HTTP integration. `ready_info` keeps its
+    /// original display-name signature for existing callers.
+    pub async fn ready_identity(&self) -> Option<InstanceRef> {
+        let inner = self.inner.lock().await;
+        if inner.lifecycle.is_shutting_down() {
+            return None;
+        }
+        self.ready_identity_from_state(&inner)
+    }
+
     pub async fn ready_info(&self) -> (bool, String, Option<String>) {
         let inner = self.inner.lock().await;
         let ready = inner.serving.is_ready() && !inner.lifecycle.is_shutting_down();
+        let current_name = inner
+            .serving
+            .current_model()
+            .and_then(|slot| self.model_ref_for_slot(&inner, slot))
+            .map(|model| model.name);
         (
             ready,
             inner.serving.phase().as_str().to_string(),
-            inner
-                .serving
-                .current_model()
-                .map(|k| self.cfg.require_model(k).name.clone()),
+            current_name,
         )
     }
 
@@ -29,8 +63,7 @@ impl Manager {
         &self,
         method: &str,
         path: &str,
-        upstream_model: &str,
-        model_key: usize,
+        model: ModelRef,
         client: Option<String>,
         streaming: bool,
         queue_wait_ms: Option<f64>,
@@ -41,11 +74,15 @@ impl Manager {
         let id = inner.next_request_id;
         inner.next_request_id += 1;
         inner.request_counts.total += 1;
-        let model = self.cfg.require_model(model_key);
         let model_name = model.name.clone();
         let model_catalog_key = model.key.clone();
         inner
             .by_model_counts
+            .entry(model_catalog_key.clone())
+            .or_default()
+            .total += 1;
+        inner
+            .by_model_display_counts
             .entry(model_name.clone())
             .or_default()
             .total += 1;
@@ -57,7 +94,7 @@ impl Manager {
                 method: method.to_string(),
                 path: path.to_string(),
                 model: model_name,
-                upstream_model: upstream_model.to_string(),
+                upstream_model: model.upstream_id.clone(),
                 client,
                 streaming,
                 queue_wait_ms,
@@ -176,7 +213,10 @@ impl Manager {
             inner
                 .request_counts
                 .finish(duration_ms, status_code, &finished_at);
-            if let Some(c) = inner.by_model_counts.get_mut(&rec.model) {
+            if let Some(c) = inner.by_model_counts.get_mut(&rec.model_key) {
+                c.finish(duration_ms, status_code, &finished_at);
+            }
+            if let Some(c) = inner.by_model_display_counts.get_mut(&rec.model) {
                 c.finish(duration_ms, status_code, &finished_at);
             }
             if rec.generation && outcome_kind == "ok" {
@@ -327,11 +367,15 @@ impl Manager {
     }
 
     pub async fn stats_snapshot(&self, range: &str) -> Value {
-        let (requests, by_model, last_generation, model_starts) = {
+        let (requests, by_model, by_model_key, last_generation, model_starts) = {
             let inner = self.inner.lock().await;
             let mut by_model = Map::new();
-            for (name, counter) in &inner.by_model_counts {
+            for (name, counter) in &inner.by_model_display_counts {
                 by_model.insert(name.clone(), counter.to_json());
+            }
+            let mut by_model_key = Map::new();
+            for (key, counter) in &inner.by_model_counts {
+                by_model_key.insert(key.clone(), counter.to_json());
             }
             let history: Vec<Value> = inner
                 .model_history
@@ -353,6 +397,7 @@ impl Manager {
             (
                 inner.request_counts.to_json(),
                 Value::Object(by_model),
+                Value::Object(by_model_key),
                 inner.last_generation.clone(),
                 history,
             )
@@ -364,6 +409,7 @@ impl Manager {
         json!({
             "requests": requests,
             "byModel": by_model,
+            "byModelKey": by_model_key,
             "lastGeneration": last_generation,
             "modelStarts": model_starts,
             "session": session,
@@ -557,7 +603,8 @@ impl Manager {
             inner
                 .serving
                 .current_model()
-                .map(|k| self.cfg.require_model(k).name.clone())
+                .and_then(|slot| self.model_ref_for_slot(&inner, slot))
+                .map(|model| model.name)
         };
         let host = tokio::task::spawn_blocking(sample_host_memory)
             .await
@@ -586,8 +633,8 @@ impl Manager {
 
     pub async fn status_snapshot(&self, range: &str) -> Value {
         let phase;
-        let current_model;
-        let last_model;
+        let current_model: Option<ModelRef>;
+        let last_model: Option<ModelSnapshot>;
         let pid;
         let error;
         let started_at;
@@ -609,31 +656,40 @@ impl Manager {
             active_records = inner.active.values().cloned().collect();
             active_count = inner.active.len();
             let queue = self.queue.lock().await;
-            let mut groups: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+            let mut groups: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
             let qnow = Instant::now();
             for w in queue.iter() {
                 if w.tx.is_closed() {
                     continue;
                 }
-                let name = self.cfg.require_model(w.model).name.clone();
-                let e = groups.entry(name).or_insert((0, 0));
-                e.0 += 1;
-                e.1 =
-                    e.1.max(qnow.duration_since(w.created_at).as_millis() as u64);
+                let key = w.model_ref.key.clone();
+                let e = groups
+                    .entry(key)
+                    .or_insert((w.model_ref.name.clone(), 0, 0));
+                e.1 += 1;
+                e.2 =
+                    e.2.max(qnow.duration_since(w.created_at).as_millis() as u64);
             }
             queue_json = groups
                 .into_iter()
-                .map(|(model, (count, oldest))| json!({"model": model, "count": count, "oldestWaitMs": oldest}))
+                .map(|(key, (model, count, oldest))| {
+                    json!({"model": model, "modelKey": key, "count": count, "oldestWaitMs": oldest})
+                })
                 .collect();
             phase = inner.serving.phase();
-            current_model = inner.serving.current_model();
-            last_model = inner.last_model;
+            current_model = inner
+                .serving
+                .current_model()
+                .and_then(|slot| self.model_ref_for_slot(&inner, slot));
+            last_model = inner.last_model.clone();
             pid = inner.serving.pid();
             error = inner.serving.error().map(str::to_string);
             started_at = inner.serving.started_at().map(str::to_string);
             ready_at = inner.serving.ready_at().map(str::to_string);
             last_switch_ms = inner.last_switch_ms;
-            pending_switch = inner.pending_switch;
+            pending_switch = inner
+                .pending_switch
+                .and_then(|slot| self.model_ref_for_slot(&inner, slot));
             shutting_down = inner.lifecycle.is_shutting_down();
             memory_samples = inner.memory_samples.iter().cloned().collect();
             downloads = inner.downloads.values().cloned().collect();
@@ -648,7 +704,7 @@ impl Manager {
             .map(|r| {
                 let elapsed_ms = now.duration_since(r.started_ms).as_secs_f64() * 1000.0;
                 let prefill = if r.streaming {
-                    let rate = self.stats.prefill_rate_for_model(&r.model);
+                    let rate = prefill_rate_for_request(&self.stats, r);
                     estimate_prefill(r, elapsed_ms, rate)
                 } else {
                     PrefillEstimate::not_streaming()
@@ -678,14 +734,12 @@ impl Manager {
                 })
             })
             .collect();
-        let current_name = current_model.map(|k| self.cfg.require_model(k).name.clone());
-        let last_name = last_model.map(|k| self.cfg.require_model(k).name.clone());
-        let upstream_model_id = current_model.map(|k| self.cfg.require_model(k).id.clone());
-        let default_name = self
-            .cfg
-            .require_model(self.cfg.default_model())
-            .name
-            .clone();
+        let current_name = current_model.as_ref().map(|model| model.name.clone());
+        let last_name = last_model.as_ref().map(|model| model.name.clone());
+        let upstream_model_id = current_model
+            .as_ref()
+            .map(|model| model.upstream_id.clone());
+        let default_name = self.cfg.default_model_name();
         let loading = loading_progress.map(|mut l| {
             if let Some(obj) = l.as_object_mut() {
                 obj.insert("model".into(), json!(current_name));
@@ -735,7 +789,7 @@ impl Manager {
         let stats = self.stats_snapshot(range).await;
         let upstream = self.upstream_status().await;
         let uptime_ms = self.proxy_started_instant.elapsed().as_millis() as u64;
-        let pending_switch_name = pending_switch.map(|k| self.cfg.require_model(k).name.clone());
+        let pending_switch_name = pending_switch.as_ref().map(|model| model.name.clone());
         let proxy = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "listen": format!("{}:{}", crate::config::LOCAL_LISTEN_HOST, self.cfg.listen.port),
@@ -805,6 +859,15 @@ impl PrefillEstimate {
             eta_ms: None,
         }
     }
+}
+
+fn prefill_rate_for_request(
+    stats: &crate::stats::StatsEngine,
+    request: &ActiveRequest,
+) -> Option<f64> {
+    // ActiveRequest keeps both representations: the display name is for the
+    // legacy API, while the stable catalog key is the StatsEngine lookup key.
+    stats.prefill_rate_for_model(&request.model_key)
 }
 
 fn estimate_prefill(
@@ -1044,5 +1107,22 @@ mod tests {
         let est = estimate_prefill(&r, 10_000.0, Some(2000.0));
         assert_eq!(est.stage, "decoding");
         assert_eq!(est.percent, Some(100.0));
+    }
+
+    #[test]
+    fn active_prefill_lookup_uses_stable_catalog_key() {
+        let engine = crate::stats::StatsEngine::in_memory(crate::logger::Logger::new(None));
+        engine.record(&StatRecord {
+            model: "Display-Name".into(),
+            model_key: Some("catalog-key".into()),
+            outcome: "ok".into(),
+            prefill_tokens: Some(100.0),
+            prefill_tok_per_sec: Some(100.0),
+            ..Default::default()
+        });
+        let mut request = active(true);
+        request.model = "Display-Name".into();
+        request.model_key = "catalog-key".into();
+        assert_eq!(prefill_rate_for_request(&engine, &request), Some(100.0));
     }
 }

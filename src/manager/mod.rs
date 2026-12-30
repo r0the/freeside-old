@@ -2,10 +2,10 @@ use crate::config::Config;
 use crate::logger::Logger;
 use crate::shutdown::{ShutdownPhase, shutting_down_error};
 use crate::stats::{StatsEngine, start_persistence};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, oneshot, watch};
@@ -24,7 +24,7 @@ use self::state::{Lifecycle, RouterState};
 #[allow(unused_imports)]
 pub use self::scheduler::{Grant, Lease, QueueKind};
 #[allow(unused_imports)]
-pub use self::state::{MetricsPatch, Phase, SplashLogLine};
+pub use self::state::{InstanceRef, MetricsPatch, ModelRef, Phase, SplashLogLine};
 
 pub struct Manager {
     pub cfg: Arc<Config>,
@@ -43,6 +43,9 @@ pub struct Manager {
     active_count: AtomicUsize,
     child: Mutex<Option<Child>>,
     prep_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Checks deferred while another preparation job is running.
+    pending_checks: StdMutex<BTreeSet<usize>>,
+    check_wake: Notify,
     operation_lock: Arc<Mutex<()>>,
     shutdown: watch::Sender<ShutdownPhase>,
     _shutdown_keepalive: watch::Receiver<ShutdownPhase>,
@@ -84,6 +87,8 @@ impl Manager {
             active_count: AtomicUsize::new(0),
             child: Mutex::new(None),
             prep_handle: Mutex::new(None),
+            pending_checks: StdMutex::new(BTreeSet::new()),
+            check_wake: Notify::new(),
             operation_lock: Arc::new(Mutex::new(())),
             shutdown,
             _shutdown_keepalive: shutdown_keepalive,
@@ -106,6 +111,10 @@ impl Manager {
         let startup_check_mgr = mgr.clone();
         tokio::spawn(async move {
             startup_check_mgr.startup_check_loop().await;
+        });
+        let deferred_check_mgr = mgr.clone();
+        tokio::spawn(async move {
+            deferred_check_mgr.deferred_check_loop().await;
         });
         let memory_mgr = mgr.clone();
         tokio::spawn(async move {
@@ -144,6 +153,7 @@ impl Manager {
         // acquire), so no entry can be enqueued after this drain.
         let mut q = self.queue.lock().await;
         let drained: Vec<QueueEntry> = q.drain(..).collect();
+        self.pending_checks.lock().unwrap().clear();
         (cancel, drained)
     }
 
@@ -347,6 +357,8 @@ mod tests {
                 aliases: vec![],
                 args: vec![],
                 env: HashMap::new(),
+                generation_defaults: None,
+                lora: None,
                 created: None,
             }],
             None,
@@ -412,6 +424,8 @@ mod tests {
             active_count: AtomicUsize::new(0),
             child: Mutex::new(None),
             prep_handle: Mutex::new(None),
+            pending_checks: StdMutex::new(BTreeSet::new()),
+            check_wake: Notify::new(),
             operation_lock: Arc::new(Mutex::new(())),
             shutdown,
             _shutdown_keepalive: keepalive,

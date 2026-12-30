@@ -1,6 +1,6 @@
 use crate::body::{ReceivedRequest, read_request_body};
 use crate::error::ApiError;
-use crate::manager::{Lease, Manager, MetricsPatch, QueueKind};
+use crate::manager::{Lease, Manager, MetricsPatch, ModelRef, QueueKind};
 use crate::shutdown::{ShutdownPhase, shutting_down_error, wait_for_forced};
 use crate::transform::{JsonModelRewriter, ResponseObserver, SseLineRewriter};
 use axum::Router;
@@ -14,6 +14,7 @@ use axum::middleware::{self, Next};
 use axum::routing::any;
 use bytes::Bytes;
 use futures_util::Stream;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
@@ -553,6 +554,16 @@ async fn handle_inner(
         }
         management_auth.authenticate(&headers)?;
 
+        if path == "/v1/admin/models/presets" && method == Method::GET {
+            return Ok(json_response(
+                StatusCode::OK,
+                json!({
+                    "object": "model.presets",
+                    "models": crate::model_presets::curated_models(),
+                }),
+            ));
+        }
+
         if path == "/v1/admin/models" {
             match method {
                 Method::GET => {
@@ -565,31 +576,56 @@ async fn handle_inner(
                     let limit = cfg.max_body_bytes.min(1024 * 1024);
                     let payload =
                         read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
-                    let input = crate::catalog::NewModel {
-                        id: payload
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        name: payload
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        aliases: string_list(&payload, "aliases")?,
-                        args: string_list(&payload, "args")?,
-                        env: string_map(&payload, "env")?,
-                        created: payload.get("created").and_then(Value::as_f64),
+                    let request: AddModelRequest =
+                        serde_json::from_value(payload).map_err(|err| {
+                            ApiError::new(
+                                400,
+                                "invalid_request_error",
+                                format!("invalid model: {err}"),
+                            )
+                        })?;
+                    let preset = match request.preset.as_deref() {
+                        None => None,
+                        Some(id) => {
+                            Some(crate::model_presets::preset_by_id(id).ok_or_else(|| {
+                                ApiError::new(400, "invalid_request_error", "unknown model preset")
+                            })?)
+                        }
                     };
-                    let make_default = payload
-                        .get("default")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let created = manager.add_model(input).await?;
-                    if make_default {
-                        let slot = created["slot"].as_u64().unwrap_or(0) as usize;
-                        let model = manager.set_default_model(slot).await?;
-                        return Ok(json_response(StatusCode::CREATED, model));
+                    if preset.is_some() && request.id.is_some() {
+                        return Err(ApiError::new(
+                            400,
+                            "invalid_request_error",
+                            "preset and id are mutually exclusive",
+                        ));
                     }
+                    let id = request
+                        .id
+                        .or_else(|| preset.as_ref().map(|preset| preset.id.clone()))
+                        .unwrap_or_default();
+                    let name = request
+                        .name
+                        .or_else(|| preset.as_ref().map(|preset| preset.name.clone()));
+                    let aliases = request
+                        .aliases
+                        .or_else(|| preset.as_ref().map(|preset| preset.aliases.clone()))
+                        .unwrap_or_default();
+                    let input = crate::catalog::NewModel {
+                        id,
+                        name,
+                        aliases,
+                        generation_defaults: request.generation_defaults,
+                        lora: request.lora,
+                        args: Vec::new(),
+                        env: HashMap::new(),
+                        created: request.created,
+                    };
+                    let make_default = request.default.unwrap_or(false);
+                    let created = if make_default {
+                        manager.add_model_with_default(input, true).await?
+                    } else {
+                        manager.add_model(input).await?
+                    };
                     return Ok(json_response(StatusCode::CREATED, created));
                 }
                 _ => {}
@@ -614,6 +650,7 @@ async fn handle_inner(
                     let limit = cfg.max_body_bytes.min(1024 * 1024);
                     let payload =
                         read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                    ensure_object_fields(&payload, &["name", "aliases"])?;
                     let name = optional_string(&payload, "name")?;
                     let aliases = if payload.get("aliases").is_some() {
                         Some(string_list(&payload, "aliases")?)
@@ -639,17 +676,26 @@ async fn handle_inner(
                     let limit = cfg.max_body_bytes.min(1024 * 1024);
                     let payload =
                         read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                    ensure_object_fields(&payload, &["newDefault"])?;
                     let new_default = match payload.get("newDefault") {
                         None | Some(Value::Null) => None,
-                        Some(Value::String(name)) => {
-                            Some(cfg.resolve_ref(name).ok_or_else(|| {
-                                ApiError::new(
+                        Some(Value::String(name)) => match cfg.resolve_checked(name) {
+                            Ok(Some(slot)) => Some(slot),
+                            Ok(None) => {
+                                return Err(ApiError::new(
                                     400,
                                     "model_not_found",
                                     "newDefault is not a configured model",
-                                )
-                            })?)
-                        }
+                                ));
+                            }
+                            Err(err) => {
+                                return Err(ApiError::new(
+                                    400,
+                                    "ambiguous_model",
+                                    format!("could not resolve newDefault: {err:#}"),
+                                ));
+                            }
+                        },
                         Some(_) => {
                             return Err(ApiError::new(
                                 400,
@@ -669,37 +715,42 @@ async fn handle_inner(
                     let limit = cfg.max_body_bytes.min(1024 * 1024);
                     let payload =
                         read_control_payload(body, limit, manager.subscribe_shutdown()).await?;
+                    ensure_object_fields(&payload, &["confirm"])?;
                     let confirmation = optional_string(&payload, "confirm")?.unwrap_or_default();
                     let result = manager.delete_model_weights(slot, &confirmation).await?;
                     return Ok(json_response(StatusCode::OK, result));
                 }
+                (Method::GET, [_, "lora"]) => {
+                    let slot = resolve_model_ref(&cfg, &key)?;
+                    let result = manager.lora_availability(slot).await?;
+                    return Ok(json_response(StatusCode::OK, result));
+                }
+                (Method::POST, [_, "lora", "download"]) => {
+                    let slot = resolve_model_ref(&cfg, &key)?;
+                    let result = manager.download_lora(slot).await?;
+                    return Ok(json_response(StatusCode::ACCEPTED, result));
+                }
                 (Method::POST, [_, "download"]) => {
-                    let slot = cfg
-                        .resolve_ref(&key)
-                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let slot = resolve_model_ref(&cfg, &key)?;
                     let result = manager.start_download(slot).await?;
                     return Ok(json_response(StatusCode::ACCEPTED, result));
                 }
                 (Method::DELETE, [_, "download"]) => {
-                    let slot = cfg
-                        .resolve_ref(&key)
-                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let slot = resolve_model_ref(&cfg, &key)?;
                     let result = manager.cancel_download(slot).await?;
                     return Ok(json_response(StatusCode::ACCEPTED, result));
                 }
                 (Method::POST, [_, "switch"]) => {
-                    let slot = cfg
-                        .resolve_ref(&key)
-                        .ok_or_else(|| ApiError::model_not_found(&key))?;
+                    let slot = resolve_model_ref(&cfg, &key)?;
                     let grant = manager.acquire(slot, QueueKind::Switch).await?;
+                    let model = grant.model.clone();
                     drop(grant.lease);
-                    let model = &cfg.require_model(slot);
                     return Ok(json_response(
                         StatusCode::OK,
                         json!({
                             "object": "proxy.switch",
                             "model": model.name,
-                            "upstreamModel": model.id,
+                            "upstreamModel": model.upstream_id,
                             "previousModel": grant.previous_model,
                             "phase": manager.phase().await.as_str(),
                         }),
@@ -1001,28 +1052,38 @@ async fn handle_inner(
         && method == Method::GET
     {
         let decoded = percent_decode(raw);
-        let Some(model_key) = cfg.resolve(&decoded).or_else(|| cfg.resolve(raw)) else {
+        let resolve = |value: &str| {
+            cfg.resolve_checked(value).map_err(|err| {
+                ApiError::new(
+                    400,
+                    "ambiguous_model",
+                    format!("could not resolve model '{value}': {err:#}"),
+                )
+            })
+        };
+        let resolved = resolve(&decoded)?;
+        let resolved = match resolved {
+            Some(slot) => Some(slot),
+            None => resolve(raw)?,
+        };
+        let Some(model_key) = resolved else {
             return Err(ApiError::new(
                 404,
                 "model_not_found",
                 format!("model '{decoded}' is not configured in freeside"),
             ));
         };
+        let model = cfg
+            .model(model_key)
+            .ok_or_else(|| ApiError::model_not_found(&decoded))?;
         let entries = manager.model_entries_for_http().await;
         let entry = entries
             .iter()
-            .find(|e| {
-                e.get("id").and_then(|v| v.as_str()) == Some(decoded.as_str())
-                    || e.get("id").and_then(|v| v.as_str()) == Some(raw)
-            })
-            .or_else(|| {
-                entries.iter().find(|e| {
-                    e.get("id").and_then(|v| v.as_str())
-                        == Some(cfg.require_model(model_key).name.as_str())
-                })
+            .find(|entry| {
+                entry.get("modelKey").and_then(|value| value.as_str()) == Some(model.key.as_str())
             })
             .cloned()
-            .unwrap_or(Value::Null);
+            .unwrap_or_else(|| manager.model_json(&model));
         return Ok(json_response(StatusCode::OK, entry));
     }
 
@@ -1075,44 +1136,69 @@ async fn handle_inner(
     let request_rewrite: Option<String>;
     let model_key;
     if let Some(requested) = &requested_model {
-        let Some(key) = cfg.resolve(requested) else {
-            let available = cfg
-                .models()
-                .iter()
-                .map(|m| {
-                    if m.aliases.is_empty() {
-                        m.name.clone()
-                    } else {
-                        format!("{} (Aliase: {})", m.name, m.aliases.join(", "))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(ApiError::new(
-                404,
-                "model_not_found",
-                format!(
-                    "model '{requested}' is not configured in freeside; available models: {available}"
-                ),
-            ));
+        let key = match cfg.resolve_checked(requested) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                let available = cfg
+                    .models()
+                    .iter()
+                    .map(|m| {
+                        if m.aliases.is_empty() {
+                            m.name.clone()
+                        } else {
+                            format!("{} (Aliase: {})", m.name, m.aliases.join(", "))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(ApiError::new(
+                    404,
+                    "model_not_found",
+                    format!(
+                        "model '{requested}' is not configured in freeside; available models: {available}"
+                    ),
+                ));
+            }
+            Err(err) => {
+                return Err(ApiError::new(
+                    400,
+                    "ambiguous_model",
+                    format!("could not resolve model '{requested}': {err:#}"),
+                ));
+            }
         };
+        let model = cfg
+            .model(key)
+            .ok_or_else(|| ApiError::model_not_found(requested))?;
         model_key = key;
         response_model_name = Some(requested.clone());
         // Splash only knows the stable catalog key as served-model-name.
-        request_rewrite = Some(cfg.require_model(key).key.clone());
+        request_rewrite = Some(model.key.clone());
     } else {
-        let current = {
-            // current model if available, otherwise default
-            let (_, _, model) = manager.ready_info().await;
-            model
-                .and_then(|name| cfg.resolve(&name))
-                .unwrap_or(cfg.default_model())
-        };
+        let current = manager
+            .ready_identity()
+            .await
+            .map(|identity| identity.model.slot)
+            .unwrap_or(cfg.default_model());
+        let model = cfg.model(current).ok_or_else(|| {
+            ApiError::new(
+                404,
+                "model_not_found",
+                "current model is no longer configured",
+            )
+        })?;
         model_key = current;
-        response_model_name = Some(cfg.require_model(current).name.clone());
-        request_rewrite = Some(cfg.require_model(current).key.clone());
+        response_model_name = Some(model.name.clone());
+        request_rewrite = Some(model.key.clone());
     }
 
+    if cfg.model(model_key).is_none() {
+        return Err(ApiError::new(
+            404,
+            "model_not_found",
+            "model is not configured",
+        ));
+    }
     if let Some(err) = manager.model_unavailable_error(model_key).await {
         return Err(err);
     }
@@ -1120,9 +1206,27 @@ async fn handle_inner(
     let streaming = streaming_body || content_type.contains("text/event-stream");
 
     let grant = manager.acquire(model_key, QueueKind::Request).await?;
+    let granted_model = grant.model.clone();
+    let granted_instance = grant.instance_id;
     let lease = grant
         .lease
         .ok_or_else(|| ApiError::new(500, "internal_error", "missing request lease"))?;
+    if !grant_matches_current(&manager, &granted_model, granted_instance).await {
+        drop(lease);
+        return Err(ApiError::new(
+            409,
+            "model_instance_changed",
+            "the granted Splash instance is no longer current",
+        ));
+    }
+    if cfg.model(granted_model.slot).is_none() {
+        drop(lease);
+        return Err(ApiError::new(
+            404,
+            "model_not_found",
+            "model is not configured",
+        ));
+    }
     let queue_wait_ms = received.elapsed().as_millis() as f64;
     if queue_wait_ms >= 5.0 {
         manager.logger.event(
@@ -1130,28 +1234,23 @@ async fn handle_inner(
             "queue.wait",
             &format!(
                 "{} {} waited {} ms for {}",
-                method,
-                path,
-                queue_wait_ms as u64,
-                cfg.require_model(model_key).name
+                method, path, queue_wait_ms as u64, granted_model.name
             ),
             crate::logger::Logger::with_fields(vec![
                 ("method", json!(method.as_str())),
                 ("path", json!(path)),
-                ("model", json!(cfg.require_model(model_key).name)),
-                ("modelKey", json!(cfg.require_model(model_key).key)),
+                ("model", json!(granted_model.name)),
+                ("modelKey", json!(granted_model.key)),
                 ("waitMs", json!(queue_wait_ms)),
             ]),
         );
     }
 
-    let upstream_model_id = cfg.require_model(model_key).id.clone();
     let request_id = manager
         .begin_request(
             method.as_str(),
             &path,
-            &upstream_model_id,
-            model_key,
+            granted_model.clone(),
             Some(addr.ip().to_string()),
             streaming,
             Some(queue_wait_ms),
@@ -1169,12 +1268,22 @@ async fn handle_inner(
         received_body,
         request_rewrite,
         model_key,
+        granted_model,
+        granted_instance,
         response_model_name,
         request_id,
         lease,
         guard,
     )
     .await
+}
+
+async fn grant_matches_current(manager: &Manager, model: &ModelRef, instance_id: u64) -> bool {
+    manager.ready_identity().await.is_some_and(|current| {
+        current.instance_id == instance_id
+            && current.model.slot == model.slot
+            && current.model.key == model.key
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1186,15 +1295,50 @@ async fn forward(
     body: ReceivedRequest,
     request_rewrite: Option<String>,
     model_key: usize,
+    model_ref: ModelRef,
+    instance_id: u64,
     response_model_name: Option<String>,
     request_id: u64,
     lease: Lease,
     mut guard: FinishGuard,
 ) -> Result<Response<Body>, ApiError> {
     let cfg = manager.cfg.clone();
-    let model = cfg.require_model(model_key);
+    if !grant_matches_current(&manager, &model_ref, instance_id).await {
+        let message = "the granted Splash instance changed before forwarding".to_string();
+        guard
+            .finish(
+                Some(409),
+                "error",
+                Some("model_instance_changed".into()),
+                Some(message.clone()),
+            )
+            .await;
+        drop(lease);
+        return Err(ApiError::new(409, "model_instance_changed", message));
+    }
+    let model = cfg
+        .model(model_key)
+        .ok_or_else(|| ApiError::new(404, "model_not_found", "model is not configured"))?;
+    if ModelRef::from_model(&model).key != model_ref.key {
+        let message = "model identity changed before forwarding".to_string();
+        guard
+            .finish(
+                Some(409),
+                "error",
+                Some("model_instance_changed".into()),
+                Some(message.clone()),
+            )
+            .await;
+        drop(lease);
+        return Err(ApiError::new(409, "model_instance_changed", message));
+    }
     let served_names = vec![model.key.clone(), model.id.clone()];
-    let (forward_body, body_len) = body.into_forward_body(request_rewrite.as_deref()).await?;
+    let (forward_body, body_len) = if let Some(defaults) = model.generation_defaults.as_ref() {
+        body.into_forward_body_with_defaults(request_rewrite.as_deref(), defaults)
+            .await?
+    } else {
+        body.into_forward_body(request_rewrite.as_deref()).await?
+    };
     let pq = uri.path_and_query().map(|v| v.as_str()).unwrap_or("/");
     let url = format!("http://127.0.0.1:{}{pq}", cfg.splash.port);
     let mut req_builder = manager
@@ -1615,6 +1759,52 @@ impl Stream for ObservedStream {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddModelRequest {
+    id: Option<String>,
+    name: Option<String>,
+    aliases: Option<Vec<String>>,
+    generation_defaults: Option<crate::config::GenerationDefaults>,
+    lora: Option<crate::config::Lora>,
+    preset: Option<String>,
+    default: Option<bool>,
+    created: Option<f64>,
+}
+
+fn resolve_model_ref(cfg: &crate::config::Config, value: &str) -> Result<usize, ApiError> {
+    match cfg.resolve_checked(value) {
+        Ok(Some(slot)) => Ok(slot),
+        Ok(None) => Err(ApiError::model_not_found(value)),
+        Err(err) => Err(ApiError::new(
+            400,
+            "ambiguous_model",
+            format!("could not resolve model '{value}': {err:#}"),
+        )),
+    }
+}
+
+fn ensure_object_fields(payload: &Value, allowed: &[&str]) -> Result<(), ApiError> {
+    let object = payload.as_object().ok_or_else(|| {
+        ApiError::new(
+            400,
+            "invalid_request_error",
+            "request body must be a JSON object",
+        )
+    })?;
+    if let Some(field) = object
+        .keys()
+        .find(|field| !allowed.contains(&field.as_str()))
+    {
+        return Err(ApiError::new(
+            400,
+            "invalid_request_error",
+            format!("unknown field '{field}'"),
+        ));
+    }
+    Ok(())
+}
+
 fn optional_string(payload: &Value, field: &str) -> Result<Option<String>, ApiError> {
     match payload.get(field) {
         None | Some(Value::Null) => Ok(None),
@@ -1646,34 +1836,6 @@ fn string_list(payload: &Value, field: &str) -> Result<Vec<String>, ApiError> {
             400,
             "invalid_request_error",
             format!("{field} must be a list of strings"),
-        )),
-    }
-}
-
-fn string_map(
-    payload: &Value,
-    field: &str,
-) -> Result<std::collections::HashMap<String, String>, ApiError> {
-    match payload.get(field) {
-        None | Some(Value::Null) => Ok(std::collections::HashMap::new()),
-        Some(Value::Object(map)) => map
-            .iter()
-            .map(|(k, v)| {
-                v.as_str()
-                    .map(|s| (k.clone(), s.to_string()))
-                    .ok_or_else(|| {
-                        ApiError::new(
-                            400,
-                            "invalid_request_error",
-                            format!("{field} must be an object of strings"),
-                        )
-                    })
-            })
-            .collect(),
-        Some(_) => Err(ApiError::new(
-            400,
-            "invalid_request_error",
-            format!("{field} must be an object of strings"),
         )),
     }
 }

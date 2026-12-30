@@ -12,10 +12,12 @@
 //! - The 90-day retention is enforced continuously: in-memory day buckets are
 //!   pruned and `stats.jsonl` is compacted atomically (temp file + rename) by
 //!   the writer task — not only at startup.
-//! - The public JSON shapes of `/status` and `/v1/proxy/stats` are unchanged,
-//!   except that the `succeeded`/`failed`/`aborted` outcome counters were
-//!   removed from the stats JSON; [`summarize_records`] remains only as a
-//!   test/verification reference.
+//! - The existing `byModel` JSON rollup remains keyed by display name for
+//!   compatibility. The additive `byModelKey` rollup uses stable catalog keys
+//!   (legacy records without a key fall back to the display name); the
+//!   `succeeded`/`failed`/`aborted` outcome counters remain removed from the
+//!   stats JSON. [`summarize_records`] remains only as a test/verification
+//!   reference.
 //! - `modelStarts`/history stays a bounded ring buffer in `RouterState` and
 //!   is deliberately not part of this module.
 
@@ -167,12 +169,18 @@ fn parse_finished_ms(rec: &StatRecord) -> Option<i64> {
         .map(|d| d.timestamp_millis())
 }
 
-/// Modell-Name für Aggregat-Gruppierung (identisch zu `summarize_records`).
+/// Stabile Aggregat-Gruppierung nach dem Catalog-Key. Nur Records aus der
+/// Legacy-Persistenz ohne `model_key` fallen auf den Display-Namen zurück.
+/// Upstream-IDs werden nicht als Ersatz verwendet, da sie mehrfach vorkommen
+/// können und damit verschiedene Catalog-Modelle zusammenführen würden.
 fn model_key(rec: &StatRecord) -> String {
+    rec.model_key.clone().unwrap_or_else(|| model_name(rec))
+}
+
+/// Display-Name für das rückwärtskompatible `byModel`-Rollup.
+fn model_name(rec: &StatRecord) -> String {
     if rec.model.is_empty() {
-        rec.upstream_model
-            .clone()
-            .unwrap_or_else(|| "(unbekannt)".into())
+        "(unbekannt)".into()
     } else {
         rec.model.clone()
     }
@@ -194,7 +202,10 @@ struct Aggregates {
     /// Summen über alle in diesem Prozess abgeschlossenen Requests
     /// (Bildschirm: `stats.session`).
     session_total: Agg,
+    /// Primäre Aggregation nach stabilem Catalog-Key (`byModelKey`).
     session_by_model: BTreeMap<String, Agg>,
+    /// Legacy-Kompatibilität: `byModel` bleibt nach Display-Namen gruppiert.
+    session_by_model_display: BTreeMap<String, Agg>,
     /// Rollups pro lokalem Kalendertag; daraus werden `day`/`week`/`month`/
     /// `all` abgeleitet (Bildschirm: `stats.overall`).
     daily: BTreeMap<NaiveDate, DayBucket>,
@@ -206,7 +217,10 @@ struct DayBucket {
     /// Retention-Pruning benötigt (ein Tag darf erst fallen, wenn alle seine
     /// Records älter als das 90-Tage-Fenster sind).
     max_finished_ms: i64,
+    /// Primäre Aggregation nach stabilem Catalog-Key (`byModelKey`).
     by_model: BTreeMap<String, Agg>,
+    /// Legacy-Kompatibilität: `byModel` bleibt nach Display-Namen gruppiert.
+    by_model_display: BTreeMap<String, Agg>,
 }
 
 impl DayBucket {
@@ -214,12 +228,17 @@ impl DayBucket {
         Self {
             max_finished_ms: ts_ms,
             by_model: BTreeMap::new(),
+            by_model_display: BTreeMap::new(),
         }
     }
 
     fn add(&mut self, rec: &StatRecord, ts_ms: i64) {
         self.max_finished_ms = self.max_finished_ms.max(ts_ms);
         self.by_model.entry(model_key(rec)).or_default().add(rec);
+        self.by_model_display
+            .entry(model_name(rec))
+            .or_default()
+            .add(rec);
     }
 }
 
@@ -441,8 +460,14 @@ impl StatsEngine {
         {
             let mut agg = lock_stats(&self.agg);
             agg.session_total.add(rec);
-            let name = model_key(rec);
-            agg.session_by_model.entry(name).or_default().add(rec);
+            agg.session_by_model
+                .entry(model_key(rec))
+                .or_default()
+                .add(rec);
+            agg.session_by_model_display
+                .entry(model_name(rec))
+                .or_default()
+                .add(rec);
             if let Some(ts) = ts_ms {
                 bucket_day(&mut agg, rec, ts);
             }
@@ -473,17 +498,32 @@ impl StatsEngine {
 
     /// Prefill-Rate eines Modells in Tokens/Sekunde für die Fortschritts-
     /// Schätzung aktiver Streaming-Requests: zuerst die laufende Session
-    /// (aktuelle Modell-Instanz), sonst die Tages-Rollups. `None`, wenn noch
-    /// keine Prefill-Messung für das Modell vorliegt — dann zeigt die
-    /// Statusseite einen unbestimmten Balken statt einer erfundenen Zahl.
+    /// (aktuelle Modell-Instanz), sonst die Tages-Rollups. `model` kann ein
+    /// stabiler Catalog-Key oder — für ältere Aufrufer — ein Display-Name
+    /// sein. Stabile Keys haben Vorrang; `None` ohne Prefill-Messung.
     pub fn prefill_rate_for_model(&self, model: &str) -> Option<f64> {
         let agg = lock_stats(&self.agg);
-        if let Some(rate) = agg.session_by_model.get(model).and_then(Agg::prefill_rate) {
+        let stable_key = agg.session_by_model.contains_key(model)
+            || agg
+                .daily
+                .values()
+                .any(|bucket| bucket.by_model.contains_key(model));
+        let session = if stable_key {
+            &agg.session_by_model
+        } else {
+            &agg.session_by_model_display
+        };
+        if let Some(rate) = session.get(model).and_then(Agg::prefill_rate) {
             return Some(rate);
         }
         let mut merged = Agg::default();
         for bucket in agg.daily.values() {
-            if let Some(model_agg) = bucket.by_model.get(model) {
+            let model_agg = if stable_key {
+                bucket.by_model.get(model)
+            } else {
+                bucket.by_model_display.get(model)
+            };
+            if let Some(model_agg) = model_agg {
                 merged.merge(model_agg);
             }
         }
@@ -515,10 +555,11 @@ impl StatsEngine {
             now,
             &agg.session_total,
             &agg.session_by_model,
+            &agg.session_by_model_display,
         );
         let boundary_date = from_ms.and_then(local_date_ms);
-        let (total, by_model) = range_aggs(&agg.daily, boundary_date);
-        let overall = summary_json(range, from_ms, now, &total, &by_model);
+        let (total, by_model, by_model_display) = range_aggs(&agg.daily, boundary_date);
+        let overall = summary_json(range, from_ms, now, &total, &by_model, &by_model_display);
         (session, overall)
     }
 
@@ -829,6 +870,7 @@ fn summary_from_parts(
 ) -> Value {
     let mut total = Agg::default();
     let mut by_model: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut by_model_display: BTreeMap<String, Agg> = BTreeMap::new();
     for rec in records {
         if let Some(from) = from_ms {
             let t = parse_finished_ms(rec).unwrap_or(i64::MIN);
@@ -837,20 +879,26 @@ fn summary_from_parts(
             }
         }
         total.add(rec);
-        let name = model_key(rec);
-        by_model.entry(name).or_default().add(rec);
+        by_model.entry(model_key(rec)).or_default().add(rec);
+        by_model_display
+            .entry(model_name(rec))
+            .or_default()
+            .add(rec);
     }
-    summary_json(range, from_ms, now, &total, &by_model)
+    summary_json(range, from_ms, now, &total, &by_model, &by_model_display)
 }
 
 /// Einzige Quelle der öffentlichen Summary-JSON-Form (`/status`,
-/// `/v1/proxy/stats`): Engine und Referenz bauen hieraus.
+/// `/v1/proxy/stats`): Engine und Referenz bauen hieraus. `byModel` bleibt aus
+/// Kompatibilitätsgründen nach Display-Namen gruppiert; `byModelKey` ist die
+/// additive, stabile Catalog-Key-Aggregation (Legacy ohne Key: Display-Name).
 fn summary_json(
     range: &str,
     from_ms: Option<i64>,
     now: DateTime<Utc>,
     total: &Agg,
     by_model: &BTreeMap<String, Agg>,
+    by_model_display: &BTreeMap<String, Agg>,
 ) -> Value {
     let from_value = match from_ms {
         Some(ms) => Utc
@@ -861,8 +909,12 @@ fn summary_json(
         None => Value::Null,
     };
     let mut by_model_json = Map::new();
-    for (name, agg) in by_model {
+    for (name, agg) in by_model_display {
         by_model_json.insert(name.clone(), agg.to_json());
+    }
+    let mut by_model_key_json = Map::new();
+    for (key, agg) in by_model {
+        by_model_key_json.insert(key.clone(), agg.to_json());
     }
     json!({
         "range": range,
@@ -870,6 +922,7 @@ fn summary_json(
         "to": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "totals": total.to_json(),
         "byModel": Value::Object(by_model_json),
+        "byModelKey": Value::Object(by_model_key_json),
     })
 }
 
@@ -879,9 +932,10 @@ fn summary_json(
 fn range_aggs(
     daily: &BTreeMap<NaiveDate, DayBucket>,
     boundary: Option<NaiveDate>,
-) -> (Agg, BTreeMap<String, Agg>) {
+) -> (Agg, BTreeMap<String, Agg>, BTreeMap<String, Agg>) {
     let mut total = Agg::default();
     let mut by_model: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut by_model_display: BTreeMap<String, Agg> = BTreeMap::new();
     for (day, bucket) in daily {
         if let Some(boundary) = boundary
             && day < &boundary
@@ -892,8 +946,11 @@ fn range_aggs(
             total.merge(agg);
             by_model.entry(name.clone()).or_default().merge(agg);
         }
+        for (name, agg) in &bucket.by_model_display {
+            by_model_display.entry(name.clone()).or_default().merge(agg);
+        }
     }
-    (total, by_model)
+    (total, by_model, by_model_display)
 }
 
 #[cfg(test)]
@@ -1009,6 +1066,75 @@ mod tests {
         let (_, engine_all) = engine.snapshot_at("all", None, now);
         assert_eq!(reference["totals"], engine_all["totals"]);
         assert_eq!(reference["byModel"], engine_all["byModel"]);
+    }
+
+    /// Stabile Catalog-Keys bleiben auch bei Umbenennungen und gleichem
+    /// Display-Namen getrennt; Legacy-Records ohne Key verwenden den Namen.
+    #[test]
+    fn stable_model_key_aggregation_handles_renames_and_legacy_records() {
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let mut old_name = record(1, now_ms - 1_000, "Old-Name", "ok");
+        old_name.model_key = Some("catalog-a".into());
+        old_name.upstream_model = Some("shared-upstream".into());
+        let mut new_name = record(2, now_ms - 2_000, "New-Name", "ok");
+        new_name.model_key = Some("catalog-a".into());
+        new_name.upstream_model = Some("shared-upstream".into());
+        let mut first_shared = record(3, now_ms - 3_000, "Shared-Display", "ok");
+        first_shared.model_key = Some("catalog-b".into());
+        first_shared.upstream_model = Some("shared-upstream".into());
+        let mut second_shared = record(4, now_ms - 4_000, "Shared-Display", "ok");
+        second_shared.model_key = Some("catalog-c".into());
+        second_shared.upstream_model = Some("shared-upstream".into());
+        let mut legacy = record(5, now_ms - 5_000, "Legacy-Model", "ok");
+        legacy.model_key = None;
+        legacy.upstream_model = Some("shared-upstream".into());
+        let records = vec![old_name, new_name, first_shared, second_shared, legacy];
+
+        let engine = in_memory_engine();
+        for rec in &records {
+            engine.record(rec);
+        }
+        let (session, overall) = engine.snapshot_at("all", None, now);
+        assert_eq!(overall, summarize_at(&records, "all", None, now));
+
+        for summary in [&session, &overall] {
+            let by_key = summary["byModelKey"].as_object().unwrap();
+            assert_eq!(by_key.len(), 4);
+            assert_eq!(by_key["catalog-a"]["requests"], 2);
+            assert_eq!(by_key["catalog-b"]["requests"], 1);
+            assert_eq!(by_key["catalog-c"]["requests"], 1);
+            assert_eq!(by_key["Legacy-Model"]["requests"], 1);
+            assert!(!by_key.contains_key("shared-upstream"));
+
+            let by_name = summary["byModel"].as_object().unwrap();
+            assert_eq!(by_name["Old-Name"]["requests"], 1);
+            assert_eq!(by_name["New-Name"]["requests"], 1);
+            assert_eq!(by_name["Shared-Display"]["requests"], 2);
+            assert_eq!(by_name["Legacy-Model"]["requests"], 1);
+        }
+    }
+
+    /// Prefill-Lookup bevorzugt stabile Keys und akzeptiert weiterhin
+    /// Display-Namen für legacy Aufrufer.
+    #[test]
+    fn prefill_lookup_supports_stable_keys_and_legacy_display_names() {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut first = record(1, now_ms - 1_000, "Display-A", "ok");
+        first.model_key = Some("catalog-a".into());
+        first.prefill_tokens = Some(100.0);
+        first.prefill_tok_per_sec = Some(100.0);
+        let mut second = record(2, now_ms - 2_000, "Display-B", "ok");
+        second.model_key = Some("catalog-b".into());
+        second.prefill_tokens = Some(100.0);
+        second.prefill_tok_per_sec = Some(200.0);
+        let engine = in_memory_engine();
+        engine.record(&first);
+        engine.record(&second);
+        assert_eq!(engine.prefill_rate_for_model("catalog-a"), Some(100.0));
+        assert_eq!(engine.prefill_rate_for_model("catalog-b"), Some(200.0));
+        assert_eq!(engine.prefill_rate_for_model("Display-A"), Some(100.0));
+        assert_eq!(engine.prefill_rate_for_model("Display-B"), Some(200.0));
     }
 
     /// Range-Grenze ist inklusiv: Record exakt auf lokaler Mitternacht zählt

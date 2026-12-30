@@ -7,8 +7,10 @@ mod http;
 mod instance;
 mod json_stream;
 mod logger;
+mod lora;
 mod management;
 mod manager;
+mod model_presets;
 mod runtime;
 mod shutdown;
 mod splash_output;
@@ -217,6 +219,22 @@ enum DoctorFormat {
 enum ModelsCliCommand {
     /// List configured models with their stable keys
     List,
+    /// List curated model presets
+    Presets,
+    /// Add a curated model preset to models.json
+    AddPreset {
+        /// Preset ID
+        preset: String,
+        /// Override the preset display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Override the preset aliases
+        #[arg(long = "alias")]
+        aliases: Vec<String>,
+        /// Make this the default model
+        #[arg(long)]
+        default: bool,
+    },
     /// Add a model to models.json
     Add {
         /// Hugging Face model id (as used by Splash, e.g. unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL)
@@ -230,9 +248,27 @@ enum ModelsCliCommand {
         /// Extra argument passed to Splash (repeatable)
         #[arg(long = "arg")]
         args: Vec<String>,
-        /// Extra environment variable KEY=VALUE (repeatable)
+        /// Extra environment variable KEY=VALUE (repeatable, legacy only)
         #[arg(long = "env")]
         env: Vec<String>,
+        /// Generation default temperature (0–2)
+        #[arg(long)]
+        temperature: Option<f64>,
+        /// Generation default top-p (0–1)
+        #[arg(long = "top-p")]
+        top_p: Option<f64>,
+        /// Generation default top-k
+        #[arg(long = "top-k")]
+        top_k: Option<u64>,
+        /// LoRA repository ID
+        #[arg(long = "lora-id")]
+        lora_id: Option<String>,
+        /// LoRA revision
+        #[arg(long = "lora-revision")]
+        lora_revision: Option<String>,
+        /// LoRA local path
+        #[arg(long = "lora-path")]
+        lora_path: Option<PathBuf>,
         /// Make this the default model
         #[arg(long)]
         default: bool,
@@ -1209,8 +1245,59 @@ fn print_model_catalog(catalog: &serde_json::Value) {
     }
 }
 
+fn cli_model_slot(cfg: &Config, value: &str) -> Result<usize> {
+    cfg.resolve_checked(value)?
+        .ok_or_else(|| anyhow!("model '{value}' not found"))
+}
+
+fn cli_model_key(cfg: &Config, slot: usize) -> Result<String> {
+    cfg.model(slot)
+        .map(|model| model.key.clone())
+        .ok_or_else(|| anyhow!("model slot {slot} is no longer active"))
+}
+
 async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Result<()> {
+    let action = match action {
+        ModelsCliCommand::AddPreset {
+            preset,
+            name,
+            aliases,
+            default,
+        } => {
+            let preset = crate::model_presets::preset_by_id(&preset)
+                .ok_or_else(|| anyhow!("unknown model preset '{preset}'"))?;
+            ModelsCliCommand::Add {
+                id: preset.id,
+                name: name.or(Some(preset.name)),
+                aliases: if aliases.is_empty() {
+                    preset.aliases
+                } else {
+                    aliases
+                },
+                args: Vec::new(),
+                env: Vec::new(),
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                lora_id: None,
+                lora_revision: None,
+                lora_path: None,
+                default,
+            }
+        }
+        other => other,
+    };
     match action {
+        ModelsCliCommand::AddPreset { .. } => {
+            unreachable!("add-preset is normalized before command execution")
+        }
+        ModelsCliCommand::Presets => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&crate::model_presets::curated_models())?
+            );
+            Ok(())
+        }
         ModelsCliCommand::List => {
             let cfg = Config::load(&config_path);
             if let Ok(cfg) = &cfg
@@ -1245,14 +1332,41 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
             aliases,
             args,
             env,
+            temperature,
+            top_p,
+            top_k,
+            lora_id,
+            lora_revision,
+            lora_path,
             default,
         } => {
+            let generation_defaults = if temperature.is_some() || top_p.is_some() || top_k.is_some()
+            {
+                Some(config::GenerationDefaults {
+                    temperature,
+                    top_p,
+                    top_k,
+                })
+            } else {
+                None
+            };
+            let lora = if lora_id.is_some() || lora_path.is_some() {
+                Some(config::Lora {
+                    id: lora_id.ok_or_else(|| anyhow!("--lora-path requires --lora-id"))?,
+                    revision: lora_revision,
+                    path: lora_path,
+                })
+            } else {
+                None
+            };
             let input = catalog::NewModel {
                 id,
                 name,
                 aliases,
                 args,
                 env: parse_env_pairs(&env)?,
+                generation_defaults,
+                lora,
                 created: None,
             };
             let loaded = match Config::load(&config_path) {
@@ -1296,10 +1410,7 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
                 );
                 return Ok(());
             }
-            let model = cfg.add_model(input)?;
-            if default {
-                cfg.set_default_model(model.slot)?;
-            }
+            let model = cfg.add_model_with_default(input, default)?;
             println!("Added model {} ({})", model.name, model.key);
             Ok(())
         }
@@ -1313,10 +1424,8 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
                 bail!("--alias and --clear-aliases cannot be combined");
             }
             let cfg = Config::load(&config_path)?;
-            let slot = cfg
-                .resolve_ref(&model)
-                .ok_or_else(|| anyhow!("model '{model}' not found"))?;
-            let key = cfg.require_model(slot).key.clone();
+            let slot = cli_model_slot(&cfg, &model)?;
+            let key = cli_model_key(&cfg, slot)?;
             let new_aliases = if clear_aliases {
                 Some(Vec::new())
             } else if aliases.is_empty() {
@@ -1353,10 +1462,8 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
         }
         ModelsCliCommand::Default { model } => {
             let cfg = Config::load(&config_path)?;
-            let slot = cfg
-                .resolve_ref(&model)
-                .ok_or_else(|| anyhow!("model '{model}' not found"))?;
-            let key = cfg.require_model(slot).key.clone();
+            let slot = cli_model_slot(&cfg, &model)?;
+            let key = cli_model_key(&cfg, slot)?;
             if let Some(port) = running_server_port(&cfg).await {
                 let updated = server_model_request(
                     &cfg,
@@ -1379,20 +1486,17 @@ async fn models_command(config_path: PathBuf, action: ModelsCliCommand) -> Resul
         }
         ModelsCliCommand::Remove { model, new_default } => {
             let cfg = Config::load(&config_path)?;
-            let slot = cfg
-                .resolve_ref(&model)
-                .ok_or_else(|| anyhow!("model '{model}' not found"))?;
-            let key = cfg.require_model(slot).key.clone();
+            let slot = cli_model_slot(&cfg, &model)?;
+            let key = cli_model_key(&cfg, slot)?;
             let new_default_slot = match new_default {
-                Some(name) => Some(
-                    cfg.resolve_ref(&name)
-                        .ok_or_else(|| anyhow!("model '{name}' not found"))?,
-                ),
+                Some(name) => Some(cli_model_slot(&cfg, &name)?),
                 None => None,
             };
             if let Some(port) = running_server_port(&cfg).await {
-                let body =
-                    new_default_slot.map(|s| json!({"newDefault": cfg.require_model(s).key}));
+                let body = match new_default_slot {
+                    Some(slot) => Some(json!({"newDefault": cli_model_key(&cfg, slot)?})),
+                    None => None,
+                };
                 let removed = server_model_request(
                     &cfg,
                     port,

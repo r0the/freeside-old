@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The local listener is not configurable: it always binds to loopback.
 pub const LOCAL_LISTEN_HOST: &str = "127.0.0.1";
@@ -47,7 +48,7 @@ pub struct ManagementFile {
     pub port: Option<u16>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireguardPeerFile {
     #[serde(default)]
@@ -64,7 +65,7 @@ pub struct WireguardPeerFile {
     pub note: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireguardConfigFile {
     #[serde(default)]
@@ -115,7 +116,7 @@ pub struct WireguardAdminFile {
     pub enabled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SplashFile {
     #[serde(default = "default_splash_command")]
@@ -171,7 +172,111 @@ pub enum SizeSpec {
     Text(String),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Optional generation parameters stored with a model.
+///
+/// The values are deliberately optional: a model can override only one of the
+/// generation defaults without having to repeat the others.  Validation is
+/// performed both when deserializing a catalog and when constructing a
+/// `NewModel`, so programmatically built values cannot bypass the limits.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerationDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u64>,
+}
+
+impl GenerationDefaults {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(value) = self.temperature {
+            if !value.is_finite() || !(0.0..=2.0).contains(&value) {
+                bail!("generationDefaults.temperature must be finite and between 0 and 2");
+            }
+        }
+        if let Some(value) = self.top_p {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                bail!("generationDefaults.topP must be finite and between 0 and 1");
+            }
+        }
+        // `top_k` is an unsigned integer, which makes negative and fractional
+        // values unrepresentable in the typed API.  JSON deserialization also
+        // rejects those values instead of silently truncating them.
+        Ok(())
+    }
+}
+
+/// A LoRA adapter referenced by a model.
+///
+/// `path` is a local path, not a URL or a remote adapter identifier.  Keep the
+/// legacy `args` representation on `Model`/`ModelFile` for compatibility, but
+/// use this typed value whenever the newer configuration is available.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Lora {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+/// Compatibility aliases for callers that use the capitalization from the
+/// LoRA acronym rather than the Rust-style `Lora` name.
+#[allow(dead_code)]
+pub type LoRa = Lora;
+#[allow(dead_code)]
+pub type LoRA = Lora;
+#[allow(dead_code)]
+pub type LoraConfig = Lora;
+
+impl Lora {
+    pub fn validate(&self) -> Result<()> {
+        if self.id.trim().is_empty() {
+            bail!("lora.id must be a non-empty string");
+        }
+        validate_lora_location(&self.id, "lora.id")?;
+        if let Some(revision) = &self.revision
+            && revision.trim().is_empty()
+        {
+            bail!("lora.revision must be a non-empty string when set");
+        }
+        if let Some(path) = &self.path {
+            validate_lora_path(path)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_lora_path(path: &Path) -> Result<()> {
+    let value = path.to_string_lossy();
+    if value.trim().is_empty() {
+        bail!("lora.path must be a non-empty local path");
+    }
+    validate_lora_location(&value, "lora.path")
+}
+
+fn validate_lora_location(value: &str, field: &str) -> Result<()> {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("://")
+        || ["http:", "https:", "file:", "ftp:", "mailto:", "data:"]
+            .iter()
+            .any(|scheme| lower.starts_with(scheme))
+    {
+        bail!("{field} must not be a URL");
+    }
+    // Check both Unix and Windows separators.  In particular, do not merely
+    // reject the substring "..": names such as `adapter..v2` are valid.
+    let normalized = value.replace('\\', "/");
+    if normalized.split('/').any(|component| component == "..") {
+        bail!("{field} must not contain path traversal");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelFile {
     pub id: String,
@@ -183,11 +288,15 @@ pub struct ModelFile {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_defaults: Option<GenerationDefaults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora: Option<Lora>,
     #[serde(default)]
     pub created: Option<f64>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigFile {
     #[serde(default)]
@@ -262,7 +371,6 @@ impl DependenciesConfig {
     }
 }
 
-#[derive(Debug)]
 pub struct Config {
     pub config_path: PathBuf,
     pub listen: ListenConfig,
@@ -277,6 +385,16 @@ pub struct Config {
     pub catalog: Catalog,
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Config")
+            .field("config_path", &self.config_path)
+            .field("catalog", &self.catalog)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagementConfig {
     /// `None` disables the additional management-only listener.
@@ -284,7 +402,7 @@ pub struct ManagementConfig {
     pub port: u16,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WireguardConfig {
     pub enabled: bool,
     pub bind: String,
@@ -306,7 +424,7 @@ pub struct WireguardConfig {
     pub state_dir: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WireguardPeer {
     pub name: String,
     pub public_key: String,
@@ -368,7 +486,7 @@ impl Cidr4 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SplashConfig {
     pub command: String,
     pub port: u16,
@@ -385,7 +503,7 @@ pub struct SplashConfig {
     pub stats_file: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Model {
     /// Stable, never-reused catalog key (also used as Splash served-model-name
     /// and in log/stat records).
@@ -396,18 +514,115 @@ pub struct Model {
     pub name: String,
     pub id: String,
     pub aliases: Vec<String>,
+    /// Legacy command-line arguments remain available to the manager.  New
+    /// code should use `generation_defaults` and `lora` instead.
     pub args: Vec<String>,
+    /// Legacy environment remains readable for compatibility.  It is never
+    /// interpreted as typed generation/LoRA configuration.
     pub env: HashMap<String, String>,
+    pub generation_defaults: Option<GenerationDefaults>,
+    pub lora: Option<Lora>,
     pub created: f64,
 }
 
-impl Model {
-    pub fn lora(&self) -> Option<String> {
-        self.args
-            .windows(2)
-            .find(|w| w[0] == "--lora")
-            .map(|w| w[1].clone())
+impl std::fmt::Debug for Model {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Model")
+            .field("key", &self.key)
+            .field("slot", &self.slot)
+            .field("name", &self.name)
+            .field("id", &self.id)
+            .field("aliases", &self.aliases)
+            .field("args", &"[redacted]")
+            .field("env", &"[redacted]")
+            .field("generation_defaults", &self.generation_defaults)
+            .field("lora", &self.lora.as_ref().map(|lora| lora.id.clone()))
+            .field("created", &self.created)
+            .finish()
     }
+}
+
+impl Model {
+    /// Returns the legacy string representation used by the existing status
+    /// API.  The typed representation is available as `model.lora`.
+    pub fn lora(&self) -> Option<String> {
+        self.lora.as_ref().map(|lora| lora.id.clone()).or_else(|| {
+            self.args
+                .windows(2)
+                .find(|w| w[0] == "--lora")
+                .map(|w| w[1].clone())
+        })
+    }
+}
+
+/// Converts only the explicitly supported legacy LoRA argument forms.  Unknown
+/// arguments (including unknown environment variables) are left untouched and
+/// are not guessed to be typed configuration.
+pub(crate) fn lora_from_legacy_args(args: &[String]) -> Result<Option<Lora>> {
+    let mut id = None;
+    let mut revision = None;
+    let mut path = None;
+    let mut saw_lora_flag = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = &args[i];
+        let (flag, inline_value) = if let Some(value) = arg.strip_prefix("--lora=") {
+            ("--lora", Some(value.to_string()))
+        } else if let Some(value) = arg.strip_prefix("--lora-id=") {
+            ("--lora-id", Some(value.to_string()))
+        } else if let Some(value) = arg.strip_prefix("--lora-revision=") {
+            ("--lora-revision", Some(value.to_string()))
+        } else if let Some(value) = arg.strip_prefix("--lora-path=") {
+            ("--lora-path", Some(value.to_string()))
+        } else {
+            (arg.as_str(), None)
+        };
+
+        let destination = match flag {
+            "--lora" | "--lora-id" => Some(&mut id),
+            "--lora-revision" => Some(&mut revision),
+            "--lora-path" => Some(&mut path),
+            _ => None,
+        };
+        let Some(destination) = destination else {
+            i += 1;
+            continue;
+        };
+        saw_lora_flag = true;
+        let value = match inline_value {
+            Some(value) => value,
+            None => {
+                let Some(value) = args.get(i + 1) else {
+                    bail!("{flag} requires a value");
+                };
+                if value.starts_with("--") {
+                    bail!("{flag} requires a value");
+                }
+                i += 1;
+                value.clone()
+            }
+        };
+        if destination.replace(value).is_some() {
+            bail!("{flag} must not be specified more than once");
+        }
+        i += 1;
+    }
+
+    if !saw_lora_flag {
+        return Ok(None);
+    }
+    let Some(id) = id else {
+        bail!("legacy LoRA arguments require --lora or --lora-id");
+    };
+    let lora = Lora {
+        id,
+        revision,
+        path: path.map(PathBuf::from),
+    };
+    lora.validate()?;
+    Ok(Some(lora))
 }
 
 pub fn expand_home(value: &str) -> PathBuf {
@@ -675,11 +890,16 @@ impl Config {
         };
 
         let catalog_path = Catalog::path_for_state_dir(&state_dir);
-        let catalog = match Catalog::load(catalog_path.clone())? {
-            Some(catalog) => catalog,
-            None if !cfg.models.is_empty() => {
-                Catalog::from_legacy(catalog_path, &cfg.models, cfg.default_model.as_deref())?
-            }
+        let (catalog, migrate_legacy) = match Catalog::load(catalog_path.clone())? {
+            Some(catalog) => (catalog, false),
+            None if !cfg.models.is_empty() => (
+                Catalog::from_legacy(
+                    catalog_path.clone(),
+                    &cfg.models,
+                    cfg.default_model.as_deref(),
+                )?,
+                true,
+            ),
             None => bail!(
                 "No models configured: create {} (e.g. with `freeside models add`) or declare legacy models[] in config.json once for migration",
                 catalog_path.display()
@@ -701,7 +921,7 @@ impl Config {
         }
         let grace_ms = (grace_secs * 1000.0).round() as u64;
 
-        Ok(Self {
+        let config = Self {
             config_path,
             listen: cfg.listen,
             management,
@@ -737,27 +957,41 @@ impl Config {
             ddns,
             dependencies: DependenciesConfig::from_file(cfg.dependencies.as_ref()),
             catalog,
-        })
+        };
+        if migrate_legacy {
+            // Persist only after every other configuration field has passed
+            // validation. The catalog lock makes the check/write race-safe.
+            config.catalog.ensure_persisted()?;
+        }
+        Ok(config)
     }
 
     pub fn resolve(&self, name: &str) -> Option<usize> {
         self.catalog.resolve(name)
     }
 
-    /// Resolves a model by client name/alias or by its stable catalog key.
-    pub fn resolve_ref(&self, value: &str) -> Option<usize> {
-        self.resolve(value)
-            .or_else(|| self.model_by_key(value).map(|m| m.slot))
+    /// Checked reference resolution: stable key, then name/alias, then exactly
+    /// one active upstream id.  `Ok(None)` means not found; an ambiguous
+    /// upstream id is returned as an error rather than being hidden by the
+    /// legacy Option-based API.
+    pub fn resolve_checked(&self, value: &str) -> Result<Option<usize>> {
+        self.catalog.resolve_checked(value)
+    }
+
+    #[allow(dead_code)]
+    pub fn resolve_ref_checked(&self, value: &str) -> Result<Option<usize>> {
+        self.resolve_checked(value)
+    }
+
+    /// Checked variant for callers that require an existing model.
+    #[allow(dead_code)]
+    pub fn require_resolved(&self, value: &str) -> Result<usize> {
+        self.resolve_checked(value)?
+            .ok_or_else(|| anyhow!("model '{value}' not found"))
     }
 
     pub fn model(&self, slot: usize) -> Option<std::sync::Arc<Model>> {
         self.catalog.model(slot)
-    }
-
-    pub fn require_model(&self, slot: usize) -> std::sync::Arc<Model> {
-        self.catalog
-            .model(slot)
-            .unwrap_or_else(|| panic!("unknown or removed model slot {slot}"))
     }
 
     pub fn models(&self) -> Vec<std::sync::Arc<Model>> {
@@ -785,6 +1019,18 @@ impl Config {
 
     pub fn add_model(&self, input: NewModel) -> Result<std::sync::Arc<Model>> {
         self.catalog.add(input)
+    }
+
+    pub fn add_model_with_default(
+        &self,
+        input: NewModel,
+        make_default: bool,
+    ) -> Result<std::sync::Arc<Model>> {
+        if make_default {
+            self.catalog.add_with_default(input, true)
+        } else {
+            self.add_model(input)
+        }
     }
 
     pub fn remove_model(
@@ -831,7 +1077,19 @@ pub(crate) struct ConfigFileLock {
     _file: std::fs::File,
 }
 
+const CONFIG_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) fn lock_config_file(config_path: &Path) -> Result<ConfigFileLock> {
+    lock_config_file_timeout(config_path, CONFIG_LOCK_TIMEOUT)
+}
+
+/// Acquires the advisory lock with a bounded wait.  A stale lock holder must
+/// not be able to block model management forever; callers still get the
+/// original I/O error for errors other than a would-block condition.
+pub(crate) fn lock_config_file_timeout(
+    config_path: &Path,
+    timeout: Duration,
+) -> Result<ConfigFileLock> {
     let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let name = config_path
@@ -847,13 +1105,28 @@ pub(crate) fn lock_config_file(config_path: &Path) -> Result<ConfigFileLock> {
         .open(&lock_path)
         .with_context(|| format!("open config lock {}", lock_path.display()))?;
     let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    let started = Instant::now();
     loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
             break;
         }
         let err = std::io::Error::last_os_error();
         if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        let would_block = err.kind() == std::io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN);
+        if would_block {
+            if started.elapsed() >= timeout {
+                bail!(
+                    "timed out after {:?} waiting for config lock {}",
+                    timeout,
+                    lock_path.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
             continue;
         }
         return Err(err).with_context(|| format!("lock config {}", config_path.display()));
@@ -875,6 +1148,25 @@ pub(crate) fn read_config_json(config_path: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Legacy migration now persists immediately. Give every test load its
+    /// own state directory and reset managed files between fixture rewrites,
+    /// so a previous fixture cannot mask a validation error in the next one.
+    fn load_isolated(path: &Path, dir: &Path) -> Result<Config> {
+        let raw = std::fs::read_to_string(path)?;
+        let mut value: Value = serde_json::from_str(&raw)?;
+        if value.get("splash").is_some_and(Value::is_object) {
+            value["splash"]["stateFile"] = serde_json::json!(dir.join("state.json"));
+        }
+        std::fs::write(path, serde_json::to_vec(&value)?)?;
+        for name in ["models.json", "wireguard-peers.json"] {
+            let managed = dir.join(name);
+            if managed.is_file() {
+                std::fs::remove_file(managed)?;
+            }
+        }
+        Config::load(path)
+    }
 
     #[test]
     fn parses_sizes() {
@@ -913,6 +1205,109 @@ mod tests {
     }
 
     #[test]
+    fn validates_typed_generation_defaults_and_lora() {
+        for temperature in [f64::NAN, f64::INFINITY, -0.1, 2.1] {
+            let defaults = GenerationDefaults {
+                temperature: Some(temperature),
+                ..Default::default()
+            };
+            assert!(defaults.validate().is_err());
+        }
+        for top_p in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            let defaults = GenerationDefaults {
+                top_p: Some(top_p),
+                ..Default::default()
+            };
+            assert!(defaults.validate().is_err());
+        }
+        assert!(
+            GenerationDefaults {
+                temperature: Some(0.0),
+                top_p: Some(1.0),
+                top_k: Some(0),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            GenerationDefaults {
+                temperature: Some(2.0),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_str::<GenerationDefaults>(r#"{"topK":-1}"#).is_err(),
+            "negative top_k must not be accepted"
+        );
+        assert!(
+            serde_json::from_str::<GenerationDefaults>(r#"{"topK":1.5}"#).is_err(),
+            "fractional top_k must not be accepted"
+        );
+
+        for path in [
+            "",
+            "../adapter",
+            "safe/../../adapter",
+            "..\\adapter",
+            "https://example.com/adapter",
+            "file:///tmp/adapter",
+        ] {
+            let lora = Lora {
+                id: "adapter".into(),
+                revision: None,
+                path: Some(PathBuf::from(path)),
+            };
+            assert!(lora.validate().is_err(), "path {path:?} must be rejected");
+        }
+        assert!(
+            Lora {
+                id: "adapter".into(),
+                revision: Some("v1".into()),
+                path: Some(PathBuf::from("/tmp/adapter..v2")),
+            }
+            .validate()
+            .is_ok()
+        );
+        for id in [" ", "../adapter", "https://example.com/adapter"] {
+            assert!(
+                Lora {
+                    id: id.into(),
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn converts_only_known_legacy_lora_arguments() {
+        let unknown = vec![
+            "--temperature".into(),
+            "0.5".into(),
+            "--lora-other".into(),
+            "adapter".into(),
+        ];
+        assert!(lora_from_legacy_args(&unknown).unwrap().is_none());
+
+        let args = vec![
+            "--lora".into(),
+            "adapter".into(),
+            "--lora-revision".into(),
+            "v1".into(),
+            "--lora-path=/tmp/adapter".into(),
+            "--unknown".into(),
+        ];
+        let lora = lora_from_legacy_args(&args).unwrap().unwrap();
+        assert_eq!(lora.id, "adapter");
+        assert_eq!(lora.revision.as_deref(), Some("v1"));
+        assert_eq!(lora.path, Some(PathBuf::from("/tmp/adapter")));
+        assert!(lora_from_legacy_args(&["--lora".into()]).is_err());
+    }
+
+    #[test]
     fn loads_valid_config_and_rejects_duplicates() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -925,22 +1320,16 @@ mod tests {
             ]
         });
         std::fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.models().len(), 2);
         assert_eq!(cfg.default_model(), 0);
         assert_eq!(cfg.resolve("a"), Some(0));
         assert_eq!(cfg.resolve("B"), Some(1));
         assert_eq!(cfg.max_body_bytes, 128 * 1024 * 1024);
-        assert_eq!(
-            cfg.splash.state_file,
-            expand_home("~/Library/Application Support/Freeside/state.json")
-        );
-        assert_eq!(
-            cfg.splash.stats_file,
-            expand_home("~/Library/Application Support/Freeside/stats.jsonl")
-        );
+        assert_eq!(cfg.splash.state_file, dir.path().join("state.json"));
+        assert_eq!(cfg.splash.stats_file, dir.path().join("stats.jsonl"));
         assert!(!cfg.splash.api_key.is_empty());
-        let other = Config::load(&path).unwrap();
+        let other = load_isolated(&path, dir.path()).unwrap();
         assert_ne!(
             cfg.splash.api_key, other.splash.api_key,
             "every load generates a fresh internal Splash API key"
@@ -955,7 +1344,7 @@ mod tests {
             ]
         });
         std::fs::write(&path, serde_json::to_vec(&duplicate).unwrap()).unwrap();
-        assert!(Config::load(&path).is_err());
+        assert!(load_isolated(&path, dir.path()).is_err());
 
         let same_ports = serde_json::json!({
             "splash": {"port": 9000},
@@ -963,7 +1352,29 @@ mod tests {
             "models": [{"name": "A", "id": "owner/A"}]
         });
         std::fs::write(&path, serde_json::to_vec(&same_ports).unwrap()).unwrap();
-        assert!(Config::load(&path).is_err());
+        assert!(load_isolated(&path, dir.path()).is_err());
+    }
+
+    #[test]
+    fn legacy_migration_is_persisted_during_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let value = serde_json::json!({
+            "splash": {"command": "splash", "port": 9001,
+                       "stateFile": dir.path().join("state.json")},
+            "listen": {"port": 9000},
+            "models": [{"name": "A", "id": "owner/A"}]
+        });
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        // stateFile's parent is the state directory, so the catalog is next
+        // to state.json.
+        let catalog_path = dir.path().join("models.json");
+        assert!(catalog_path.is_file(), "expected {catalog_path:?}");
+        assert_eq!(cfg.models().len(), 1);
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(catalog_path).unwrap()).unwrap();
+        assert_eq!(persisted["models"][0]["id"], "owner/A");
     }
 
     #[test]
@@ -1017,7 +1428,7 @@ mod tests {
             }),
         ] {
             std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-            let err = Config::load(&path)
+            let err = load_isolated(&path, dir.path())
                 .expect_err("unknown key must be rejected")
                 .to_string();
             assert!(
@@ -1044,7 +1455,7 @@ mod tests {
             "models": [{"name": "A", "id": "owner/A", "aliases": ["a"]}]
         });
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.dependencies.splash_dir, expand_home("~/tmp/splash"));
         assert_eq!(cfg.max_body_bytes, 64 * 1024 * 1024);
         assert_eq!(cfg.shutdown.grace_ms, 5000);
@@ -1060,12 +1471,12 @@ mod tests {
             "models": [{"name": "A", "id": "owner/A"}]
         });
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.management.bind, None);
 
         value["management"] = serde_json::json!({"bind": "0.0.0.0", "port": 9002});
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.management.bind.as_deref(), Some("0.0.0.0"));
         assert_eq!(cfg.management.port, 9002);
 
@@ -1076,7 +1487,7 @@ mod tests {
         ] {
             value["management"] = invalid;
             std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-            assert!(Config::load(&path).is_err());
+            assert!(load_isolated(&path, dir.path()).is_err());
         }
     }
 
@@ -1091,7 +1502,7 @@ mod tests {
                 "models": [{"name": "A", "id": "owner/A"}]
             });
             std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-            let err = Config::load(&path)
+            let err = load_isolated(&path, dir.path())
                 .expect_err("listen.host must be rejected")
                 .to_string();
             assert!(
@@ -1109,7 +1520,7 @@ mod tests {
             "models": [{"name": "A", "id": "owner/A"}]
         });
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.listen.port, 9000);
         assert_eq!(cfg.wireguard.bind, "0.0.0.0");
     }
@@ -1153,7 +1564,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.wireguard.interface, "utun7");
         assert_eq!(cfg.wireguard.listen_port, 51820);
         assert_eq!(cfg.wireguard.server_address, "10.77.0.1/24");
@@ -1178,7 +1589,7 @@ mod tests {
             serde_json::to_vec(&base(serde_json::json!({"enabled": false}), None)).unwrap(),
         )
         .unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.wireguard.interface, "utun7");
         assert_eq!(cfg.wireguard.listen_port, 51820);
         assert_eq!(cfg.wireguard.server_address, "10.77.0.1/24");
@@ -1194,7 +1605,7 @@ mod tests {
             "ipCheckUrl": "https://ip.example"
         });
         std::fs::write(&path, serde_json::to_vec(&with_ddns).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(
             cfg.wireguard.endpoint.as_deref(),
             Some("host.example:51820")
@@ -1232,7 +1643,7 @@ mod tests {
             let mut wg = valid_wg.clone();
             wg["peers"] = peers;
             std::fs::write(&path, serde_json::to_vec(&base(wg, None)).unwrap()).unwrap();
-            assert!(Config::load(&path).is_err());
+            assert!(load_isolated(&path, dir.path()).is_err());
         }
 
         for bad_wg in [
@@ -1245,7 +1656,7 @@ mod tests {
             serde_json::json!({"enabled": false, "endpoint": "host:0"}),
         ] {
             std::fs::write(&path, serde_json::to_vec(&base(bad_wg, None)).unwrap()).unwrap();
-            assert!(Config::load(&path).is_err());
+            assert!(load_isolated(&path, dir.path()).is_err());
         }
     }
 
@@ -1259,7 +1670,7 @@ mod tests {
             "models": [{"name": "A", "id": "owner/A"}]
         });
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.dependencies.splash_dir, crate::runtime::default_base());
     }
 
@@ -1280,7 +1691,7 @@ mod tests {
         };
 
         std::fs::write(&path, serde_json::to_vec(&base(None)).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert!(!cfg.ddns.enabled);
         assert_eq!(cfg.ddns.interval_seconds, 300.0);
 
@@ -1293,7 +1704,7 @@ mod tests {
             "intervalSeconds": 60
         });
         std::fs::write(&path, serde_json::to_vec(&base(Some(valid))).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert!(cfg.ddns.enabled);
         assert_eq!(cfg.ddns.domain, "host.example");
         assert_eq!(cfg.ddns.interval_seconds, 60.0);
@@ -1304,7 +1715,7 @@ mod tests {
             serde_json::json!({"enabled": true, "updateUrl": "https://dns.example/update?ip={ip}", "domain": "host.example", "ipCheckUrl": "https://ip.example", "intervalSeconds": 0}),
         ] {
             std::fs::write(&path, serde_json::to_vec(&base(Some(bad))).unwrap()).unwrap();
-            assert!(Config::load(&path).is_err());
+            assert!(load_isolated(&path, dir.path()).is_err());
         }
     }
 
@@ -1325,7 +1736,7 @@ mod tests {
         };
 
         std::fs::write(&path, serde_json::to_vec(&base(None)).unwrap()).unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.shutdown.grace_ms, 10_000);
 
         std::fs::write(
@@ -1333,7 +1744,7 @@ mod tests {
             serde_json::to_vec(&base(Some(serde_json::json!({"graceSeconds": 0.25})))).unwrap(),
         )
         .unwrap();
-        let cfg = Config::load(&path).unwrap();
+        let cfg = load_isolated(&path, dir.path()).unwrap();
         assert_eq!(cfg.shutdown.grace_ms, 250);
 
         std::fs::write(
@@ -1341,14 +1752,17 @@ mod tests {
             serde_json::to_vec(&base(Some(serde_json::json!({"graceSeconds": 0})))).unwrap(),
         )
         .unwrap();
-        assert_eq!(Config::load(&path).unwrap().shutdown.grace_ms, 0);
+        assert_eq!(
+            load_isolated(&path, dir.path()).unwrap().shutdown.grace_ms,
+            0
+        );
 
         for bad in [
             serde_json::json!({"graceSeconds": -1}),
             serde_json::json!({"graceSeconds": "ten"}),
         ] {
             std::fs::write(&path, serde_json::to_vec(&base(Some(bad))).unwrap()).unwrap();
-            assert!(Config::load(&path).is_err());
+            assert!(load_isolated(&path, dir.path()).is_err());
         }
     }
 
@@ -1365,7 +1779,7 @@ mod tests {
         };
         let load = |value: serde_json::Value| {
             std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-            Config::load(&path).unwrap()
+            load_isolated(&path, dir.path()).unwrap()
         };
 
         let missing = load(base(serde_json::json!({"command": "splash", "port": 9001})));

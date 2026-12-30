@@ -1,3 +1,4 @@
+use crate::config::GenerationDefaults;
 use crate::error::ApiError;
 use crate::json_stream::{JsonTokenSink, JsonTokenizer};
 use crate::shutdown::{ShutdownPhase, shutting_down_error, wait_for_forced};
@@ -285,6 +286,37 @@ enum ReceivedBody {
     Spool(SpoolFile),
 }
 
+fn merge_generation_defaults(
+    value: &mut serde_json::Value,
+    defaults: &GenerationDefaults,
+) -> Result<(), ApiError> {
+    let object = value.as_object_mut().ok_or_else(|| {
+        ApiError::new(
+            400,
+            "invalid_request_error",
+            "request body must be a JSON object",
+        )
+    })?;
+    if let Some(value) = defaults.temperature
+        && !object.contains_key("temperature")
+    {
+        object.insert("temperature".into(), serde_json::json!(value));
+    }
+    if let Some(value) = defaults.top_p
+        && !object.contains_key("top_p")
+        && !object.contains_key("topP")
+    {
+        object.insert("top_p".into(), serde_json::json!(value));
+    }
+    if let Some(value) = defaults.top_k
+        && !object.contains_key("top_k")
+        && !object.contains_key("topK")
+    {
+        object.insert("top_k".into(), serde_json::json!(value));
+    }
+    Ok(())
+}
+
 pub struct ReceivedRequest {
     body: ReceivedBody,
     pub scan: RequestScan,
@@ -416,6 +448,45 @@ impl ReceivedRequest {
                 Ok((reqwest::Body::wrap_stream(stream), len))
             }
         }
+    }
+
+    /// Forwards a request with model generation defaults. Existing client
+    /// values always win. Bodies that need defaults are materialized and
+    /// merged as JSON; the ordinary streaming/spooling path is unchanged when
+    /// no defaults are configured.
+    pub async fn into_forward_body_with_defaults(
+        self,
+        rewrite_to: Option<&str>,
+        defaults: &GenerationDefaults,
+    ) -> Result<(reqwest::Body, usize), ApiError> {
+        if defaults.temperature.is_none() && defaults.top_p.is_none() && defaults.top_k.is_none() {
+            return self.into_forward_body(rewrite_to).await;
+        }
+        let bytes = self.into_bytes().await?;
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+            ApiError::new(
+                400,
+                "invalid_request_error",
+                "request body must be valid JSON",
+            )
+        })?;
+        merge_generation_defaults(&mut value, defaults)?;
+        let mut out = serde_json::to_vec(&value).map_err(|err| {
+            ApiError::new(
+                500,
+                "internal_error",
+                format!("could not encode request: {err}"),
+            )
+        })?;
+        if let Some(to) = rewrite_to {
+            let mut rewriter = JsonModelRewriter::replace_all(to);
+            let mut rewritten = Vec::with_capacity(out.len() + 16);
+            rewriter.feed(&out, &mut rewritten);
+            rewriter.finish(&mut rewritten);
+            out = rewritten;
+        }
+        let len = out.len();
+        Ok((reqwest::Body::from(Bytes::from(out)), len))
     }
 }
 
@@ -887,5 +958,30 @@ mod tests {
         assert!(!dead.exists());
         assert!(alive.exists());
         let _ = std::fs::remove_file(alive);
+    }
+
+    #[test]
+    fn generation_defaults_fill_only_missing_client_values() {
+        let defaults = GenerationDefaults {
+            temperature: Some(0.7),
+            top_p: Some(0.9),
+            top_k: Some(40),
+        };
+        let mut value = serde_json::json!({
+            "model": "display-name",
+            "temperature": 0.2,
+            "topP": 0.8
+        });
+        merge_generation_defaults(&mut value, &defaults).unwrap();
+        assert_eq!(value["temperature"], 0.2);
+        assert_eq!(value["topP"], 0.8);
+        assert!(value.get("top_p").is_none());
+        assert_eq!(value["top_k"], 40);
+
+        let mut legacy_alias = serde_json::json!({"top_p": 0.4, "topK": 20});
+        merge_generation_defaults(&mut legacy_alias, &defaults).unwrap();
+        assert_eq!(legacy_alias["top_p"], 0.4);
+        assert_eq!(legacy_alias["topK"], 20);
+        assert_eq!(legacy_alias["temperature"], 0.7);
     }
 }
