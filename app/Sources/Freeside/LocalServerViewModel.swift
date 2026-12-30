@@ -436,6 +436,15 @@ final class LocalServerViewModel: ObservableObject {
     }
 
     @discardableResult
+    func downloadLora(key: String) async -> Bool {
+        let profile = localServerProfile
+        return await performModelChange {
+            let response = try await self.client.downloadLora(for: profile, model: key)
+            return "LoRA \(response.id ?? key) ist verfügbar."
+        }
+    }
+
+    @discardableResult
     func deleteModelWeights(key: String) async -> Bool {
         let profile = localServerProfile
         return await performModelChange {

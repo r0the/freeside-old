@@ -220,6 +220,13 @@ public struct ModelPreset: Decodable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey { case id, name, aliases, description }
 }
 
+public struct ModelLoraResponse: Decodable, Sendable {
+    public var object: String?
+    public var key: String?
+    public var id: String?
+    public var available: Bool?
+}
+
 public struct ModelPresetsResponse: Decodable, Sendable {
     public var models: [ModelPreset]
 

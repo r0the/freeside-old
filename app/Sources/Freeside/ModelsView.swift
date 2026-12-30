@@ -44,6 +44,7 @@ struct ModelsView: View {
                 downloadModel: { key in await localServer.downloadModel(key: key) },
                 cancelModelDownload: { key in await localServer.cancelModelDownload(key: key) },
                 switchModel: { key in await localServer.switchModel(key: key) },
+                downloadLora: { key in await localServer.downloadLora(key: key) },
                 deleteModelWeights: { key in await localServer.deleteModelWeights(key: key) }
             )
         }
@@ -71,6 +72,7 @@ struct ModelsView: View {
             downloadModel: { key in await appViewModel.downloadRemoteModel(key: key) },
             cancelModelDownload: { key in await appViewModel.cancelRemoteModelDownload(key: key) },
             switchModel: { key in await appViewModel.switchRemoteModel(key: key) },
+            downloadLora: { key in await appViewModel.downloadRemoteLora(key: key) },
             deleteModelWeights: { key in await appViewModel.deleteRemoteModelWeights(key: key) }
         )
     }
@@ -327,6 +329,15 @@ struct ModelsView: View {
                     Label("Laden", systemImage: "arrow.up.circle")
                 }
                 .disabled(!modelCatalog.canManage || !modelCatalog.isRunning || modelCatalog.busy)
+                if model.lora != nil {
+                    Button {
+                        modelCatalog.clearFeedback()
+                        Task { await modelCatalog.downloadLora(model.key) }
+                    } label: {
+                        Label("LoRA laden", systemImage: "arrow.down.circle")
+                    }
+                    .disabled(!modelCatalog.canManage || !modelCatalog.isRunning || modelCatalog.busy)
+                }
                 if !model.isDefault {
                     Button {
                         modelCatalog.clearFeedback()

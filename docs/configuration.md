@@ -72,7 +72,9 @@ The catalog is the single source of truth for models and is managed by
 | `models[].key` | Stable, unique, never-reused identifier (also used in logs as `modelKey`, in stats and as Splash `served-model-name`). Generated on add; survives renames. |
 | `models[].id` | Hugging Face model ID for `splash serve --model`. |
 | `models[].name` / `models[].aliases` | Client-facing name and alternative names. |
-| `models[].args` / `models[].env` | Model-specific arguments/environment. |
+| `models[].generationDefaults` | Optional validated generation defaults: `temperature` (0–2), `topP` (0–1) and non-negative integer `topK`. Missing client values are filled at forwarding; explicit client values win. |
+| `models[].lora` | Optional typed LoRA reference (`id`, optional `revision` and local `path`). |
+| `models[].args` / `models[].env` | Legacy fields only; they are not accepted by the admin API and their values are not returned. New configurations must use the typed fields above. |
 | `models[].created` | Unix time for `/v1/models`. |
 | `models[].deletedAt` | Present on removed entries (tombstones); these stay in the file so keys are never reused and old log/stat references remain resolvable. |
 

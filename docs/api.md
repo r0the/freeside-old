@@ -7,15 +7,18 @@
 | `POST /v1/responses` | Same as `/v1/chat/completions` for the Responses API. |
 | `GET /v1/models` | Configured models (each with its `aliases`, `modelKey`) plus live metadata of the loaded model; unconfigured entries reported by Splash are appended as live entries (`configured: false`). |
 | `GET /v1/models/{id}` | Single configured model entry by name, upstream ID or alias (URL-encoded); live unconfigured entries are only listed by `GET /v1/models`. |
-| `GET /v1/admin/models` | Authenticated model catalog: active models with stable `key`, `default`, current `availability` and removed-entry tombstones. |
+| `GET /v1/admin/models` | Authenticated model catalog: active models with stable `key`, `default`, typed `generationDefaults`/LoRA, current `availability` and removed-entry tombstones. Legacy `args`/`env` values are never returned. |
+| `GET /v1/admin/models/presets` | Authenticated curated model presets embedded in the server binary. |
 | `GET /v1/admin/models/{key}` | Authenticated single active catalog entry by stable key. |
-| `POST /v1/admin/models` | Authenticated add; body `{"id":"…","name":"…","aliases":[…],"args":[…],"env":{…},"default":false}`; returns `201 Created` with the generated `key`. |
+| `POST /v1/admin/models` | Authenticated add; body `{"id":"…","name":"…","aliases":[…],"generationDefaults":{"temperature":0.7,"topP":0.9,"topK":40},"lora":{"id":"owner/adapter","revision":"main"},"default":false}` or `{"preset":"…"}`. Unknown fields and legacy `args`/`env` are rejected; returns `201 Created` with the generated `key`. |
 | `PATCH /v1/admin/models/{key}` | Authenticated rename/alias update; body `{"name":"…","aliases":[…]}`; the stable `key` does not change. |
 | `PUT /v1/admin/models/{key}/default` | Authenticated set-default operation. |
 | `DELETE /v1/admin/models/{key}` | Authenticated remove from catalog; optional body `{"newDefault":"<key|name>"}`; keeps weights and leaves a tombstone. Refuses while loaded/preparing/busy or when the default model has no replacement. |
 | `DELETE /v1/admin/models/{key}/weights` | Authenticated destructive weight deletion; body `{"confirm":"<key>"}`; only for a removed entry and refuses shared/upstream or active use. |
 | `POST /v1/admin/models/{key}/download` | Authenticated start preparation; `key` may be a stable key, name or alias; returns `202 Accepted`. |
 | `DELETE /v1/admin/models/{key}/download` | Authenticated cancel preparation; returns `202 Accepted`; partial cache data is kept. |
+| `GET /v1/admin/models/{key}/lora` | Authenticated LoRA availability for the model's typed adapter reference. |
+| `POST /v1/admin/models/{key}/lora/download` | Authenticated LoRA download/ensure; staged files are activated only after a complete download. |
 | `POST /v1/admin/models/{key}/switch` | Authenticated preload/switch; `key` may be a stable key, name or alias. |
 | `GET /v1/responses/{id}` | Resolved/forwarded like a request without `model` (running model or `defaultModel`, started/switched as needed). |
 | `DELETE /v1/responses/{id}` | Resolved/forwarded like a request without `model` (running model or `defaultModel`, started/switched as needed). |
@@ -40,6 +43,8 @@
 | `GET /apple-touch-icon.svg` | Project icon as Apple touch icon. |
 | `GET /app-icon.svg` | Project icon. |
 | All other routes | `404` (OpenAI error format). |
+
+`availability.download` includes `repo` when Splash reports a repository. Progress is tracked per repository; file-level progress is exposed only if Splash provides it.
 
 ## Management authentication and listeners
 

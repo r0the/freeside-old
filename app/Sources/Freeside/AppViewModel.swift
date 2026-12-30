@@ -389,6 +389,14 @@ final class AppViewModel: ObservableObject {
     }
 
     @discardableResult
+    func downloadRemoteLora(key: String) async -> Bool {
+        await performRemoteModelChange { profile in
+            let response = try await self.client.downloadLora(for: profile, model: key)
+            return "LoRA \(response.id ?? key) ist verfügbar."
+        }
+    }
+
+    @discardableResult
     func deleteRemoteModelWeights(key: String) async -> Bool {
         await performRemoteModelChange { profile in
             let result = try await self.client.deleteModelWeights(for: profile, key: key)

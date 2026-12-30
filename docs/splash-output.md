@@ -10,7 +10,7 @@ unrecognized output is reported diagnostically without mutating router state.
 `classify_line(line)` returns `SplashLine::{Event, Ignored, Unrecognized}`.
 Only `Event` may change router state. The typed `SplashEvent` variants are:
 
-- `DownloadProgress { repo, done_bytes, total_bytes, percent }`
+- `DownloadProgress { repo, done_bytes, total_bytes, percent }` (the repository is also exposed in availability/download API and app views; per-file progress is only available when Splash supplies it)
 - `Loading { model }`
 - `WarmingUp { step, total }`
 - `Ready`

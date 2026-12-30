@@ -131,7 +131,10 @@ freeside deps models                     # id, size, available (inventory)
 freeside deps models remove <id>         # delete selection + unpinned cache blobs (asks first; --yes for scripts)
 
 freeside models list                     # catalog (models.json) with stable keys
-freeside models add <id> [--name …] [--alias …] [--arg …] [--env K=V] [--default]
+freeside models presets                  # curated model presets
+freeside models add-preset <preset> [--name …] [--alias …] [--default]
+freeside models add <id> [--name …] [--alias …] [--temperature …] [--top-p …] [--top-k …] [--lora-id …] [--lora-revision …] [--lora-path …] [--default]
+# Legacy only: [--arg …] [--env K=V]; new API clients must use typed fields.
 freeside models rename <model> [--name …] [--alias …] [--clear-aliases]
 freeside models default <model>
 freeside models remove <model> [--new-default …]   # catalog entry only; weights stay
@@ -165,11 +168,13 @@ rename or removal.
 
 ### Model sizes in the inventory
 
-`~/.cache/huggingface/hub` holds the local weights. The inventory maps a
-store selection (`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL`) to its cache
-repository (`models--unsloth--Qwen4-35B-A3B-GGUF`, dropping the
-quantization suffix) and sums the files in its snapshot directories, so the
-reported size for a model matches `du`.
+`~/.cache/huggingface/hub` holds the local weights. The inventory resolves the
+selection's `model.json` assembly and uses its `sources`/`files` entries to find
+the exact repositories, revisions and files required by that selection. Size
+and availability are calculated only for those concrete snapshots; shared
+blobs are counted once per selection. Other snapshots in the same Hugging Face
+repository do not inflate the result. Missing or unreadable assembly metadata
+is reported as unavailable with an unknown size rather than guessed.
 
 ## 4. Running the server
 

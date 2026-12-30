@@ -179,6 +179,20 @@ public actor FreesideClient {
         )
     }
 
+    public func downloadLora(
+        for profile: ServerProfile, model: String
+    ) async throws -> ModelLoraResponse {
+        let encoded = Self.pathComponent(model)
+        return try await request(
+            profile,
+            path: "/v1/admin/models/\(encoded)/lora/download",
+            method: "POST",
+            body: nil,
+            headers: [:],
+            type: ModelLoraResponse.self
+        )
+    }
+
     public func switchModel(
         for profile: ServerProfile, model: String
     ) async throws -> ModelSwitchResponse {
