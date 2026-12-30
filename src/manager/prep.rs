@@ -51,7 +51,10 @@ fn spawn_prep_process(
         "127.0.0.1".into(),
         "--no-webui".into(),
     ]);
-    args.extend(splash_model_args(&mgr.cfg.splash.default_args, &model));
+    args.extend(
+        splash_model_args(&mgr.cfg.splash.default_args, &model)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?,
+    );
 
     let mut cmd = super::splash_process_command(&mgr.cfg, splash_command, &args);
     cmd.kill_on_drop(true);

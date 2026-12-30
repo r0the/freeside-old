@@ -100,32 +100,24 @@ pub(super) fn validate_model_process_fields(
 
 /// Builds the common Splash model arguments. Existing default/model args are
 /// retained, except that known LoRA flags are normalized when typed `lora` is
-/// present. A local path uses `--lora-path`; remote adapters use `--lora-id`
-/// and, when configured, `--lora-revision`.
+/// present. Splash's launcher accepts a local PEFT adapter directory via
+/// `--lora DIR`; remote adapters use Freeside's resolved local cache path.
 pub(super) fn splash_model_args(
     default_args: &[String],
     model: &crate::config::Model,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut existing = Vec::with_capacity(default_args.len() + model.args.len());
     existing.extend(default_args.iter().cloned());
     existing.extend(model.args.iter().cloned());
     let Some(lora) = model.lora.as_ref() else {
-        return existing;
+        return Ok(existing);
     };
 
+    let path = crate::lora::path_for(lora)?;
     let mut args = without_lora_args(&existing);
-    if let Some(path) = lora.path.as_ref() {
-        args.push("--lora-path".into());
-        args.push(path.to_string_lossy().into_owned());
-    } else {
-        args.push("--lora-id".into());
-        args.push(lora.id.clone());
-        if let Some(revision) = lora.revision.as_ref() {
-            args.push("--lora-revision".into());
-            args.push(revision.clone());
-        }
-    }
-    args
+    args.push("--lora".into());
+    args.push(path.to_string_lossy().into_owned());
+    Ok(args)
 }
 
 impl Manager {
@@ -400,7 +392,10 @@ impl Manager {
         debug_assert!(is_valid_splash_alias_name(&model.key));
         args.push("--served-model-name".into());
         args.push(model.key.clone());
-        args.extend(splash_model_args(&self.cfg.splash.default_args, &model));
+        args.extend(
+            splash_model_args(&self.cfg.splash.default_args, &model)
+                .map_err(StartFailure::Message)?,
+        );
 
         // A bundled Splash payload is started through its own interpreter
         // and needs its environment; a system installation is spawned
@@ -1236,33 +1231,29 @@ mod tests {
                 "keep".into(),
             ],
             Some(crate::config::Lora {
-                id: "new-adapter".into(),
+                id: "owner/new-adapter".into(),
                 revision: Some("v2".into()),
                 path: None,
             }),
         );
-        let args = splash_model_args(&["--default".into()], &model);
+        let args = splash_model_args(&["--default".into()], &model).unwrap();
+        let expected_path = crate::lora::path_for(model.lora.as_ref().unwrap()).unwrap();
         assert_eq!(
             args,
             vec![
-                "--default",
-                "--unknown",
-                "keep",
-                "--lora-id",
-                "new-adapter",
-                "--lora-revision",
-                "v2",
+                "--default".to_string(),
+                "--unknown".to_string(),
+                "keep".to_string(),
+                "--lora".to_string(),
+                expected_path.to_string_lossy().into_owned(),
             ]
         );
-        assert!(
-            !args
-                .iter()
-                .any(|arg| arg == "--lora" || arg.starts_with("--lora="))
-        );
+        assert_eq!(args.iter().filter(|arg| *arg == "--lora").count(), 1);
+        assert!(!args.iter().any(|arg| arg.starts_with("--lora-")));
     }
 
     #[test]
-    fn typed_lora_path_uses_path_flag_and_avoids_duplicate_canonical_args() {
+    fn typed_lora_path_uses_splash_lora_flag_and_avoids_duplicates() {
         let model = model_with_lora(
             vec![
                 "--lora-path=/old".into(),
@@ -1276,10 +1267,10 @@ mod tests {
                 path: Some(std::path::PathBuf::from("/new")),
             }),
         );
-        let args = splash_model_args(&[], &model);
-        assert_eq!(args, vec!["--other", "--lora-path", "/new"]);
-        assert_eq!(args.iter().filter(|arg| *arg == "--lora-path").count(), 1);
-        assert!(!args.iter().any(|arg| arg == "--lora-id"));
+        let args = splash_model_args(&[], &model).unwrap();
+        assert_eq!(args, vec!["--other", "--lora", "/new"]);
+        assert_eq!(args.iter().filter(|arg| *arg == "--lora").count(), 1);
+        assert!(!args.iter().any(|arg| arg.starts_with("--lora-")));
     }
 
     #[test]
@@ -1289,7 +1280,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            splash_model_args(&["--default".into()], &model),
+            splash_model_args(&["--default".into()], &model).unwrap(),
             vec!["--default", "--lora", "legacy", "--lora-other"]
         );
     }

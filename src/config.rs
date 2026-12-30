@@ -554,6 +554,7 @@ pub(crate) fn lora_from_legacy_args(args: &[String]) -> Result<Option<Lora>> {
     let mut id = None;
     let mut revision = None;
     let mut path = None;
+    let mut legacy_lora_path = None;
     let mut saw_lora_flag = false;
     let mut i = 0;
 
@@ -572,7 +573,8 @@ pub(crate) fn lora_from_legacy_args(args: &[String]) -> Result<Option<Lora>> {
         };
 
         let destination = match flag {
-            "--lora" | "--lora-id" => Some(&mut id),
+            "--lora" => Some(&mut legacy_lora_path),
+            "--lora-id" => Some(&mut id),
             "--lora-revision" => Some(&mut revision),
             "--lora-path" => Some(&mut path),
             _ => None,
@@ -604,14 +606,19 @@ pub(crate) fn lora_from_legacy_args(args: &[String]) -> Result<Option<Lora>> {
     if !saw_lora_flag {
         return Ok(None);
     }
-    let Some(id) = id else {
-        bail!("legacy LoRA arguments require --lora or --lora-id");
+    let legacy_path = legacy_lora_path.map(PathBuf::from);
+    let id = match id {
+        Some(id) => id,
+        None => legacy_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| anyhow!("legacy LoRA arguments require --lora or --lora-id"))?
+            .to_string(),
     };
-    let lora = Lora {
-        id,
-        revision,
-        path: path.map(PathBuf::from),
-    };
+    let path = path.map(PathBuf::from).or(legacy_path);
+    let lora = Lora { id, revision, path };
     lora.validate()?;
     Ok(Some(lora))
 }
@@ -1283,6 +1290,18 @@ mod tests {
         assert_eq!(lora.id, "adapter");
         assert_eq!(lora.revision.as_deref(), Some("v1"));
         assert_eq!(lora.path, Some(PathBuf::from("/tmp/adapter")));
+
+        let legacy = lora_from_legacy_args(&[
+            "--lora".into(),
+            "~/.local/share/splash-proxy/loras/german".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(legacy.id, "german");
+        assert_eq!(
+            legacy.path,
+            Some(PathBuf::from("~/.local/share/splash-proxy/loras/german"))
+        );
         assert!(lora_from_legacy_args(&["--lora".into()]).is_err());
     }
 

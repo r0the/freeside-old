@@ -63,10 +63,11 @@ pub fn validate_lora(lora: &Lora) -> Result<(), String> {
 /// A configured path is expanded with `expand_home`.  Without one, the target
 /// is `~/.local/share/freeside/loras/<owner-repo>`.
 pub fn path_for(lora: &Lora) -> Result<PathBuf, String> {
-    validate_lora(lora)?;
     if let Some(path) = &lora.path {
+        validate_local_path(path)?;
         return Ok(expand_home(&path.to_string_lossy()));
     }
+    validate_lora(lora)?;
 
     if std::env::var_os("HOME").is_none_or(|home| home.is_empty()) {
         return Err("cannot determine the default LoRA directory: HOME is not set".into());
